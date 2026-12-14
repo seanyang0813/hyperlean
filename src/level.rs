@@ -1,0 +1,653 @@
+use crate::name::fast_hash_u64;
+use crate::tables::{mix_key, Memo64};
+
+pub const LEVEL_ZERO: u32 = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LevelTag {
+    Zero = 0,
+    Succ = 1,
+    Max = 2,
+    IMax = 3,
+    Param = 4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct LevelNode {
+    pub tag: LevelTag,
+    pub has_param: bool,
+    pub a: u32,
+    pub b: u32,
+}
+
+/// Dense universe level store with canonical constructors and exact semantic equivalence (`ueq`).
+pub struct LevelStore {
+    pub nodes: Vec<LevelNode>,
+    pub successors: Vec<u32>,
+    /// Open-addressing intern table for (tag, a, b) -> level_id.
+    intern_keys: Vec<u64>,
+    intern_vals: Vec<u32>,
+    intern_count: usize,
+    /// Memoized equalities for distinct level IDs: (min(a,b) << 32 | max(a,b)) -> 1 (false) / 2 (true).
+    eq_cache: Memo64,
+    /// Interned level lists (flat slice pool + open addressing).
+    pub list_data: Vec<u32>,
+    pub list_ranges: Vec<(u32, u32)>, // (start, len), ID 0 = empty list []
+    list_table_id: Vec<u32>,
+    list_table_hash: Vec<u32>,
+    list_count: usize,
+    /// Interned universe substitutions: (params_id, levels_id) -> sub_id (0 = identity sub).
+    pub substs: Vec<(u32, u32)>,
+    subst_map: Memo64, // (params_id << 32 | levels_id) -> sub_id + 1
+    /// Memoized level instantiation: (level_id << 32 | sub_id) -> level_id + 1.
+    inst_level_cache: Memo64,
+    /// Memoized level-list instantiation: (list_id << 32 | sub_id) -> list_id + 1.
+    inst_list_cache: Memo64,
+}
+
+impl LevelStore {
+    pub fn new() -> Self {
+        let mut s = Self {
+            nodes: Vec::with_capacity(512),
+            successors: Vec::with_capacity(512),
+            intern_keys: vec![0; 1024],
+            intern_vals: vec![0; 1024],
+            intern_count: 0,
+            eq_cache: Memo64::new(256),
+            list_data: Vec::with_capacity(1024),
+            list_ranges: Vec::with_capacity(512),
+            list_table_id: vec![0; 1024],
+            list_table_hash: vec![0; 1024],
+            list_count: 0,
+            substs: Vec::with_capacity(256),
+            subst_map: Memo64::new(512),
+            inst_level_cache: Memo64::new(1024),
+            inst_list_cache: Memo64::new(1024),
+        };
+        // Level 0 = Zero
+        s.nodes.push(LevelNode {
+            tag: LevelTag::Zero,
+            has_param: false,
+            a: 0,
+            b: 0,
+        });
+        s.successors.push(0);
+        // Level list 0 = []
+        s.list_ranges.push((0, 0));
+        // Sub 0 = identity substitution
+        s.substs.push((0, 0));
+        s
+    }
+
+    #[inline(always)]
+    pub fn has_param(&self, id: u32) -> bool {
+        unsafe { self.nodes.get_unchecked(id as usize).has_param }
+    }
+
+    #[inline(always)]
+    pub fn list_slice(&self, list_id: u32) -> &[u32] {
+        let (start, len) = unsafe { *self.list_ranges.get_unchecked(list_id as usize) };
+        unsafe { self.list_data.get_unchecked(start as usize..start as usize + len as usize) }
+    }
+
+    #[inline(always)]
+    pub fn list_has_param(&self, list_id: u32) -> bool {
+        for &l in self.list_slice(list_id) {
+            if self.has_param(l) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub fn is_definitely_nonzero(&self, id: u32) -> bool {
+        let n = unsafe { *self.nodes.get_unchecked(id as usize) };
+        match n.tag {
+            LevelTag::Succ => true,
+            LevelTag::Max => self.is_definitely_nonzero(n.a) || self.is_definitely_nonzero(n.b),
+            LevelTag::IMax => self.is_definitely_nonzero(n.b),
+            LevelTag::Zero | LevelTag::Param => false,
+        }
+    }
+
+    /// Canonical level offset split: returns (base_id, offset) where id == succ^offset(base_id).
+    #[inline(always)]
+    fn split_offset(&self, mut id: u32) -> (u32, u32) {
+        let mut off = 0u32;
+        loop {
+            let n = unsafe { *self.nodes.get_unchecked(id as usize) };
+            if n.tag == LevelTag::Succ {
+                id = n.a;
+                off += 1;
+            } else {
+                return (id, off);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn add_offset(&mut self, mut id: u32, k: u32) -> u32 {
+        for _ in 0..k {
+            id = self.mk_succ(id);
+        }
+        id
+    }
+
+    #[inline]
+    pub fn mk_succ(&mut self, a: u32) -> u32 {
+        let s = unsafe { *self.successors.get_unchecked(a as usize) };
+        if s != 0 {
+            return s;
+        }
+        let hp = self.has_param(a);
+        let id = self.push_node(LevelNode {
+            tag: LevelTag::Succ,
+            has_param: hp,
+            a,
+            b: 0,
+        });
+        unsafe {
+            *self.successors.get_unchecked_mut(a as usize) = id;
+        }
+        id
+    }
+
+    pub fn mk_param(&mut self, name_id: u32) -> u32 {
+        self.intern_node(LevelTag::Param, name_id, 0, true)
+    }
+
+    pub fn mk_max(&mut self, a: u32, b: u32) -> u32 {
+        if a == b {
+            return a;
+        }
+        if a == LEVEL_ZERO {
+            return b;
+        }
+        if b == LEVEL_ZERO {
+            return a;
+        }
+        let (ba, oa) = self.split_offset(a);
+        let (bb, ob) = self.split_offset(b);
+        if ba == bb {
+            return if oa >= ob { a } else { b };
+        }
+        if ba == LEVEL_ZERO && oa <= ob {
+            return b;
+        }
+        if bb == LEVEL_ZERO && ob <= oa {
+            return a;
+        }
+        if oa > 0 && ob > 0 {
+            let m = oa.min(ob);
+            let a1 = self.add_offset(ba, oa - m);
+            let b1 = self.add_offset(bb, ob - m);
+            let inner = self.mk_max(a1, b1);
+            return self.add_offset(inner, m);
+        }
+        let (x, y) = if a < b { (a, b) } else { (b, a) };
+        let hp = self.has_param(x) || self.has_param(y);
+        self.intern_node(LevelTag::Max, x, y, hp)
+    }
+
+    pub fn mk_imax(&mut self, a: u32, b: u32) -> u32 {
+        if b == LEVEL_ZERO {
+            return LEVEL_ZERO;
+        }
+        if self.is_definitely_nonzero(b) {
+            return self.mk_max(a, b);
+        }
+        if a == LEVEL_ZERO {
+            return b;
+        }
+        if a == b {
+            return a;
+        }
+        // imax(a, max(b1, b2)) -> max(imax(a, b1), imax(a, b2))
+        let nb = unsafe { *self.nodes.get_unchecked(b as usize) };
+        if nb.tag == LevelTag::Max {
+            let x = self.mk_imax(a, nb.a);
+            let y = self.mk_imax(a, nb.b);
+            return self.mk_max(x, y);
+        }
+        if nb.tag == LevelTag::IMax {
+            let m = self.mk_max(a, nb.a);
+            return self.mk_imax(m, nb.b);
+        }
+        let hp = self.has_param(a) || self.has_param(b);
+        self.intern_node(LevelTag::IMax, a, b, hp)
+    }
+
+    fn push_node(&mut self, node: LevelNode) -> u32 {
+        let id = self.nodes.len() as u32;
+        self.nodes.push(node);
+        self.successors.push(0);
+        id
+    }
+
+    fn intern_node(&mut self, tag: LevelTag, a: u32, b: u32, has_param: bool) -> u32 {
+        // Pack key uniquely into u64? a and b are < 2^28, tag is 3 bits -> 3 + 28 + 28 = 59 bits!
+        // Always non-zero because tag != Zero (tag >= 1).
+        debug_assert!(a < (1 << 29) && b < (1 << 29));
+        let key = ((tag as u64) << 58) | ((a as u64) << 29) | (b as u64);
+        if (self.intern_count + 1) * 2 >= self.intern_keys.len() {
+            self.grow_intern();
+        }
+        let mask = self.intern_keys.len() - 1;
+        let mut idx = (fast_hash_u64(key) as usize) & mask;
+        loop {
+            let k = unsafe { *self.intern_keys.get_unchecked(idx) };
+            if k == key {
+                return unsafe { *self.intern_vals.get_unchecked(idx) };
+            }
+            if k == 0 {
+                let id = self.push_node(LevelNode {
+                    tag,
+                    has_param,
+                    a,
+                    b,
+                });
+                unsafe {
+                    *self.intern_keys.get_unchecked_mut(idx) = key;
+                    *self.intern_vals.get_unchecked_mut(idx) = id;
+                }
+                self.intern_count += 1;
+                return id;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow_intern(&mut self) {
+        let new_cap = self.intern_keys.len() * 2;
+        let mask = new_cap - 1;
+        let mut nk = vec![0u64; new_cap];
+        let mut nv = vec![0u32; new_cap];
+        for i in 0..self.intern_keys.len() {
+            let k = self.intern_keys[i];
+            if k == 0 {
+                continue;
+            }
+            let mut idx = (fast_hash_u64(k) as usize) & mask;
+            while nk[idx] != 0 {
+                idx = (idx + 1) & mask;
+            }
+            nk[idx] = k;
+            nv[idx] = self.intern_vals[i];
+        }
+        self.intern_keys = nk;
+        self.intern_vals = nv;
+    }
+
+    pub fn intern_list(&mut self, items: &[u32]) -> u32 {
+        if items.is_empty() {
+            return 0;
+        }
+        let mut h64 = (items.len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+        for &x in items {
+            h64 = (h64 ^ (x as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+        h64 ^= h64 >> 32;
+        let h32 = (h64 >> 32) as u32;
+        if (self.list_count + 1) * 2 >= self.list_table_id.len() {
+            self.grow_lists();
+        }
+        let mask = self.list_table_id.len() - 1;
+        let mut idx = (h64 as usize) & mask;
+        loop {
+            let id = unsafe { *self.list_table_id.get_unchecked(idx) };
+            if id == 0 {
+                let new_id = self.list_ranges.len() as u32;
+                let start = self.list_data.len() as u32;
+                self.list_data.extend_from_slice(items);
+                self.list_ranges.push((start, items.len() as u32));
+                unsafe {
+                    *self.list_table_id.get_unchecked_mut(idx) = new_id;
+                    *self.list_table_hash.get_unchecked_mut(idx) = h32;
+                }
+                self.list_count += 1;
+                return new_id;
+            }
+            if unsafe { *self.list_table_hash.get_unchecked(idx) } == h32
+                && self.list_slice(id) == items
+            {
+                return id;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow_lists(&mut self) {
+        let new_cap = self.list_table_id.len() * 2;
+        let mask = new_cap - 1;
+        let mut nid = vec![0u32; new_cap];
+        let mut nh = vec![0u32; new_cap];
+        for i in 0..self.list_table_id.len() {
+            let id = self.list_table_id[i];
+            if id == 0 {
+                continue;
+            }
+            let items = self.list_slice(id);
+            let mut h64 = (items.len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+            for &x in items {
+                h64 = (h64 ^ (x as u64)).wrapping_mul(0x517cc1b727220a95);
+            }
+            h64 ^= h64 >> 32;
+            let h32 = (h64 >> 32) as u32;
+            let mut idx = (h64 as usize) & mask;
+            while nid[idx] != 0 {
+                idx = (idx + 1) & mask;
+            }
+            nid[idx] = id;
+            nh[idx] = h32;
+        }
+        self.list_table_id = nid;
+        self.list_table_hash = nh;
+    }
+
+    pub fn intern_sub(&mut self, params_id: u32, levels_id: u32) -> u32 {
+        if params_id == 0 || levels_id == 0 {
+            return 0;
+        }
+        // Check if identity substitution (params[i] == Param(levels[i]))
+        let ps = self.list_slice(params_id);
+        let ls = self.list_slice(levels_id);
+        if ps.len() == ls.len() {
+            let mut is_id = true;
+            for i in 0..ps.len() {
+                let n = self.nodes[ls[i] as usize];
+                if n.tag != LevelTag::Param || n.a != ps[i] {
+                    is_id = false;
+                    break;
+                }
+            }
+            if is_id {
+                return 0;
+            }
+        }
+        let key = ((params_id as u64) << 32) | (levels_id as u64);
+        let h = mix_key(key);
+        let known = self.subst_map.get(key, h);
+        if known != 0 {
+            return (known - 1) as u32;
+        }
+        let id = self.substs.len() as u32;
+        self.substs.push((params_id, levels_id));
+        self.subst_map.put(key, h, (id as u64) + 1);
+        id
+    }
+
+    #[inline(always)]
+    pub fn inst_level(&mut self, level_id: u32, sub_id: u32) -> u32 {
+        if sub_id == 0 || !self.has_param(level_id) {
+            return level_id;
+        }
+        let key = ((level_id as u64) << 32) | (sub_id as u64);
+        let h = mix_key(key);
+        let known = self.inst_level_cache.get(key, h);
+        if known != 0 {
+            return (known - 1) as u32;
+        }
+        let res = self.inst_level_uncached(level_id, sub_id);
+        self.inst_level_cache.put(key, h, (res as u64) + 1);
+        res
+    }
+
+    fn inst_level_uncached(&mut self, level_id: u32, sub_id: u32) -> u32 {
+        let n = self.nodes[level_id as usize];
+        match n.tag {
+            LevelTag::Zero => LEVEL_ZERO,
+            LevelTag::Param => {
+                let (params_id, levels_id) = self.substs[sub_id as usize];
+                let ps = self.list_slice(params_id);
+                let ls = self.list_slice(levels_id);
+                for i in 0..ps.len().min(ls.len()) {
+                    if ps[i] == n.a {
+                        return ls[i];
+                    }
+                }
+                level_id
+            }
+            LevelTag::Succ => {
+                let a = self.inst_level(n.a, sub_id);
+                self.mk_succ(a)
+            }
+            LevelTag::Max => {
+                let a = self.inst_level(n.a, sub_id);
+                let b = self.inst_level(n.b, sub_id);
+                self.mk_max(a, b)
+            }
+            LevelTag::IMax => {
+                let a = self.inst_level(n.a, sub_id);
+                let b = self.inst_level(n.b, sub_id);
+                self.mk_imax(a, b)
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn inst_list(&mut self, list_id: u32, sub_id: u32) -> u32 {
+        if sub_id == 0 || list_id == 0 {
+            return list_id;
+        }
+        let key = ((list_id as u64) << 32) | (sub_id as u64);
+        let h = mix_key(key);
+        let known = self.inst_list_cache.get(key, h);
+        if known != 0 {
+            return (known - 1) as u32;
+        }
+        let (start, len) = self.list_ranges[list_id as usize];
+        let mut out = [0u32; 8];
+        let mut out_vec = Vec::new();
+        let mut changed = false;
+        let n = len as usize;
+        if n <= 8 {
+            for i in 0..n {
+                let l = self.list_data[start as usize + i];
+                let l2 = self.inst_level(l, sub_id);
+                if l2 != l {
+                    changed = true;
+                }
+                out[i] = l2;
+            }
+            let res = if changed {
+                self.intern_list(&out[..n])
+            } else {
+                list_id
+            };
+            self.inst_list_cache.put(key, h, (res as u64) + 1);
+            return res;
+        }
+        out_vec.reserve(n);
+        for i in 0..n {
+            let l = self.list_data[start as usize + i];
+            let l2 = self.inst_level(l, sub_id);
+            if l2 != l {
+                changed = true;
+            }
+            out_vec.push(l2);
+        }
+        let res = if changed {
+            self.intern_list(&out_vec)
+        } else {
+            list_id
+        };
+        self.inst_list_cache.put(key, h, (res as u64) + 1);
+        res
+    }
+
+    /// Exact semantic equality of two universe levels (handles `imax` absorption & case splitting).
+    #[inline(always)]
+    pub fn ueq(&mut self, a: u32, b: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        self.ueq_slow(a, b)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ueq_slow(&mut self, a: u32, b: u32) -> bool {
+        if a == LEVEL_ZERO || b == LEVEL_ZERO {
+            return false;
+        }
+        let (x, y) = if a < b { (a, b) } else { (b, a) };
+        let key = ((x as u64) << 32) | (y as u64);
+        let h = mix_key(key);
+        let known = self.eq_cache.get(key, h);
+        if known != 0 {
+            return known == 2;
+        }
+        let mut assumptions = Vec::new();
+        let r = self.ueq_with(a, b, &mut assumptions);
+        self.eq_cache.put(key, h, if r { 2 } else { 1 });
+        r
+    }
+
+    #[allow(dead_code)]
+    pub fn uleq(&mut self, a: u32, b: u32) -> bool {
+        if a == b || a == LEVEL_ZERO {
+            return true;
+        }
+        let m = self.mk_max(a, b);
+        self.ueq(m, b)
+    }
+
+    pub fn lists_eq(&mut self, a: u32, b: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        let (sa, la) = self.list_ranges[a as usize];
+        let (sb, lb) = self.list_ranges[b as usize];
+        if la != lb {
+            return false;
+        }
+        for i in 0..la as usize {
+            let x = self.list_data[sa as usize + i];
+            let y = self.list_data[sb as usize + i];
+            if !self.ueq(x, y) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn ueq_with(&self, a: u32, b: u32, assumptions: &mut Vec<(u32, i32)>) -> bool {
+        if a == b {
+            return true;
+        }
+        let left = self.uform(a, assumptions, 0);
+        let right = match left {
+            Ok(_) => self.uform(b, assumptions, 0),
+            Err(p) => Err(p),
+        };
+        match (left, right) {
+            (Ok(mut l), Ok(mut r)) => {
+                l.sort_unstable_by_key(|x| x.0);
+                r.sort_unstable_by_key(|x| x.0);
+                l == r
+            }
+            (Err(p), _) | (_, Err(p)) => {
+                assumptions.push((p, -1));
+                let eq0 = self.ueq_with(a, b, assumptions);
+                assumptions.pop();
+                if !eq0 {
+                    return false;
+                }
+                assumptions.push((p, 1));
+                let eq1 = self.ueq_with(a, b, assumptions);
+                assumptions.pop();
+                eq1
+            }
+        }
+    }
+
+    /// Evaluates level `id + offset` under `assumptions` (`p -> -1` means `p = 0`, `p -> 1` means `p >= 1`).
+    /// Returns `Ok(atoms)` where `atoms` is a list of `(param_or_0, coeff)` (with 0-atom dropped if subsumed),
+    /// or `Err(param)` if an `imax` needs to case-split on `param`.
+    fn uform(
+        &self,
+        id: u32,
+        assumptions: &[(u32, i32)],
+        offset: u32,
+    ) -> Result<Vec<(u32, u32)>, u32> {
+        let n = self.nodes[id as usize];
+        match n.tag {
+            LevelTag::Zero => Ok(vec![(0, offset)]),
+            LevelTag::Param => {
+                let sign = assumptions
+                    .iter()
+                    .rev()
+                    .find(|&&(p, _)| p == n.a)
+                    .map(|&(_, s)| s)
+                    .unwrap_or(0);
+                if sign < 0 {
+                    Ok(vec![(0, offset)])
+                } else {
+                    Ok(vec![(n.a, offset + sign as u32)])
+                }
+            }
+            LevelTag::Succ => self.uform(n.a, assumptions, offset + 1),
+            LevelTag::Max | LevelTag::IMax => {
+                let right = self.uform(n.b, assumptions, 0)?;
+                if n.tag == LevelTag::IMax && right.iter().all(|&(_, k)| k == 0) {
+                    for &(p, _) in &right {
+                        if p != 0 {
+                            return Err(p);
+                        }
+                    }
+                    return Ok(vec![(0, offset)]);
+                }
+                let mut left = self.uform(n.a, assumptions, offset)?;
+                for (p, k) in right {
+                    let val = k + offset;
+                    if let Some(slot) = left.iter_mut().find(|x| x.0 == p) {
+                        if val > slot.1 {
+                            slot.1 = val;
+                        }
+                    } else {
+                        left.push((p, val));
+                    }
+                }
+                // Drop zero atom if subsumed by any param atom with k >= zero_k
+                if let Some(pos) = left.iter().position(|x| x.0 == 0) {
+                    let zk = left[pos].1;
+                    if left.iter().any(|&(p, k)| p != 0 && k >= zk) {
+                        left.swap_remove(pos);
+                    }
+                }
+                Ok(left)
+            }
+        }
+    }
+
+    /// Check that all params appearing in `level_id` are in `allowed_params` (sorted or small slice).
+    pub fn check_params(&self, level_id: u32, allowed: &[u32]) -> bool {
+        if !self.has_param(level_id) {
+            return true;
+        }
+        let n = self.nodes[level_id as usize];
+        match n.tag {
+            LevelTag::Zero => true,
+            LevelTag::Param => allowed.contains(&n.a),
+            LevelTag::Succ => self.check_params(n.a, allowed),
+            LevelTag::Max | LevelTag::IMax => {
+                self.check_params(n.a, allowed) && self.check_params(n.b, allowed)
+            }
+        }
+    }
+
+    pub fn list_check_params(&self, list_id: u32, allowed: &[u32]) -> bool {
+        let (start, len) = self.list_ranges[list_id as usize];
+        for i in 0..len as usize {
+            if !self.check_params(self.list_data[start as usize + i], allowed) {
+                return false;
+            }
+        }
+        true
+    }
+}

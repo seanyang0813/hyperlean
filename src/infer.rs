@@ -1,0 +1,768 @@
+use crate::alpha::{ALPHA_CHECK, ALPHA_INFER};
+use crate::ast::{Node, TermTag};
+use crate::env::{pack_u64, Kernel};
+use crate::error::{KResult, Verdict};
+use crate::level::LEVEL_ZERO;
+use crate::tables::{mix_key, mix_key96};
+use crate::value::{EnvId, ValId, ValKind, ENV_EMPTY, VAL_NONE, VAL_UNUSED};
+
+impl Kernel {
+    #[inline(always)]
+    fn infer_sub(&self, n: Node, sub: u32, check: bool) -> u32 {
+        if !n.is_level_dep() {
+            0
+        } else if check {
+            // Checked results depend on the declared universe parameters of the current declaration!
+            self.cur_params_id
+        } else {
+            sub
+        }
+    }
+
+    /// Infer the type of expression `id` in `env` under `sub`.
+    /// When `check == true`, also verify all subterms and universe parameters!
+    #[inline(always)]
+    pub fn infer(&mut self, id: u32, env: EnvId, sub: u32, check: bool) -> KResult<ValId> {
+        let n = self.node(id);
+        if n.tag == TermTag::Bound {
+            let v = self.env_get(env, n.a)?;
+            return self.bound_type(v);
+        }
+        if n.tag == TermTag::App && !n.is_closed() {
+            return self.infer_open_app(id, n, env, sub, check);
+        }
+        let s = self.infer_sub(n, sub, check);
+        let cache_env = if n.is_closed() {
+            ENV_EMPTY
+        } else {
+            if env == ENV_EMPTY {
+                return Err(Verdict::reject("free de Bruijn index"));
+            }
+            env
+        };
+        let k0 = pack_u64(id, s);
+        let h = mix_key96(k0, cache_env);
+        let known = if check {
+            self.tables.checked.get(k0, cache_env, h)
+        } else {
+            self.tables.inferred.get(k0, cache_env, h)
+        };
+        if known != VAL_NONE {
+            return Ok(known);
+        }
+        self.infer_miss(id, n, cache_env, sub, check, k0, h)
+    }
+
+    #[inline(always)]
+    fn bound_type(&mut self, v: ValId) -> KResult<ValId> {
+        let r = self.rec(v);
+        if r.kind() == ValKind::Var {
+            Ok(r.b)
+        } else {
+            self.value_type(v)
+        }
+    }
+
+    #[inline(never)]
+    fn infer_miss(
+        &mut self,
+        id: u32,
+        n: Node,
+        env: EnvId,
+        sub: u32,
+        check: bool,
+        k0: u64,
+        h: u64,
+    ) -> KResult<ValId> {
+        if !check && (!n.is_level_dep() || sub == 0) {
+            // Reuse checked type if already checked under identity substitution!
+            let cs = self.infer_sub(n, 0, true);
+            let ck0 = pack_u64(id, cs);
+            let ch = mix_key96(ck0, env);
+            let known = self.tables.checked.get(ck0, env, ch);
+            if known != VAL_NONE {
+                return Ok(known);
+            }
+        }
+        if self.alpha_on && self.probe_fuel < 0 && !n.is_closed() {
+            let mode = if check { ALPHA_CHECK } else { ALPHA_INFER };
+            let s = self.infer_sub(n, sub, check);
+            if let Some((akey, known)) = self.alpha_lookup(id, env, s, mode)? {
+                if known != VAL_NONE {
+                    return Ok(known);
+                }
+                let ty = self.infer_node(id, n, env, sub, check)?;
+                if check {
+                    self.tables.checked.put(k0, env, h, ty);
+                } else {
+                    self.tables.inferred.put(k0, env, h, ty);
+                }
+                self.alpha.results.insert(akey, ty);
+                return Ok(ty);
+            }
+        }
+        let ty = self.infer_node(id, n, env, sub, check)?;
+        if check {
+            self.tables.checked.put(k0, env, h, ty);
+        } else {
+            self.tables.inferred.put(k0, env, h, ty);
+        }
+        Ok(ty)
+    }
+
+    /// Infer an open App using direct-mapped `infer_agrees` ScopeWindow with bitmask agreement!
+    #[inline(always)]
+    fn infer_open_app(
+        &mut self,
+        id: u32,
+        n: Node,
+        env: EnvId,
+        sub: u32,
+        check: bool,
+    ) -> KResult<ValId> {
+        if env == ENV_EMPTY {
+            return Err(Verdict::reject("free de Bruijn index"));
+        }
+        let s = self.infer_sub(n, sub, check);
+        let key = pack_u64(id, s) | ((check as u64) << 63);
+        let h = mix_key(key);
+        let last = self.tables.infer_agrees.get(key, h);
+        if last != 0 {
+            let prev = (last >> 32) as EnvId;
+            if prev == env {
+                return Ok(last as ValId);
+            }
+            let f = self.fact(id);
+            let ok = if f.support <= 64 {
+                self.agree(prev, env, f.mask)
+            } else {
+                self.deep_agree(prev, env, id, f.support)
+            };
+            if ok {
+                let ty = last as ValId;
+                self.tables.infer_agrees.put(key, h, pack_u64(env, ty));
+                return Ok(ty);
+            }
+        }
+        self.infer_open_app_miss(id, env, sub, check, s, key, h)
+    }
+
+    #[inline(never)]
+    fn infer_open_app_miss(
+        &mut self,
+        id: u32,
+        env: EnvId,
+        sub: u32,
+        check: bool,
+        s: u32,
+        key: u64,
+        h: u64,
+    ) -> KResult<ValId> {
+        if self.alpha_on && self.probe_fuel < 0 {
+            let mode = if check { ALPHA_CHECK } else { ALPHA_INFER };
+            if let Some((akey, known)) = self.alpha_lookup(id, env, s, mode)? {
+                if known != VAL_NONE {
+                    self.tables.infer_agrees.put(key, h, pack_u64(env, known));
+                    return Ok(known);
+                }
+                let ty = self.infer_spine(id, env, sub, check)?;
+                self.alpha.results.insert(akey, ty);
+                self.tables.infer_agrees.put(key, h, pack_u64(env, ty));
+                return Ok(ty);
+            }
+        }
+        let ty = self.infer_spine(id, env, sub, check)?;
+        self.tables.infer_agrees.put(key, h, pack_u64(env, ty));
+        Ok(ty)
+    }
+
+    fn infer_node(&mut self, id: u32, n: Node, env: EnvId, sub: u32, check: bool) -> KResult<ValId> {
+        self.tick()?;
+        match n.tag {
+            TermTag::App => self.infer_spine(id, env, sub, check),
+            TermTag::Const => self.infer_const(n, sub, check),
+            TermTag::Sort => {
+                if check && n.is_level_dep() && !self.levels.check_params(n.a, &self.cur_params) {
+                    return Err(Verdict::reject("undeclared universe parameter in Sort"));
+                }
+                let l = self.levels.inst_level(n.a, sub);
+                let succ = self.levels.mk_succ(l);
+                Ok(self.mk_sort(succ))
+            }
+            TermTag::Lam => self.infer_lam(id, n, env, sub, check),
+            TermTag::Pi => self.infer_pi(n, env, sub, check),
+            TermTag::Let => self.infer_let(n, env, sub, check),
+            TermTag::Proj => self.infer_proj(n, env, sub, check),
+            TermTag::NatLit => {
+                if self.nat_ty == 0 {
+                    return Err(Verdict::decline("Nat literal before Nat declaration"));
+                }
+                if check {
+                    let s = self.literals[n.a as usize].as_bytes();
+                    if s.is_empty() || !s.iter().all(|b| b.is_ascii_digit()) {
+                        return Err(Verdict::reject("invalid Nat literal"));
+                    }
+                }
+                Ok(self.mk_const(self.nat_ty, 0))
+            }
+            TermTag::StrLit => {
+                let ops = self.ensure_string_ops()?;
+                Ok(self.mk_const(ops[0], 0))
+            }
+            TermTag::Annot => self.infer(n.a, env, sub, check),
+            TermTag::Bound => {
+                let v = self.env_get(env, n.a)?;
+                self.bound_type(v)
+            }
+        }
+    }
+
+    fn infer_const(&mut self, n: Node, sub: u32, check: bool) -> KResult<ValId> {
+        let Some(&d) = self.decls.get(n.a) else {
+            if self.unsafe_names.contains(&n.a) {
+                return Err(Verdict::reject("safe declaration uses unsafe constant"));
+            }
+            return Err(Verdict::reject(format!(
+                "undeclared constant {}",
+                self.names.format_name(n.a)
+            )));
+        };
+        let expected_n = self.levels.list_slice(d.params_id).len();
+        let got_n = self.levels.list_slice(n.b).len();
+        if expected_n != got_n {
+            return Err(Verdict::reject("constant universe parameter count mismatch"));
+        }
+        if check && n.is_level_dep() && !self.levels.list_check_params(n.b, &self.cur_params) {
+            return Err(Verdict::reject("undeclared universe parameter in Const"));
+        }
+        let ls = self.levels.inst_list(n.b, sub);
+        let c = self.mk_const(n.a, ls);
+        let known = self.store.get_ty(c);
+        if known != VAL_NONE {
+            return Ok(known);
+        }
+        let csub = self.levels.intern_sub(d.params_id, ls);
+        let ty = self.eval(d.ty, ENV_EMPTY, csub)?;
+        if !self.nomemo {
+            self.store.set_ty(c, ty);
+        }
+        Ok(ty)
+    }
+
+    fn infer_lam(&mut self, id: u32, n: Node, env: EnvId, sub: u32, check: bool) -> KResult<ValId> {
+        if check {
+            self.sort_of(n.a, env, sub, true)?;
+        }
+        let dom = self.eval(n.a, env, sub)?;
+        if check {
+            let reads = self.node(n.b).reads_zero();
+            let x = if reads {
+                self.binder_local(dom)
+            } else {
+                VAL_UNUSED
+            };
+            let saved_depth = self.depth;
+            self.depth = saved_depth + 1;
+            let next_env = self.push_env(env, x);
+            let res = self.infer(n.b, next_env, sub, true);
+            self.depth = saved_depth;
+            res?;
+        }
+        let body_env = if self.fact(n.b).support <= 1 {
+            ENV_EMPTY
+        } else {
+            self.trim_env(env, id)?
+        };
+        self.mk_binder(true, true, n.b, dom, body_env, sub)
+    }
+
+    fn infer_pi(&mut self, n: Node, env: EnvId, sub: u32, check: bool) -> KResult<ValId> {
+        let u1 = self.sort_of(n.a, env, sub, check)?;
+        let reads = self.node(n.b).reads_zero();
+        let x = if reads {
+            let dom = self.eval(n.a, env, sub)?;
+            self.binder_local(dom)
+        } else {
+            VAL_UNUSED
+        };
+        let saved_depth = self.depth;
+        self.depth = saved_depth + 1;
+        let next_env = self.push_env(env, x);
+        let u2_res = self.sort_of(n.b, next_env, sub, check);
+        self.depth = saved_depth;
+        let u2 = u2_res?;
+        let imax = self.levels.mk_imax(u1, u2);
+        Ok(self.mk_sort(imax))
+    }
+
+    fn infer_let(&mut self, n: Node, env: EnvId, sub: u32, check: bool) -> KResult<ValId> {
+        if check {
+            self.sort_of(n.a, env, sub, true)?;
+            let expected = self.eval(n.a, env, sub)?;
+            let actual = self.infer(n.b, env, sub, true)?;
+            if !self.def_eq(actual, expected)? {
+                return Err(Verdict::reject("let value type mismatch"));
+            }
+        }
+        let val = if self.node(n.c).reads_zero() {
+            self.eval(n.b, env, sub)?
+        } else {
+            VAL_UNUSED
+        };
+        let next_env = self.push_env(env, val);
+        self.infer(n.c, next_env, sub, check)
+    }
+
+    fn infer_proj(&mut self, n: Node, env: EnvId, sub: u32, check: bool) -> KResult<ValId> {
+        let struct_ty = self.infer(n.c, env, sub, check)?;
+        let src_val = self.eval(n.c, env, sub)?;
+        self.proj_type(n.a, n.b, src_val, struct_ty)
+    }
+
+    pub fn proj_type(
+        &mut self,
+        type_name: u32,
+        field_idx: u32,
+        src_val: ValId,
+        struct_ty: ValId,
+    ) -> KResult<ValId> {
+        let Some(&st) = self.structures.get(type_name) else {
+            return Err(Verdict::reject("projection of non-structure"));
+        };
+        if st.indexed || field_idx >= st.nfields {
+            return Err(Verdict::reject("invalid structure projection"));
+        }
+        let ty_w = self.whnf(struct_ty)?;
+        let head = self.head_val(ty_w);
+        let hr = self.rec(head);
+        if hr.kind() != ValKind::Const || hr.a != type_name {
+            return Err(Verdict::reject("projection struct type mismatch"));
+        }
+        let np = st.nparams as usize;
+        if self.app_nargs(ty_w) != np {
+            return Err(Verdict::reject("projection parameter count mismatch"));
+        }
+        let ctor_decl = *self
+            .decls
+            .get(st.ctor)
+            .ok_or_else(|| Verdict::reject("missing structure constructor"))?;
+        let plen = self.levels.list_slice(ctor_decl.params_id).len();
+        let ulen = self.levels.list_slice(hr.b).len();
+        if plen != ulen {
+            return Err(Verdict::reject("projection universe count mismatch"));
+        }
+        let sub = self.levels.intern_sub(ctor_decl.params_id, hr.b);
+        let mut cursor = self.eval(ctor_decl.ty, ENV_EMPTY, sub)?;
+        // Apply parameters
+        if np > 0 {
+            let pstart = self.rec(ty_w).b as usize;
+            for i in 0..np {
+                let p = self.store.args[pstart + i];
+                let pi = self.to_pi(cursor)?;
+                cursor = self.enter_binder(pi, p)?;
+            }
+        }
+        // Check Prop projection restriction:
+        // Earlier fields only block projection if the remaining type actually depends on them!
+        let src_is_prop = self.is_prop(ty_w)?;
+        for i in 0..field_idx {
+            let pi = self.to_pi(cursor)?;
+            let r = self.rec(pi);
+            let dom = r.b;
+            let reads = self.node(r.a).reads_zero();
+            if reads && src_is_prop && !self.is_prop(dom)? {
+                return Err(Verdict::reject("dependent projection past data in Prop"));
+            }
+            let arg = if reads {
+                self.mk_proj(type_name, i, src_val)?
+            } else {
+                VAL_UNUSED
+            };
+            cursor = self.enter_binder(pi, arg)?;
+        }
+        let pi = self.to_pi(cursor)?;
+        let field_ty = self.rec(pi).b;
+        if src_is_prop && !self.is_prop(field_ty)? {
+            return Err(Verdict::reject("projection of non-Prop field from Prop"));
+        }
+        Ok(field_ty)
+    }
+
+    #[inline(always)]
+    pub fn to_pi(&mut self, v: ValId) -> KResult<ValId> {
+        let r = self.rec(v);
+        if r.kind() == ValKind::Binder && r.is_pi() {
+            return Ok(v);
+        }
+        let w = self.whnf(v)?;
+        let wr = self.rec(w);
+        if wr.kind() == ValKind::Binder && wr.is_pi() {
+            Ok(w)
+        } else {
+            Err(Verdict::reject("expected function type (Pi)"))
+        }
+    }
+
+    /// Infer an application spine `f a1 ... ak` using:
+    /// - Shared partial-application stopping (`uses >= 2`)
+    /// - Direct beta-redex checking (`inferredex`) when head is a `Lam`
+    /// - Unused argument skipping (`!reads_zero(body)`)
+    /// - Direct bidirectional lambda checking (`check_lambda`) for lambda arguments
+    /// - First-use Pi-spine fusion (`cold_pi` + `follow_pis`)
+    fn infer_spine(&mut self, mut id: u32, env: EnvId, sub: u32, check: bool) -> KResult<ValId> {
+        let base = self.expr_stack.len();
+        let mut n = self.node(id);
+        while n.tag == TermTag::App {
+            self.expr_stack.push(n.b);
+            id = n.a;
+            n = self.node(id);
+            if n.tag == TermTag::App && n.uses >= 2 {
+                break;
+            }
+        }
+        let mut i = self.expr_stack.len();
+        let mut t = if check && n.tag == TermTag::Lam {
+            i -= 1;
+            let arg_id = self.expr_stack[i];
+            self.infer_redex(id, n, env, sub, arg_id)?
+        } else {
+            self.infer(id, env, sub, check)?
+        };
+        while i > base {
+            let p = self.to_pi(t)?;
+            let r = self.rec(p);
+            let body = self.node(r.a);
+            i -= 1;
+            let arg_id = self.expr_stack[i];
+            let x = self.spine_arg(arg_id, env, sub, check, r.b, body)?;
+            if i > base
+                && body.tag == TermTag::Pi
+                && !r.is_typed()
+                && self.probe_fuel < 0
+                && !self.alpha_on
+                && self.cold_pi(p, x)
+            {
+                let (next_t, next_i) = self.follow_pis(r, body, x, i, base, env, sub, check)?;
+                t = next_t;
+                i = next_i;
+            } else {
+                t = self.enter_binder(p, x)?;
+            }
+        }
+        self.expr_stack.truncate(base);
+        Ok(t)
+    }
+
+    fn infer_redex(
+        &mut self,
+        id: u32,
+        n: Node,
+        env: EnvId,
+        sub: u32,
+        arg_id: u32,
+    ) -> KResult<ValId> {
+        self.tick()?;
+        self.sort_of(n.a, env, sub, true)?;
+        let dom = self.eval(n.a, env, sub)?;
+        let reads = self.node(n.b).reads_zero();
+        let local_var = if reads {
+            self.binder_local(dom)
+        } else {
+            VAL_UNUSED
+        };
+        let saved_depth = self.depth;
+        self.depth = saved_depth + 1;
+        let next_env = self.push_env(env, local_var);
+        let body_ty_res = self.infer(n.b, next_env, sub, true);
+        self.depth = saved_depth;
+        let body_ty = body_ty_res?;
+        self.check_arg_type(self.node(arg_id), arg_id, env, sub, dom)?;
+        if !self.val_is_open(body_ty) {
+            return Ok(body_ty);
+        }
+        if body_ty == local_var {
+            return self.eval(arg_id, env, sub);
+        }
+        let trimmed = if self.fact(n.b).support <= 1 {
+            ENV_EMPTY
+        } else {
+            self.trim_env(env, id)?
+        };
+        let p = self.mk_binder(true, true, n.b, dom, trimmed, sub)?;
+        let arg_val = if reads {
+            self.eval(arg_id, env, sub)?
+        } else {
+            VAL_UNUSED
+        };
+        self.enter_binder(p, arg_val)
+    }
+
+    #[inline(always)]
+    fn cold_pi(&mut self, p: ValId, x: ValId) -> bool {
+        let key = pack_u64(p, x);
+        let h = mix_key(key);
+        if self.tables.insts.get(key, h) != 0 {
+            return false;
+        }
+        self.tables.insts.put(key, h, 1u64 << 32);
+        true
+    }
+
+    #[inline(always)]
+    fn check_arg_type(
+        &mut self,
+        an: Node,
+        arg_id: u32,
+        env: EnvId,
+        sub: u32,
+        want: ValId,
+    ) -> KResult<()> {
+        if an.tag == TermTag::Lam {
+            let wr = self.rec(want);
+            if wr.kind() == ValKind::Binder && wr.is_pi() {
+                if !self.check_lambda(arg_id, env, sub, want)? {
+                    return Err(Verdict::reject("application argument type mismatch"));
+                }
+                return Ok(());
+            }
+        }
+        let actual = self.infer(arg_id, env, sub, true)?;
+        if !self.def_eq(actual, want)? {
+            return Err(Verdict::reject("application argument type mismatch"));
+        }
+        Ok(())
+    }
+
+    /// Bidirectional checking of a lambda expression against an expected Pi type `want`.
+    /// Avoids allocating a typed Pi closure and avoids re-inferring the body a second time!
+    pub fn check_lambda(&mut self, mut id: u32, mut env: EnvId, sub: u32, mut want: ValId) -> KResult<bool> {
+        let saved_depth = self.depth;
+        let res = (|| -> KResult<bool> {
+            let mut n = self.node(id);
+            loop {
+                let wr = self.rec(want);
+                if n.tag != TermTag::Lam || wr.kind() != ValKind::Binder || !wr.is_pi() {
+                    break;
+                }
+                self.tick()?;
+                self.sort_of(n.a, env, sub, true)?;
+                let dom = self.eval(n.a, env, sub)?;
+                let wd = wr.b;
+                if dom != wd && !self.def_eq(dom, wd)? {
+                    return Ok(false);
+                }
+                let lam_reads = self.node(n.b).reads_zero();
+                let pi_reads = self.node(wr.a).reads_zero();
+                let x = if lam_reads || pi_reads {
+                    self.binder_local(dom)
+                } else {
+                    VAL_UNUSED
+                };
+                self.depth += 1;
+                env = self.push_env(env, if lam_reads { x } else { VAL_UNUSED });
+                want = self.enter_binder(want, if pi_reads { x } else { VAL_UNUSED })?;
+                id = n.b;
+                n = self.node(id);
+            }
+            let actual = self.infer(id, env, sub, true)?;
+            self.def_eq(actual, want)
+        })();
+        self.depth = saved_depth;
+        res
+    }
+
+    #[inline(always)]
+    fn spine_arg(
+        &mut self,
+        arg_id: u32,
+        env: EnvId,
+        sub: u32,
+        check: bool,
+        dom: ValId,
+        body: Node,
+    ) -> KResult<ValId> {
+        let an = self.node(arg_id);
+        if an.tag == TermTag::Bound {
+            let v = self.env_get(env, an.a)?;
+            if check {
+                let actual = self.bound_type(v)?;
+                if !self.def_eq(actual, dom)? {
+                    return Err(Verdict::reject("application argument type mismatch"));
+                }
+            }
+            return Ok(if body.reads_zero() { v } else { VAL_UNUSED });
+        }
+        if check {
+            self.check_arg_type(an, arg_id, env, sub, dom)?;
+        }
+        if body.reads_zero() {
+            self.eval_with_node(arg_id, an, env, sub)
+        } else {
+            Ok(VAL_UNUSED)
+        }
+    }
+
+    fn follow_pis(
+        &mut self,
+        r: crate::value::ValRec,
+        mut cur_node: Node,
+        mut x: ValId,
+        mut i: usize,
+        base: usize,
+        env: EnvId,
+        sub: u32,
+        check: bool,
+    ) -> KResult<(ValId, usize)> {
+        let mut capture = r.c;
+        let pi_sub = r.d();
+        loop {
+            self.tick()?;
+            capture = if cur_node.is_closed() {
+                ENV_EMPTY
+            } else {
+                self.push_env(capture, x)
+            };
+            let dom = self.eval(cur_node.a, capture, pi_sub)?;
+            let body_id = cur_node.b;
+            let body = self.node(body_id);
+            i -= 1;
+            let arg_id = self.expr_stack[i];
+            x = self.spine_arg(arg_id, env, sub, check, dom, body)?;
+            if i == base || body.tag != TermTag::Pi {
+                let res = if body.tag == TermTag::Bound {
+                    if body.a == 0 {
+                        x
+                    } else {
+                        self.env_get(capture, body.a - 1)?
+                    }
+                } else if body.is_closed() {
+                    self.eval_with_node(body_id, body, ENV_EMPTY, pi_sub)?
+                } else {
+                    let next_cap = self.push_env(capture, x);
+                    self.eval_with_node(body_id, body, next_cap, pi_sub)?
+                };
+                return Ok((res, i));
+            }
+            cur_node = body;
+        }
+    }
+
+    /// Infer the sort level of type expression `id`.
+    pub fn sort_of(&mut self, id: u32, env: EnvId, sub: u32, check: bool) -> KResult<u32> {
+        let ty = self.infer(id, env, sub, check)?;
+        self.ensure_sort_level(ty)
+    }
+
+    #[inline(always)]
+    pub fn ensure_sort_level(&mut self, ty: ValId) -> KResult<u32> {
+        let r = self.rec(ty);
+        if r.kind() == ValKind::Sort {
+            return Ok(r.a);
+        }
+        let w = self.whnf(ty)?;
+        let wr = self.rec(w);
+        if wr.kind() == ValKind::Sort {
+            Ok(wr.a)
+        } else {
+            Err(Verdict::reject("expected a Sort (Type/Prop)"))
+        }
+    }
+
+    /// Infer the type of a semantic `Value` (memoized in `store.ty[v]`).
+    pub fn value_type(&mut self, v: ValId) -> KResult<ValId> {
+        let v = self.force(v)?;
+        let r = self.rec(v);
+        if r.kind() == ValKind::Var {
+            return Ok(r.b);
+        }
+        if !self.nomemo {
+            let known = self.store.get_ty(v);
+            if known != VAL_NONE {
+                return Ok(known);
+            }
+        }
+        let ty = self.value_type_miss(v, r)?;
+        if !self.nomemo {
+            self.store.set_ty(v, ty);
+        }
+        Ok(ty)
+    }
+
+    #[inline(never)]
+    fn value_type_miss(&mut self, v: ValId, r: crate::value::ValRec) -> KResult<ValId> {
+        self.tick()?;
+        match r.kind() {
+            ValKind::Sort => {
+                let s = self.levels.mk_succ(r.a);
+                Ok(self.mk_sort(s))
+            }
+            ValKind::Nat | ValKind::BigNat => {
+                if self.nat_ty == 0 {
+                    return Err(Verdict::decline("Nat value without Nat declaration"));
+                }
+                Ok(self.mk_const(self.nat_ty, 0))
+            }
+            ValKind::Str => {
+                let ops = self.ensure_string_ops()?;
+                Ok(self.mk_const(ops[0], 0))
+            }
+            ValKind::Const => {
+                let Some(&d) = self.decls.get(r.a) else {
+                    return Err(Verdict::reject("undeclared constant in value_type"));
+                };
+                let sub = self.levels.intern_sub(d.params_id, r.b);
+                self.eval(d.ty, ENV_EMPTY, sub)
+            }
+            ValKind::Var => Ok(r.b),
+            ValKind::Proj => {
+                let src_ty = self.value_type(r.b)?;
+                self.proj_type(r.a, r.d(), r.b, src_ty)
+            }
+            ValKind::App => {
+                let mut t = self.value_type(r.a)?;
+                let start = r.b as usize;
+                let len = r.d() as usize;
+                for i in 0..len {
+                    let arg = self.store.args[start + i];
+                    let pi = self.to_pi(t)?;
+                    t = self.enter_binder(pi, arg)?;
+                }
+                Ok(t)
+            }
+            ValKind::Binder => {
+                let dom = self.force(r.b)?;
+                if r.is_pi() {
+                    let u1 = self.value_sort_level(dom)?;
+                    let saved_depth = self.depth;
+                    let x = self.binder_local(dom);
+                    self.depth = saved_depth + 1;
+                    let body_val = self.enter_binder(v, x)?;
+                    let u2_res = self.value_sort_level(body_val);
+                    self.depth = saved_depth;
+                    let u2 = u2_res?;
+                    let imax = self.levels.mk_imax(u1, u2);
+                    Ok(self.mk_sort(imax))
+                } else {
+                    // Type of Lam is Pi(dom, typed_closure(body, env, sub))
+                    self.mk_binder(true, true, r.a, dom, r.c, r.d())
+                }
+            }
+            ValKind::Delayed => {
+                let f = self.force(v)?;
+                self.value_type(f)
+            }
+            ValKind::Unused => Err(Verdict::reject("type of UNUSED value")),
+        }
+    }
+
+    pub fn value_sort_level(&mut self, v: ValId) -> KResult<u32> {
+        let ty = self.value_type(v)?;
+        self.ensure_sort_level(ty)
+    }
+
+    /// Whether `ty` is a proposition (i.e. `value_type(ty) == Sort(0)`).
+    pub fn is_prop(&mut self, ty: ValId) -> KResult<bool> {
+        let lev = self.value_sort_level(ty)?;
+        Ok(self.levels.ueq(lev, LEVEL_ZERO))
+    }
+}

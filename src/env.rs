@@ -1,0 +1,544 @@
+use crate::ast::{
+    CtorMeta, Declaration, DenseIdMap, ExprFacts, FamilyMeta, NameTable, Node, RecInfo, StructInfo,
+    TermTag, SPINE_LIMIT,
+};
+use crate::bignat::BigNat;
+use crate::error::{KResult, Verdict};
+use crate::level::{LevelStore, LEVEL_ZERO};
+use crate::name::NamePool;
+use crate::tables::{Memo64, ScopeWindow};
+use crate::value::{Store, Tables, ValId};
+use std::collections::{HashMap, HashSet};
+
+pub const DECLARATION_FUEL: i64 = 400_000_000;
+pub const ALPHA_ADAPTIVE_STEPS: i64 = 2_000_000;
+pub const VALUE_RETENTION: usize = 65_000_000;
+pub const PROBE_BUDGET: i64 = 16_384;
+pub const CHEAP_PROBE_BUDGET: i64 = 1_024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NatOp {
+    Add = 1,
+    Sub = 2,
+    Mul = 3,
+    Pow = 4,
+    Div = 5,
+    Mod = 6,
+    Gcd = 7,
+    Beq = 8,
+    Ble = 9,
+    Land = 10,
+    Lor = 11,
+    Xor = 12,
+    ShiftLeft = 13,
+    ShiftRight = 14,
+}
+
+#[derive(Clone, Debug)]
+pub enum CachedNat {
+    Small(u64),
+    Big(BigNat),
+}
+
+#[derive(Clone, Debug)]
+pub struct AlphaShape {
+    pub shape: u32,
+    pub slots: Vec<u32>,
+}
+
+pub struct AlphaCache {
+    pub nodes: HashMap<u32, AlphaShape>,
+    pub shapes: HashMap<Vec<u32>, u32>,
+    pub next_shape: u32,
+    pub results: HashMap<Vec<u32>, ValId>,
+}
+
+impl AlphaCache {
+    pub fn new() -> Self {
+        Self {
+            nodes: HashMap::new(),
+            shapes: HashMap::new(),
+            next_shape: 1,
+            results: HashMap::new(),
+        }
+    }
+
+    pub fn clear_results(&mut self) {
+        self.results.clear();
+    }
+}
+
+/// Symbolic hot-rule derivation structures (sound partial evaluation, inspired by nano-lean/alien).
+#[derive(Clone, Copy, Debug)]
+pub enum DeriveNode {
+    Leaf(ValId), // 0 = no usable leaf
+    Split {
+        slot: u16,
+        branch_start: u32,
+        branch_len: u16,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DeriveBranch {
+    pub ctor: u32,
+    pub levels: u32,
+    pub nargs: u16,
+    pub node: u32, // index into DeriveTable.nodes
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DeriveRule {
+    pub arity: u16,
+    pub base_depth: u32,
+    pub root: u32,
+}
+
+/// Encoded in `Memo64` value:
+/// - `0`: unseen
+/// - `1`: Never
+/// - `2..=1023`: Count(v - 1)
+/// - `>= 1024`: Rule(v - 1024)
+pub const HOT_NEVER: u64 = 1;
+pub const HOT_RULE_BASE: u64 = 1024;
+
+pub struct DeriveTable {
+    pub hot: Memo64,
+    pub rules: Vec<DeriveRule>,
+    pub nodes: Vec<DeriveNode>,
+    pub branches: Vec<DeriveBranch>,
+    pub num_derived: u32,
+    pub fires: u64,
+}
+
+impl DeriveTable {
+    pub fn new() -> Self {
+        Self {
+            hot: Memo64::new(512),
+            rules: Vec::new(),
+            nodes: Vec::new(),
+            branches: Vec::new(),
+            num_derived: 0,
+            fires: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.hot.clear();
+        self.rules.clear();
+        self.nodes.clear();
+        self.branches.clear();
+        self.num_derived = 0;
+    }
+}
+
+/// Central Lean 4 kernel state.
+pub struct Kernel {
+    pub names: NamePool,
+    pub levels: LevelStore,
+
+    // Export ID -> internal ID mappings
+    pub name_ids: DenseIdMap,
+    pub exp_names: Vec<u32>, // export index -> NamePool ID (index 0 = anonymous = 0)
+    pub level_ids: DenseIdMap,
+    pub exp_levels: Vec<u32>, // export index -> LevelStore ID (index 0 = LEVEL_ZERO = 0)
+    pub term_ids: DenseIdMap,
+
+    // Flat 1-based AST storage (index 0 is dummy sentinel)
+    pub nodes: Vec<Node>,
+    pub facts: Vec<ExprFacts>,
+    pub literals: Vec<String>, // 1-based (index 0 dummy)
+    pub nat_lit_cache: Vec<Option<CachedNat>>,
+
+    // Environment declarations (flat NameTable indexed by NamePool ID)
+    pub decls: NameTable<Declaration>,
+    pub recursors: NameTable<RecInfo>,
+    pub structures: NameTable<StructInfo>,
+    pub constructors: NameTable<CtorMeta>,
+    pub families: NameTable<FamilyMeta>,
+    pub unsafe_names: HashSet<u32>,
+    pub deferred_decline: Option<String>,
+
+    // Durable value store & memo tables
+    pub store: Store,
+    pub tables: Tables,
+
+    // Isolated scratch store & tables for inductive/quotient validation
+    pub scratch_store: Store,
+    pub scratch_tables: Tables,
+
+    // Reusable evaluation/inference stacks
+    pub val_stack: Vec<ValId>,
+    pub expr_stack: Vec<u32>,
+
+    // Current declaration parameters & state
+    pub cur_params_id: u32,
+    pub cur_params: Vec<u32>,
+    pub depth: u32,
+    pub fuel: i64,
+    pub probe_fuel: i64, // < 0 when not inside a bounded probe
+    pub probe_exhausted: bool,
+    pub nomemo: bool,
+    pub deriving: bool,
+    pub alpha_on: bool,
+    pub projection_retry: bool,
+    pub same_fuel: u32,
+    pub rec_depth: u32,
+
+    // Auxiliary caches
+    pub dep_windows: HashMap<(u32, u32), u64>,
+    pub typeformers: Memo64, // (name << 32 | count) -> 1
+    pub alpha: AlphaCache,
+    pub derive: DeriveTable,
+
+    // Certified primitives (0 = not yet declared/validated)
+    pub nat_ty: u32,
+    pub nat_zero: u32,
+    pub nat_succ: u32,
+    pub bool_ty: u32,
+    pub bool_false: u32,
+    pub bool_true: u32,
+    pub quot_ty: u32,
+    pub quot_mk: u32,
+    pub quot_lift: u32,
+    pub quot_ind: u32,
+    pub string_ops: Option<[u32; 6]>, // [String, Char, List.nil, List.cons, Char.ofNat, String.ofList]
+    pub native_nat_ops: NameTable<NatOp>,
+    pub ite_const: u32,
+    pub dec_is_true: u32,
+    pub dec_is_false: u32,
+    pub ite_active: u32,
+
+    // Scratch param buffer for fast declaration parsing
+    pub param_buf: Vec<u32>,
+    pub decl_count: u64,
+    pub is_scratch: bool,
+    pub widened: bool,
+}
+
+impl Kernel {
+    pub fn new() -> Self {
+        let mut name_ids = DenseIdMap::new();
+        name_ids.register(0, 0);
+        let mut level_ids = DenseIdMap::new();
+        level_ids.register(0, 0);
+
+        let mut nodes = Vec::with_capacity(4096);
+        nodes.push(Node::new(TermTag::Bound, 0, 0, 0)); // dummy 0
+        let mut facts = Vec::with_capacity(4096);
+        facts.push(ExprFacts::default()); // dummy 0
+        let mut literals = Vec::with_capacity(256);
+        literals.push(String::new());
+        let mut nat_lit_cache = Vec::with_capacity(256);
+        nat_lit_cache.push(None);
+
+        Self {
+            names: NamePool::new(),
+            levels: LevelStore::new(),
+            name_ids,
+            exp_names: vec![0],
+            level_ids,
+            exp_levels: vec![LEVEL_ZERO],
+            term_ids: DenseIdMap::new(),
+            nodes,
+            facts,
+            literals,
+            nat_lit_cache,
+            decls: NameTable::new(),
+            recursors: NameTable::new(),
+            structures: NameTable::new(),
+            constructors: NameTable::new(),
+            families: NameTable::new(),
+            unsafe_names: HashSet::new(),
+            deferred_decline: None,
+            store: Store::new(1 << 12),
+            tables: Tables::new(true),
+            scratch_store: Store::new(1 << 9),
+            scratch_tables: Tables::new(false),
+            val_stack: Vec::with_capacity(1024),
+            expr_stack: Vec::with_capacity(1024),
+            cur_params_id: 0,
+            cur_params: Vec::new(),
+            depth: 0,
+            fuel: ALPHA_ADAPTIVE_STEPS,
+            probe_fuel: -1,
+            probe_exhausted: false,
+            nomemo: false,
+            deriving: false,
+            alpha_on: false,
+            projection_retry: false,
+            same_fuel: 512,
+            rec_depth: 0,
+            dep_windows: HashMap::new(),
+            typeformers: Memo64::new(1 << 10),
+            alpha: AlphaCache::new(),
+            derive: DeriveTable::new(),
+            nat_ty: 0,
+            nat_zero: 0,
+            nat_succ: 0,
+            bool_ty: 0,
+            bool_false: 0,
+            bool_true: 0,
+            quot_ty: 0,
+            quot_mk: 0,
+            quot_lift: 0,
+            quot_ind: 0,
+            string_ops: None,
+            native_nat_ops: NameTable::new(),
+            ite_const: 0,
+            dec_is_true: 0,
+            dec_is_false: 0,
+            ite_active: 0,
+            param_buf: Vec::with_capacity(16),
+            decl_count: 0,
+            is_scratch: false,
+            widened: false,
+        }
+    }
+
+    pub fn reserve_for_file_size(&mut self, size: usize) {
+        let hint = (size / 52).clamp(1024, 1 << 27);
+        self.nodes.reserve(hint);
+        self.facts.reserve(hint);
+        crate::tables::advise_hugepage(&self.nodes);
+        crate::tables::advise_hugepage(&self.facts);
+        let n_hint = (size / 512).clamp(1024, 1 << 23);
+        self.exp_names.reserve(n_hint);
+        if size >= (64 << 10) {
+            let v_hint = (size / 52).clamp(1 << 12, 1 << 24);
+            self.store.reserve_vals(v_hint);
+            self.store.envs.reserve(v_hint);
+            self.store.args.reserve(v_hint * 2);
+            crate::tables::advise_hugepage(&self.store.envs);
+            crate::tables::advise_hugepage(&self.store.args);
+        }
+        if self.tables.reserve_for_file_size(size) {
+            self.widened = true;
+        }
+    }
+
+    #[inline(always)]
+    pub fn node(&self, id: u32) -> Node {
+        unsafe { *self.nodes.get_unchecked(id as usize) }
+    }
+
+    #[inline(always)]
+    pub fn fact(&self, id: u32) -> ExprFacts {
+        unsafe { *self.facts.get_unchecked(id as usize) }
+    }
+
+    #[inline(always)]
+    pub fn lookup_exp_name(&self, raw: u32) -> KResult<u32> {
+        match self.name_ids.lookup(raw) {
+            Some(idx) => Ok(unsafe { *self.exp_names.get_unchecked(idx as usize) }),
+            None => Err(Verdict::reject(format!("unknown name export ID {raw}"))),
+        }
+    }
+
+    #[inline(always)]
+    pub fn lookup_exp_level(&self, raw: u32) -> KResult<u32> {
+        match self.level_ids.lookup(raw) {
+            Some(idx) => Ok(unsafe { *self.exp_levels.get_unchecked(idx as usize) }),
+            None => Err(Verdict::reject(format!("unknown level export ID {raw}"))),
+        }
+    }
+
+    #[inline(always)]
+    pub fn lookup_exp_term(&self, raw: u32) -> KResult<u32> {
+        match self.term_ids.lookup(raw) {
+            Some(idx) => Ok(idx + 1), // 1-based NodeId
+            None => Err(Verdict::reject(format!("unknown expr export ID {raw}"))),
+        }
+    }
+
+    #[inline(always)]
+    pub fn register_exp_name(&mut self, raw: u32, name_id: u32) -> KResult<()> {
+        let idx = self.exp_names.len() as u32;
+        if !self.name_ids.register(raw, idx) {
+            return Err(Verdict::reject(format!("duplicate name export ID {raw}")));
+        }
+        self.exp_names.push(name_id);
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn register_exp_level(&mut self, raw: u32, level_id: u32) -> KResult<()> {
+        let idx = self.exp_levels.len() as u32;
+        if !self.level_ids.register(raw, idx) {
+            return Err(Verdict::reject(format!("duplicate level export ID {raw}")));
+        }
+        self.exp_levels.push(level_id);
+        Ok(())
+    }
+
+    /// Add an App node directly (hottest path during NDJSON import!).
+    #[inline(always)]
+    pub fn add_app_node(&mut self, raw: u32, fn_id: u32, arg_id: u32) -> KResult<()> {
+        let arg_node = self.node(arg_id);
+        let bound = if arg_node.tag == TermTag::Bound {
+            arg_node.a + 1
+        } else {
+            0
+        };
+        let fn_node = self.node(fn_id);
+        if fn_node.tag == TermTag::App && fn_node.uses < 2 {
+            unsafe {
+                self.nodes.get_unchecked_mut(fn_id as usize).uses = fn_node.uses + 1;
+            }
+        }
+        let prefix = fn_node.short_spine_len();
+        let slen = (prefix + 1).min(SPINE_LIMIT);
+        let ff = self.fact(fn_id);
+        let af = self.fact(arg_id);
+        let facts = ExprFacts {
+            mask: ff.mask | af.mask,
+            support: ff.support.max(af.support),
+            level_dep: ff.level_dep | af.level_dep,
+        };
+        let node = Node {
+            tag: TermTag::App,
+            flags: (slen << 3) | facts.to_flags(),
+            uses: 0,
+            a: fn_id,
+            b: arg_id,
+            c: bound,
+        };
+        let idx = (self.nodes.len() - 1) as u32;
+        if !self.term_ids.register(raw, idx) {
+            return Err(Verdict::reject(format!("duplicate expr export ID {raw}")));
+        }
+        self.nodes.push(node);
+        self.facts.push(facts);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn add_node(&mut self, raw: u32, mut node: Node) -> KResult<()> {
+        let facts = match node.tag {
+            TermTag::App => return self.add_app_node(raw, node.a, node.b),
+            TermTag::Lam | TermTag::Pi => {
+                let df = self.fact(node.a);
+                let bf = self.fact(node.b);
+                ExprFacts {
+                    mask: df.mask | bf.under_binder(),
+                    support: df.support.max(bf.support.saturating_sub(1)),
+                    level_dep: df.level_dep | bf.level_dep,
+                }
+            }
+            TermTag::Let => {
+                let tf = self.fact(node.a);
+                let vf = self.fact(node.b);
+                let bf = self.fact(node.c);
+                ExprFacts {
+                    mask: tf.mask | vf.mask | bf.under_binder(),
+                    support: tf.support.max(vf.support).max(bf.support.saturating_sub(1)),
+                    level_dep: tf.level_dep | vf.level_dep | bf.level_dep,
+                }
+            }
+            TermTag::Bound => {
+                let idx = node.a;
+                ExprFacts {
+                    mask: if idx < 64 { 1u64 << idx } else { 0 },
+                    support: idx + 1,
+                    level_dep: false,
+                }
+            }
+            TermTag::Sort => ExprFacts {
+                mask: 0,
+                support: 0,
+                level_dep: self.levels.has_param(node.a),
+            },
+            TermTag::Const => ExprFacts {
+                mask: 0,
+                support: 0,
+                level_dep: self.levels.list_has_param(node.b),
+            },
+            TermTag::Proj => self.fact(node.c),
+            TermTag::Annot => self.fact(node.a),
+            TermTag::NatLit | TermTag::StrLit => ExprFacts::default(),
+        };
+        node.flags |= facts.to_flags();
+        let idx = (self.nodes.len() - 1) as u32;
+        if !self.term_ids.register(raw, idx) {
+            return Err(Verdict::reject(format!("duplicate expr export ID {raw}")));
+        }
+        self.nodes.push(node);
+        self.facts.push(facts);
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn tick(&mut self) -> KResult<()> {
+        self.fuel -= 1;
+        if self.fuel <= 0 {
+            self.out_of_fuel()?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn out_of_fuel(&mut self) -> KResult<()> {
+        if self.probe_fuel >= 0 {
+            self.probe_exhausted = true;
+            return Err(Verdict::decline("__probe__"));
+        }
+        if !self.alpha_on {
+            self.alpha_on = true;
+            self.ite_active = self.ite_const;
+            self.fuel = DECLARATION_FUEL - ALPHA_ADAPTIVE_STEPS;
+            return Ok(());
+        }
+        Err(Verdict::decline("conversion step limit"))
+    }
+
+    #[inline(always)]
+    pub fn is_taken(&self, name_id: u32) -> bool {
+        self.decls.contains(name_id)
+            || (!self.unsafe_names.is_empty() && self.unsafe_names.contains(&name_id))
+    }
+
+    pub fn reset_durable_values(&mut self) {
+        self.tables.clear();
+        self.store.clear();
+        self.alpha.clear_results();
+        self.derive.clear();
+    }
+
+    /// Execute closure inside isolated scratch store & tables (for inductive/quotient checking).
+    pub fn with_scratch<R>(&mut self, f: impl FnOnce(&mut Self) -> KResult<R>) -> KResult<R> {
+        std::mem::swap(&mut self.store, &mut self.scratch_store);
+        std::mem::swap(&mut self.tables, &mut self.scratch_tables);
+        let prev_scratch = self.is_scratch;
+        let prev_deriving = self.deriving;
+        self.is_scratch = true;
+        self.deriving = true; // disable rule derivation in scratch store
+        let res = f(self);
+        self.is_scratch = prev_scratch;
+        self.deriving = prev_deriving;
+        self.tables.recycle();
+        self.store.clear();
+        std::mem::swap(&mut self.store, &mut self.scratch_store);
+        std::mem::swap(&mut self.tables, &mut self.scratch_tables);
+        res
+    }
+}
+
+/// Helper to make a `ScopeWindow` key from two u32s.
+#[inline(always)]
+pub fn pack_u64(a: u32, b: u32) -> u64 {
+    ((a as u64) << 32) | (b as u64)
+}
+
+#[inline(always)]
+pub fn ordered_pair(a: u32, b: u32) -> u64 {
+    if a <= b {
+        pack_u64(a, b)
+    } else {
+        pack_u64(b, a)
+    }
+}
+
+#[allow(dead_code)]
+pub fn _check_scope_window_used(_: &ScopeWindow) {}
