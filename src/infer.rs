@@ -1,3 +1,9 @@
+//! Bidirectional type inference and checking over `lean4export` AST nodes.
+//!
+//! Architectural inspirations: `Lean.jl` (`uses >= 2` shared partial-application stopping,
+//! agreeing-environment `infer_agrees` caching, first-use `Pi`-spine fusion, direct redex checking)
+//! and `Pestka`/`Gruszka` (skipping unused binder arguments). See `ACKNOWLEDGMENTS.md`.
+
 use crate::alpha::{ALPHA_CHECK, ALPHA_INFER};
 use crate::ast::{Node, TermTag};
 use crate::env::{pack_u64, Kernel};

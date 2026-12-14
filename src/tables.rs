@@ -1,3 +1,8 @@
+//! Compact cache-aligned hash tables and direct-mapped memo windows.
+//!
+//! Direct-mapped `ScopeWindow`/`TrimWindow` design inspired by `Lean.jl`; transparent hugepage
+//! (`MADV_HUGEPAGE`) arena allocation inspired by `slean`. See `ACKNOWLEDGMENTS.md`.
+
 use crate::name::fast_hash_u64;
 use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
 

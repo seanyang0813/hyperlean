@@ -1,3 +1,8 @@
+//! Fast NDJSON (`lean4export` 3.1.0) record reader.
+//!
+//! Decimal integer parsing (`swar_digits`, `fast_u32`, `fast_u64`) uses Daniel Lemire's
+//! 3-multiply SWAR 8-digit algorithm (https://lemire.me/blog/2022/01/21/swar-explained-parsing-eight-digits/).
+
 use crate::ast::{Node, TermTag, HINT_ABBREV, HINT_OPAQUE};
 use crate::decl::DeclKind;
 use crate::env::Kernel;

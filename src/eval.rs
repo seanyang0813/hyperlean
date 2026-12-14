@@ -1,3 +1,9 @@
+//! Normalization-by-evaluation (NbE) evaluator, hash-consed value constructors, and skip-2 environments.
+//!
+//! Architectural inspirations: `Lean.jl` (hash-consed NbE values, skip-2 environments, direct-mapped
+//! agreeing-environment `ScopeWindow` caching, adaptive `ite` short-circuiting) and `Pestka`/`Gruszka`
+//! (skipping unused binder arguments). See `ACKNOWLEDGMENTS.md`.
+
 use crate::ast::{Node, TermTag};
 use crate::bignat::BigNat;
 use crate::env::{pack_u64, CachedNat, Kernel};

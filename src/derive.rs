@@ -1,3 +1,7 @@
+//! Sound symbolic partial evaluation / hot-rule derivation for frequently unfolded definitions.
+//!
+//! Inspired by symbolic rule specialization concepts in `nano-lean` and `alien`. See `ACKNOWLEDGMENTS.md`.
+
 use crate::ast::{Declaration, TermTag};
 use crate::env::{
     pack_u64, DeriveBranch, DeriveNode, DeriveRule, Kernel, HOT_NEVER, HOT_RULE_BASE,

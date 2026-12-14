@@ -1,3 +1,9 @@
+//! Weak-head normal form (`whnf` / `whnf_core`), iota/quotient/projection reduction, and certified `Nat` arithmetic.
+//!
+//! Combines `Lean.jl`-inspired `whnf_core` separation and bounded structure-major probes (`whnf_major`)
+//! with `hyperlean`'s 1-byte `head_class` O(1) dispatch, skip-checkpointed `reduce_succ`, and fused
+//! shift-bitfield extraction. See `ACKNOWLEDGMENTS.md`.
+
 use crate::ast::{Declaration, RecInfo};
 use crate::bignat::BigNat;
 use crate::env::{

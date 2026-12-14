@@ -1,3 +1,9 @@
+//! `hyperlean`: an independent, single-threaded, zero-dependency Lean 4 kernel checker in Rust.
+//!
+//! Architectural inspirations from `Lean.jl`, `nano-lean`, `alien`, `Gruszka`/`Pestka`, `slean`,
+//! the official Lean 4 kernel, and Daniel Lemire's SWAR integer parsing are documented in
+//! `README.md` and `ACKNOWLEDGMENTS.md`.
+
 mod alpha;
 mod ast;
 mod bignat;
