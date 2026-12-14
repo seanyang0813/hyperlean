@@ -1,6 +1,6 @@
 # hyperlean
 
-A single-threaded, zero-dependency Lean 4 kernel checker written in Rust for `lean4export` NDJSON (`3.1.0`) exports, using normalization by evaluation (NbE).
+A zero-dependency Lean 4 kernel checker written in Rust for `lean4export` NDJSON (`3.1.0`) exports, using normalization by evaluation (NbE) with both single-threaded (`-j 1`, default) and multi-threaded (`-j N`) checking modes.
 
 ## Building & Running
 
@@ -11,8 +11,11 @@ cargo build --release
 # Profile-guided optimization (PGO) build (requires rustup component llvm-tools)
 PGO_CORPUS=/path/to/init.ndjson scripts/build-pgo.sh
 
-# Check an NDJSON export
+# Single-threaded check (default; optimal for total instruction count)
 target/release/hyperlean path/to/export.ndjson
+
+# Multi-threaded check (`-j N`, or `-j 0` to auto-detect CPU cores)
+target/release/hyperlean -j 0 path/to/export.ndjson
 ```
 
 Exit codes follow the [Lean Kernel Arena](https://arena.lean-lang.org/) convention:
@@ -30,6 +33,7 @@ Exit codes follow the [Lean Kernel Arena](https://arena.lean-lang.org/) conventi
 - **Compact hash tables (`src/tables.rs`, `src/eval.rs`)**: 8-byte hash-tagged `SpineTable` for application spines/closures/BigNats, single-probe `Memo64::get_or_slot` / `put_at`, inline `u32` spine comparison, and file-size-proportional upfront reservation.
 - **BigNat slab arena & fused bitfield extraction (`src/bignat.rs`, `src/reduce.rs`)**: Hugepage slab storage for arbitrary-precision limbs, O(1) limb-sampled hashing, and fused `Nat.land` / `Nat.mod` extraction over `Nat.shiftRight`.
 - **Direct-pointer SWAR NDJSON reader (`src/reader.rs`)**: Single-pass pointer loop dispatching on leading JSON keys with SWAR 8-digit integer parsing and `DenseIdMap` sequential fast paths.
+- **Multi-threaded verification (`-j N`, `src/env.rs`, `src/decl.rs`)**: Shares the parsed immutable AST and declaration environment (`Arc<SharedEnv>`) read-only across `std::thread::scope` workers, enforces strict topological visibility via per-declaration `seq` stamps (`d.seq < cur_seq`), schedules declarations in module-scale guided contiguous chunks (preserving monotonic `seq` cache soundness and cross-declaration reuse), and keeps worker arenas L3-resident via per-worker retention limits.
 
 ## Inspirations & Acknowledgments
 

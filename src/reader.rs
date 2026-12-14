@@ -235,6 +235,10 @@ impl Kernel {
             p = unsafe { base.add(next_pos) };
         }
 
+        if self.threads > 1 && !self.pending_decls.is_empty() {
+            self.finish_parallel_checks()?;
+        }
+
         if let Some(reason) = self.deferred_decline.take() {
             return Err(Verdict::decline(reason));
         }
@@ -586,7 +590,7 @@ impl Kernel {
                 return Ok(None);
             }
             let pre_id = self.lookup_exp_name(pre_raw)?;
-            let nid = self.names.intern_str(pre_id, s_bytes);
+            let nid = self.shared_mut().names.intern_str(pre_id, s_bytes);
             self.register_exp_name(id_raw, nid)?;
             return Ok(Some(q.add(3)));
         }
@@ -604,7 +608,7 @@ impl Kernel {
                 return Ok(None);
             }
             let pre_id = self.lookup_exp_name(pre_raw)?;
-            let nid = self.names.intern_num(pre_id, num_val);
+            let nid = self.shared_mut().names.intern_num(pre_id, num_val);
             self.register_exp_name(id_raw, nid)?;
             return Ok(Some(q.add(3)));
         }
@@ -830,13 +834,13 @@ impl Kernel {
             if let Some(s) = obj.get("str") {
                 let pre = self.lookup_exp_name(s.req("pre")?.as_u32()?)?;
                 let txt = s.req("str")?.as_str()?;
-                let nid = self.names.intern_str(pre, txt.as_bytes());
+                let nid = self.shared_mut().names.intern_str(pre, txt.as_bytes());
                 return self.register_exp_name(id_raw, nid);
             } else if let Some(n) = obj.get("num") {
                 let pre = self.lookup_exp_name(n.req("pre")?.as_u32()?)?;
                 let nid = match n.req("i")?.as_u64_or_big()? {
-                    Ok(small) => self.names.intern_num(pre, small),
-                    Err(big) => self.names.intern_bignum(pre, big),
+                    Ok(small) => self.shared_mut().names.intern_num(pre, small),
+                    Err(big) => self.shared_mut().names.intern_bignum(pre, big),
                 };
                 return self.register_exp_name(id_raw, nid);
             } else {
@@ -932,14 +936,14 @@ impl Kernel {
         if let Some(v) = obj.get("natVal") {
             let s = v.as_str()?.to_owned();
             let idx = self.literals.len() as u32;
-            self.literals.push(s);
+            self.shared_mut().literals.push(s);
             self.nat_lit_cache.push(None);
             return Ok(Node::new(TermTag::NatLit, idx, 0, 0));
         }
         if let Some(v) = obj.get("strVal") {
             let s = v.as_str()?.to_owned();
             let idx = self.literals.len() as u32;
-            self.literals.push(s);
+            self.shared_mut().literals.push(s);
             self.nat_lit_cache.push(None);
             return Ok(Node::new(TermTag::StrLit, idx, 0, 0));
         }

@@ -61,7 +61,7 @@ impl Kernel {
                     if id == 0 || self.is_taken(id) {
                         return Err(Verdict::reject("duplicate or anonymous unsafe inductive name"));
                     }
-                    self.unsafe_names.insert(id);
+                    self.shared_mut().unsafe_names.insert(id);
                 }
             }
         }
@@ -87,11 +87,13 @@ impl Kernel {
         }
         self.enter_params(&ps);
         let ty = self.lookup_exp_term(item.req("type")?.as_u32()?)?;
+        let seq = self.next_seq;
         let decl = Declaration {
             params_id: self.cur_params_id,
             ty,
             body: 0,
             height: HINT_OPAQUE,
+            seq,
         };
         Ok((id, decl, ps))
     }
@@ -301,7 +303,7 @@ impl Kernel {
             return Err(Verdict::reject("inductive family does not return a Sort"));
         }
         let term_level = self.rec(terminal).a;
-        self.decls.insert(id, decl);
+        self.shared_mut().decls.insert(id, decl);
 
         // Constructors
         let ctors_json = d.req("ctors")?.as_arr()?;
@@ -390,7 +392,7 @@ impl Kernel {
             return Err(Verdict::reject("incorrect isReflexive flag"));
         }
         for ci in &ctor_infos {
-            self.decls.insert(ci.cid, ci.decl);
+            self.shared_mut().decls.insert(ci.cid, ci.decl);
         }
 
         // Recursor validation
@@ -484,7 +486,7 @@ impl Kernel {
         if !self.rigid(res_final, expected_res)? {
             return Err(Verdict::reject("incorrect recursor return type"));
         }
-        self.decls.insert(rid, rd);
+        self.shared_mut().decls.insert(rid, rd);
 
         // Computation rules
         let rus = self.param_levels(&rps);
@@ -562,49 +564,53 @@ impl Kernel {
         }
 
         // Install recursor, family, constructors, structure, and Nat/Bool primitives!
-        self.recursors.insert(
-            rid,
-            RecInfo {
-                nparams: np as u32,
-                nmotives: 1,
-                nindices: ni as u32,
-                nminors: ctor_infos.len() as u32,
-                k: is_k,
-                rules: rules_out,
-            },
-        );
-        self.set_head_class(rid, crate::env::HC_REC);
-        self.families.insert(
-            id,
-            FamilyMeta {
-                nparams: np as u32,
-                nindices: ni as u32,
-                ctors: ctor_ids.clone(),
-            },
-        );
-        for ci in &ctor_infos {
-            self.constructors.insert(
-                ci.cid,
-                CtorMeta {
-                    family: id,
+        let ind_seq = self.alloc_seq();
+        {
+            let sh = self.shared_mut();
+            sh.recursors.insert(
+                rid,
+                RecInfo {
                     nparams: np as u32,
-                    nfields: ci.fields.len() as u32,
+                    nmotives: 1,
+                    nindices: ni as u32,
+                    nminors: ctor_infos.len() as u32,
+                    k: is_k,
+                    rules: rules_out,
                 },
             );
-        }
-        if ctor_infos.len() == 1 {
-            self.structures.insert(
+            sh.families.insert(
                 id,
-                StructInfo {
-                    ctor: ctor_infos[0].cid,
+                FamilyMeta {
                     nparams: np as u32,
-                    nfields: ctor_infos[0].fields.len() as u32,
-                    indexed: ni != 0,
-                    recursive: is_rec,
-                    proof_eta: !nonzero && singleton,
+                    nindices: ni as u32,
+                    ctors: ctor_ids.clone(),
                 },
             );
+            for ci in &ctor_infos {
+                sh.constructors.insert(
+                    ci.cid,
+                    CtorMeta {
+                        family: id,
+                        nparams: np as u32,
+                        nfields: ci.fields.len() as u32,
+                    },
+                );
+            }
+            if ctor_infos.len() == 1 {
+                sh.structures.insert(
+                    id,
+                    StructInfo {
+                        ctor: ctor_infos[0].cid,
+                        nparams: np as u32,
+                        nfields: ctor_infos[0].fields.len() as u32,
+                        indexed: ni != 0,
+                        recursive: is_rec,
+                        proof_eta: !nonzero && singleton,
+                    },
+                );
+            }
         }
+        self.set_head_class(rid, crate::env::HC_REC);
 
         // Recognize exact Nat & Bool inductive shapes!
         if ps.is_empty() && np == 0 && ni == 0 && ctor_infos.len() == 2 && self.levels.ueq(term_level, one) {
@@ -616,9 +622,13 @@ impl Kernel {
                 && self.names.lookup_str(id, b"zero") == Some(ctor_ids[0])
                 && self.names.lookup_str(id, b"succ") == Some(ctor_ids[1])
             {
-                self.nat_ty = id;
-                self.nat_zero = ctor_ids[0];
-                self.nat_succ = ctor_ids[1];
+                {
+                    let sh = self.shared_mut();
+                    sh.nat_ty = id;
+                    sh.nat_seq = ind_seq;
+                    sh.nat_zero = ctor_ids[0];
+                    sh.nat_succ = ctor_ids[1];
+                }
                 self.set_head_class(ctor_ids[0], crate::env::HC_NAT_ZERO);
                 self.set_head_class(ctor_ids[1], crate::env::HC_NAT_SUCC);
             } else if self.names.lookup_str(0, b"Bool") == Some(id)
@@ -627,9 +637,10 @@ impl Kernel {
                 && self.names.lookup_str(id, b"false") == Some(ctor_ids[0])
                 && self.names.lookup_str(id, b"true") == Some(ctor_ids[1])
             {
-                self.bool_ty = id;
-                self.bool_false = ctor_ids[0];
-                self.bool_true = ctor_ids[1];
+                let sh = self.shared_mut();
+                sh.bool_ty = id;
+                sh.bool_false = ctor_ids[0];
+                sh.bool_true = ctor_ids[1];
             }
         }
         Ok(())
@@ -761,7 +772,7 @@ impl Kernel {
         let sort_is_zero = self.levels.ueq(base_sort, LEVEL_ZERO);
 
         for &(fid, fd) in &outer_decls {
-            self.decls.insert(fid, fd);
+            self.shared_mut().decls.insert(fid, fd);
         }
 
         // Validate constructor metadata
@@ -901,7 +912,7 @@ impl Kernel {
             }
         }
         for (&cid, &(cd, _)) in &ctor_meta_map {
-            self.decls.insert(cid, cd);
+            self.shared_mut().decls.insert(cid, cd);
         }
 
         // Recursor names & validation
@@ -1018,7 +1029,7 @@ impl Kernel {
             if !self.rigid(res_f, exp_res)? {
                 return Err(Verdict::reject("incorrect nested recursor result"));
             }
-            self.decls.insert(rid, rd);
+            self.shared_mut().decls.insert(rid, rd);
             rec_decls.push((rid, rd, rps));
         }
 
@@ -1105,7 +1116,7 @@ impl Kernel {
                     direct_rec_fields: direct,
                 });
             }
-            self.recursors.insert(
+            self.shared_mut().recursors.insert(
                 rid,
                 RecInfo {
                     nparams: np as u32,
@@ -1120,39 +1131,43 @@ impl Kernel {
         }
 
         // Install outer families, constructors, and structures
-        for (i, &fid) in ids.iter().enumerate() {
-            let ctors = &ctor_lists[i];
-            let ni = fam_indices[i].len() as u32;
-            self.families.insert(
-                fid,
-                FamilyMeta {
-                    nparams: np as u32,
-                    nindices: ni,
-                    ctors: ctors.clone(),
-                },
-            );
-            for (&cid, spec) in ctors.iter().zip(minors[i].iter()) {
-                self.constructors.insert(
-                    cid,
-                    CtorMeta {
-                        family: fid,
-                        nparams: np as u32,
-                        nfields: spec.fields.len() as u32,
-                    },
-                );
-            }
-            if ctors.len() == 1 {
-                self.structures.insert(
+        let _ind_seq = self.alloc_seq();
+        {
+            let sh = self.shared_mut();
+            for (i, &fid) in ids.iter().enumerate() {
+                let ctors = &ctor_lists[i];
+                let ni = fam_indices[i].len() as u32;
+                sh.families.insert(
                     fid,
-                    StructInfo {
-                        ctor: ctors[0],
+                    FamilyMeta {
                         nparams: np as u32,
-                        nfields: minors[i][0].fields.len() as u32,
-                        indexed: ni != 0,
-                        recursive: is_rec,
-                        proof_eta: false,
+                        nindices: ni,
+                        ctors: ctors.clone(),
                     },
                 );
+                for (&cid, spec) in ctors.iter().zip(minors[i].iter()) {
+                    sh.constructors.insert(
+                        cid,
+                        CtorMeta {
+                            family: fid,
+                            nparams: np as u32,
+                            nfields: spec.fields.len() as u32,
+                        },
+                    );
+                }
+                if ctors.len() == 1 {
+                    sh.structures.insert(
+                        fid,
+                        StructInfo {
+                            ctor: ctors[0],
+                            nparams: np as u32,
+                            nfields: minors[i][0].fields.len() as u32,
+                            indexed: ni != 0,
+                            recursive: is_rec,
+                            proof_eta: false,
+                        },
+                    );
+                }
             }
         }
         Ok(())

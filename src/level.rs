@@ -23,6 +23,7 @@ pub struct LevelNode {
 }
 
 /// Dense universe level store with canonical constructors and exact semantic equivalence (`ueq`).
+#[derive(Clone)]
 pub struct LevelStore {
     pub nodes: Vec<LevelNode>,
     pub successors: Vec<u32>,

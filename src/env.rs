@@ -9,6 +9,8 @@ use crate::name::NamePool;
 use crate::tables::{Memo64, ScopeWindow};
 use crate::value::{Store, Tables, ValId};
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
+use std::sync::Arc;
 
 pub const DECLARATION_FUEL: i64 = 400_000_000;
 pub const ALPHA_ADAPTIVE_STEPS: i64 = 2_000_000;
@@ -23,6 +25,18 @@ pub const HC_REC: u8 = 2;      // Recursor, Quot.lift, Quot.ind
 pub const HC_NAT_ZERO: u8 = 3; // Nat.zero
 pub const HC_NAT_SUCC: u8 = 4; // Nat.succ
 pub const HC_NAT_OP: u8 = 5;   // Certified native binary Nat op (may also unfold)
+
+#[derive(Clone, Copy, Debug)]
+pub struct PendingDecl {
+    pub seq: u32,
+    pub kind: crate::decl::DeclKind,
+    pub name_id: u32,
+    pub params_start: u32,
+    pub params_len: u32,
+    pub params_id: u32,
+    pub ty: u32,
+    pub body: u32, // 0 for axiom
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -141,23 +155,14 @@ impl DeriveTable {
     }
 }
 
-/// Central Lean 4 kernel state.
-pub struct Kernel {
+/// Immutable-after-parse AST & declaration environment shared read-only across parallel workers.
+pub struct SharedEnv {
     pub names: NamePool,
-    pub levels: LevelStore,
-
-    // Export ID -> internal ID mappings
-    pub name_ids: DenseIdMap,
-    pub exp_names: Vec<u32>, // export index -> NamePool ID (index 0 = anonymous = 0)
-    pub level_ids: DenseIdMap,
-    pub exp_levels: Vec<u32>, // export index -> LevelStore ID (index 0 = LEVEL_ZERO = 0)
-    pub term_ids: DenseIdMap,
 
     // Flat 1-based AST storage (index 0 is dummy sentinel)
     pub nodes: Vec<Node>,
     pub facts: Vec<ExprFacts>,
     pub literals: Vec<String>, // 1-based (index 0 dummy)
-    pub nat_lit_cache: Vec<Option<CachedNat>>,
 
     // Environment declarations (flat NameTable indexed by NamePool ID)
     pub decls: NameTable<Declaration>,
@@ -167,6 +172,80 @@ pub struct Kernel {
     pub constructors: NameTable<CtorMeta>,
     pub families: NameTable<FamilyMeta>,
     pub unsafe_names: HashSet<u32>,
+
+    // Certified primitives (0 = not yet declared/validated)
+    pub nat_ty: u32,
+    pub nat_seq: u32,
+    pub nat_zero: u32,
+    pub nat_succ: u32,
+    pub bool_ty: u32,
+    pub bool_false: u32,
+    pub bool_true: u32,
+    pub quot_ty: u32,
+    pub quot_mk: u32,
+    pub quot_lift: u32,
+    pub quot_ind: u32,
+    pub native_nat_ops: NameTable<NatOp>,
+    pub ite_const: u32,
+    pub ite_seq: u32,
+    pub dec_is_true: u32,
+    pub dec_is_false: u32,
+}
+
+impl SharedEnv {
+    pub fn new() -> Self {
+        let mut nodes = Vec::with_capacity(4096);
+        nodes.push(Node::new(TermTag::Bound, 0, 0, 0)); // dummy 0
+        let mut facts = Vec::with_capacity(4096);
+        facts.push(ExprFacts::default()); // dummy 0
+        let mut literals = Vec::with_capacity(256);
+        literals.push(String::new());
+        Self {
+            names: NamePool::new(),
+            nodes,
+            facts,
+            literals,
+            decls: NameTable::new(),
+            head_class: Vec::with_capacity(4096),
+            recursors: NameTable::new(),
+            structures: NameTable::new(),
+            constructors: NameTable::new(),
+            families: NameTable::new(),
+            unsafe_names: HashSet::new(),
+            nat_ty: 0,
+            nat_seq: u32::MAX,
+            nat_zero: 0,
+            nat_succ: 0,
+            bool_ty: 0,
+            bool_false: 0,
+            bool_true: 0,
+            quot_ty: 0,
+            quot_mk: 0,
+            quot_lift: 0,
+            quot_ind: 0,
+            native_nat_ops: NameTable::new(),
+            ite_const: 0,
+            ite_seq: u32::MAX,
+            dec_is_true: 0,
+            dec_is_false: 0,
+        }
+    }
+}
+
+/// Central Lean 4 kernel state (also serves as an isolated worker when checking in parallel).
+pub struct Kernel {
+    pub shared: Arc<SharedEnv>,
+    pub levels: LevelStore,
+
+    // Export ID -> internal ID mappings (used during Phase-1 parse)
+    pub name_ids: DenseIdMap,
+    pub exp_names: Vec<u32>, // export index -> NamePool ID (index 0 = anonymous = 0)
+    pub level_ids: DenseIdMap,
+    pub exp_levels: Vec<u32>, // export index -> LevelStore ID (index 0 = LEVEL_ZERO = 0)
+    pub term_ids: DenseIdMap,
+
+    pub nat_lit_cache: Vec<Option<CachedNat>>,
+    pub string_ops: Option<[u32; 6]>, // [String, Char, List.nil, List.cons, Char.ofNat, String.ofList]
     pub deferred_decline: Option<String>,
 
     // Durable value store & memo tables
@@ -185,6 +264,13 @@ pub struct Kernel {
     // Current declaration parameters & state
     pub cur_params_id: u32,
     pub cur_params: Vec<u32>,
+    pub cur_seq: u32,  // Only decls with `d.seq < cur_seq` are visible (u32::MAX in Phase 1 / -j 1)
+    pub next_seq: u32, // Monotonic 1-based declaration sequence counter
+    pub threads: usize,
+    pub file_size: usize,
+    pub pending_decls: Vec<PendingDecl>,
+    pub pending_params: Vec<u32>,
+
     pub depth: u32,
     pub fuel: i64,
     pub probe_fuel: i64, // < 0 when not inside a bounded probe
@@ -201,23 +287,6 @@ pub struct Kernel {
     pub typeformers: Memo64, // (name << 32 | count) -> 1
     pub alpha: AlphaCache,
     pub derive: DeriveTable,
-
-    // Certified primitives (0 = not yet declared/validated)
-    pub nat_ty: u32,
-    pub nat_zero: u32,
-    pub nat_succ: u32,
-    pub bool_ty: u32,
-    pub bool_false: u32,
-    pub bool_true: u32,
-    pub quot_ty: u32,
-    pub quot_mk: u32,
-    pub quot_lift: u32,
-    pub quot_ind: u32,
-    pub string_ops: Option<[u32; 6]>, // [String, Char, List.nil, List.cons, Char.ofNat, String.ofList]
-    pub native_nat_ops: NameTable<NatOp>,
-    pub ite_const: u32,
-    pub dec_is_true: u32,
-    pub dec_is_false: u32,
     pub ite_active: u32,
 
     // Scratch param buffer for fast declaration parsing
@@ -225,43 +294,36 @@ pub struct Kernel {
     pub decl_count: u64,
     pub is_scratch: bool,
     pub widened: bool,
+    pub retention_limit: usize,
+}
+
+impl Deref for Kernel {
+    type Target = SharedEnv;
+    #[inline(always)]
+    fn deref(&self) -> &SharedEnv {
+        &self.shared
+    }
 }
 
 impl Kernel {
-    pub fn new() -> Self {
+    pub fn new(threads: usize) -> Self {
         let mut name_ids = DenseIdMap::new();
         name_ids.register(0, 0);
         let mut level_ids = DenseIdMap::new();
         level_ids.register(0, 0);
-
-        let mut nodes = Vec::with_capacity(4096);
-        nodes.push(Node::new(TermTag::Bound, 0, 0, 0)); // dummy 0
-        let mut facts = Vec::with_capacity(4096);
-        facts.push(ExprFacts::default()); // dummy 0
-        let mut literals = Vec::with_capacity(256);
-        literals.push(String::new());
         let mut nat_lit_cache = Vec::with_capacity(256);
         nat_lit_cache.push(None);
 
         Self {
-            names: NamePool::new(),
+            shared: Arc::new(SharedEnv::new()),
             levels: LevelStore::new(),
             name_ids,
             exp_names: vec![0],
             level_ids,
             exp_levels: vec![LEVEL_ZERO],
             term_ids: DenseIdMap::new(),
-            nodes,
-            facts,
-            literals,
             nat_lit_cache,
-            decls: NameTable::new(),
-            head_class: Vec::with_capacity(4096),
-            recursors: NameTable::new(),
-            structures: NameTable::new(),
-            constructors: NameTable::new(),
-            families: NameTable::new(),
-            unsafe_names: HashSet::new(),
+            string_ops: None,
             deferred_decline: None,
             store: Store::new(1 << 12),
             tables: Tables::new(true),
@@ -272,6 +334,12 @@ impl Kernel {
             succ_stack: Vec::with_capacity(256),
             cur_params_id: 0,
             cur_params: Vec::new(),
+            cur_seq: u32::MAX,
+            next_seq: 1,
+            threads: threads.max(1),
+            file_size: 0,
+            pending_decls: Vec::new(),
+            pending_params: Vec::new(),
             depth: 0,
             fuel: ALPHA_ADAPTIVE_STEPS,
             probe_fuel: -1,
@@ -286,47 +354,140 @@ impl Kernel {
             typeformers: Memo64::new(1 << 10),
             alpha: AlphaCache::new(),
             derive: DeriveTable::new(),
-            nat_ty: 0,
-            nat_zero: 0,
-            nat_succ: 0,
-            bool_ty: 0,
-            bool_false: 0,
-            bool_true: 0,
-            quot_ty: 0,
-            quot_mk: 0,
-            quot_lift: 0,
-            quot_ind: 0,
-            string_ops: None,
-            native_nat_ops: NameTable::new(),
-            ite_const: 0,
-            dec_is_true: 0,
-            dec_is_false: 0,
             ite_active: 0,
             param_buf: Vec::with_capacity(16),
             decl_count: 0,
             is_scratch: false,
             widened: false,
+            retention_limit: VALUE_RETENTION,
         }
     }
 
-    pub fn reserve_for_file_size(&mut self, size: usize) {
-        let hint = (size / 52).clamp(1024, 1 << 27);
-        self.nodes.reserve(hint);
-        self.facts.reserve(hint);
-        crate::tables::advise_hugepage(&self.nodes);
-        crate::tables::advise_hugepage(&self.facts);
-        let n_hint = (size / 512).clamp(1024, 1 << 23);
-        self.exp_names.reserve(n_hint);
-        if size >= (64 << 10) {
-            let v_hint = (size / 52).clamp(1 << 12, 1 << 24);
+    /// Create an isolated Phase-2 verification worker sharing the read-only `SharedEnv`.
+    pub fn spawn_worker(shared: Arc<SharedEnv>, levels: LevelStore, size_hint: usize) -> Self {
+        let lit_len = shared.literals.len();
+        let mut w = Self {
+            shared,
+            levels,
+            name_ids: DenseIdMap::new(),
+            exp_names: Vec::new(),
+            level_ids: DenseIdMap::new(),
+            exp_levels: Vec::new(),
+            term_ids: DenseIdMap::new(),
+            nat_lit_cache: vec![None; lit_len],
+            string_ops: None,
+            deferred_decline: None,
+            store: Store::new(1 << 12),
+            tables: Tables::new(true),
+            scratch_store: Store::new(16),
+            scratch_tables: Tables::new(false),
+            val_stack: Vec::with_capacity(1024),
+            expr_stack: Vec::with_capacity(1024),
+            succ_stack: Vec::with_capacity(256),
+            cur_params_id: 0,
+            cur_params: Vec::new(),
+            cur_seq: u32::MAX,
+            next_seq: 1,
+            threads: 1,
+            file_size: size_hint,
+            pending_decls: Vec::new(),
+            pending_params: Vec::new(),
+            depth: 0,
+            fuel: ALPHA_ADAPTIVE_STEPS,
+            probe_fuel: -1,
+            probe_exhausted: false,
+            nomemo: false,
+            deriving: false,
+            alpha_on: false,
+            projection_retry: false,
+            same_fuel: 512,
+            rec_depth: 0,
+            dep_windows: HashMap::new(),
+            typeformers: Memo64::new(1 << 10),
+            alpha: AlphaCache::new(),
+            derive: DeriveTable::new(),
+            ite_active: 0,
+            param_buf: Vec::new(),
+            decl_count: 0,
+            is_scratch: false,
+            widened: false,
+            retention_limit: VALUE_RETENTION,
+        };
+        w.reserve_worker_tables(size_hint, true);
+        w
+    }
+
+    /// Mutable access to `SharedEnv` during single-threaded Phase-1 parsing/registration.
+    #[inline(always)]
+    pub fn shared_mut(&mut self) -> &mut SharedEnv {
+        debug_assert_eq!(Arc::strong_count(&self.shared), 1);
+        unsafe { &mut *(Arc::as_ptr(&self.shared) as *mut SharedEnv) }
+    }
+
+    #[inline(always)]
+    pub fn alloc_seq(&mut self) -> u32 {
+        let s = self.next_seq;
+        self.next_seq = s + 1;
+        s
+    }
+
+    #[inline(always)]
+    pub fn get_decl(&self, name: u32) -> Option<Declaration> {
+        let d = *self.decls.get(name)?;
+        if d.seq < self.cur_seq {
+            Some(d)
+        } else {
+            None
+        }
+    }
+
+    pub fn reserve_worker_tables(&mut self, size_hint: usize, parallel: bool) {
+        if parallel {
+            let ret = std::env::var("HYPERLEAN_WORKER_RETENTION")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(800_000);
+            self.retention_limit = ret;
+            if size_hint >= (256 << 10) {
+                let v_hint = (ret / 2).clamp(1 << 12, 1 << 21);
+                self.store.reserve_vals(v_hint);
+                self.store.envs.reserve(v_hint);
+                self.store.args.reserve(v_hint * 2);
+                if self.tables.reserve_for_worker(ret) {
+                    self.widened = true;
+                }
+            }
+            return;
+        }
+        if size_hint >= (64 << 10) {
+            let v_hint = (size_hint / 52).clamp(1 << 12, 1 << 24);
             self.store.reserve_vals(v_hint);
             self.store.envs.reserve(v_hint);
             self.store.args.reserve(v_hint * 2);
             crate::tables::advise_hugepage(&self.store.envs);
             crate::tables::advise_hugepage(&self.store.args);
         }
-        if self.tables.reserve_for_file_size(size) {
+        if self.tables.reserve_for_file_size(size_hint) {
             self.widened = true;
+        }
+    }
+
+    pub fn reserve_for_file_size(&mut self, size: usize) {
+        self.file_size = size;
+        let hint = (size / 52).clamp(1024, 1 << 27);
+        {
+            let sh = self.shared_mut();
+            sh.nodes.reserve(hint);
+            sh.facts.reserve(hint);
+            crate::tables::advise_hugepage(&sh.nodes);
+            crate::tables::advise_hugepage(&sh.facts);
+        }
+        let n_hint = (size / 512).clamp(1024, 1 << 23);
+        self.exp_names.reserve(n_hint);
+        if self.threads == 1 {
+            self.reserve_worker_tables(size, false);
+        } else {
+            self.pending_decls.reserve((size / 4096).clamp(64, 1 << 20));
         }
     }
 
@@ -396,34 +557,36 @@ impl Kernel {
 
     #[inline]
     pub fn set_head_class(&mut self, name: u32, cls: u8) {
+        let sh = self.shared_mut();
         let idx = name as usize;
-        if idx >= self.head_class.len() {
-            self.head_class.resize(idx + 1, HC_INERT);
+        if idx >= sh.head_class.len() {
+            sh.head_class.resize(idx + 1, HC_INERT);
         }
-        self.head_class[idx] = cls;
+        sh.head_class[idx] = cls;
     }
 
     #[inline(always)]
     fn push_node_pair(&mut self, node: Node, facts: ExprFacts) {
-        let len = self.nodes.len();
-        if len == self.nodes.capacity() || len == self.facts.capacity() {
-            self.grow_node_pair();
+        let sh = self.shared_mut();
+        let len = sh.nodes.len();
+        if len == sh.nodes.capacity() || len == sh.facts.capacity() {
+            Self::grow_node_pair(sh);
         }
         unsafe {
-            *self.nodes.as_mut_ptr().add(len) = node;
-            self.nodes.set_len(len + 1);
-            *self.facts.as_mut_ptr().add(len) = facts;
-            self.facts.set_len(len + 1);
+            *sh.nodes.as_mut_ptr().add(len) = node;
+            sh.nodes.set_len(len + 1);
+            *sh.facts.as_mut_ptr().add(len) = facts;
+            sh.facts.set_len(len + 1);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn grow_node_pair(&mut self) {
-        let new_cap = (self.nodes.capacity().max(self.facts.capacity()) * 2).max(4096);
-        let len = self.nodes.len();
-        self.nodes.reserve(new_cap - len);
-        self.facts.reserve(new_cap - len);
+    fn grow_node_pair(sh: &mut SharedEnv) {
+        let new_cap = (sh.nodes.capacity().max(sh.facts.capacity()) * 2).max(4096);
+        let len = sh.nodes.len();
+        sh.nodes.reserve(new_cap - len);
+        sh.facts.reserve(new_cap - len);
     }
 
     /// Add an App node directly (hottest path during NDJSON import!).
@@ -438,7 +601,7 @@ impl Kernel {
         let fn_node = self.node(fn_id);
         if fn_node.tag == TermTag::App && fn_node.uses < 2 {
             unsafe {
-                self.nodes.get_unchecked_mut(fn_id as usize).uses = fn_node.uses + 1;
+                self.shared_mut().nodes.get_unchecked_mut(fn_id as usize).uses = fn_node.uses + 1;
             }
         }
         let prefix = fn_node.short_spine_len();
@@ -538,7 +701,9 @@ impl Kernel {
         }
         if !self.alpha_on {
             self.alpha_on = true;
-            self.ite_active = self.ite_const;
+            if self.ite_const != 0 && self.ite_seq < self.cur_seq {
+                self.ite_active = self.ite_const;
+            }
             self.fuel = DECLARATION_FUEL - ALPHA_ADAPTIVE_STEPS;
             return Ok(());
         }

@@ -1,9 +1,11 @@
 use crate::ast::{Declaration, TermTag, HINT_ABBREV, HINT_OPAQUE};
-use crate::env::{Kernel, ALPHA_ADAPTIVE_STEPS, HC_DEF, VALUE_RETENTION};
+use crate::env::{Kernel, PendingDecl, ALPHA_ADAPTIVE_STEPS, HC_DEF};
 use crate::error::{KResult, Verdict};
 use crate::json::JsonVal;
 use crate::level::LEVEL_ZERO;
 use crate::value::ENV_EMPTY;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeclKind {
@@ -23,7 +25,7 @@ impl Kernel {
 
     pub fn start_declaration(&mut self) {
         let count = self.tables.retained();
-        if count > VALUE_RETENTION {
+        if count > self.retention_limit {
             self.reset_durable_values();
         } else if !self.widened && count > 131_072 {
             self.tables.widen_windows();
@@ -50,7 +52,6 @@ impl Kernel {
         raw_value: Option<u32>,
         hint: u32,
     ) -> KResult<()> {
-        self.start_declaration();
         let name_id = self.lookup_exp_name(raw_name)?;
         if name_id == 0 || self.is_taken(name_id) {
             return Err(Verdict::reject("duplicate or anonymous declaration"));
@@ -84,9 +85,49 @@ impl Kernel {
             }
             &resolved_vec
         };
-        self.enter_params(ps);
-
         let ty = self.lookup_exp_term(raw_type)?;
+        let body = match raw_value {
+            Some(rv) => self.lookup_exp_term(rv)?,
+            None => 0,
+        };
+        let seq = self.alloc_seq();
+
+        // Multi-threaded Phase 1: register declaration with its topological `seq` and defer
+        // type-checking to the parallel Phase-2 worker pool!
+        if self.threads > 1 {
+            let params_id = self.levels.intern_list(ps);
+            let params_start = self.pending_params.len() as u32;
+            self.pending_params.extend_from_slice(ps);
+            let decl = Declaration {
+                params_id,
+                ty,
+                body: if kind == DeclKind::Def { body } else { 0 },
+                height: if kind == DeclKind::Def { hint } else { HINT_OPAQUE },
+                seq,
+            };
+            self.shared_mut().decls.insert(name_id, decl);
+            if kind == DeclKind::Def {
+                self.set_head_class(name_id, HC_DEF);
+                // Certify native Nat.<op> / ite in Phase 1 (only ~15 defs in Init)
+                self.try_certify_def(name_id, seq)?;
+            }
+            self.pending_decls.push(PendingDecl {
+                seq,
+                kind,
+                name_id,
+                params_start,
+                params_len: ps.len() as u32,
+                params_id,
+                ty,
+                body,
+            });
+            self.decl_count += 1;
+            return Ok(());
+        }
+
+        // Single-threaded fast streaming path (zero parallel overhead!)
+        self.start_declaration();
+        self.enter_params(ps);
         let lev = self.sort_of(ty, ENV_EMPTY, 0, true).map_err(|e| match e {
             Verdict::Reject(s) => Verdict::Reject(format!("{}: {s}", self.names.format_name(name_id))),
             Verdict::Decline(s) => Verdict::Decline(format!("{}: {s}", self.names.format_name(name_id))),
@@ -94,29 +135,204 @@ impl Kernel {
         if kind == DeclKind::Thm && !self.levels.ueq(lev, LEVEL_ZERO) {
             return Err(Verdict::reject("theorem type is not a proposition"));
         }
-        let body = match raw_value {
-            Some(rv) => {
-                let b = self.lookup_exp_term(rv)?;
-                self.check_value_against_type(b, ty).map_err(|e| match e {
-                    Verdict::Reject(s) => Verdict::Reject(format!("{}: {s}", self.names.format_name(name_id))),
-                    Verdict::Decline(s) => Verdict::Decline(format!("{}: {s}", self.names.format_name(name_id))),
-                })?;
-                b
-            }
-            None => 0,
-        };
+        if raw_value.is_some() {
+            self.check_value_against_type(body, ty).map_err(|e| match e {
+                Verdict::Reject(s) => Verdict::Reject(format!("{}: {s}", self.names.format_name(name_id))),
+                Verdict::Decline(s) => Verdict::Decline(format!("{}: {s}", self.names.format_name(name_id))),
+            })?;
+        }
         let decl = Declaration {
             params_id: self.cur_params_id,
             ty,
             body: if kind == DeclKind::Def { body } else { 0 },
             height: if kind == DeclKind::Def { hint } else { HINT_OPAQUE },
+            seq,
         };
-        self.decls.insert(name_id, decl);
+        self.shared_mut().decls.insert(name_id, decl);
         if kind == DeclKind::Def {
             self.set_head_class(name_id, HC_DEF);
-            self.try_certify_def(name_id)?;
+            self.try_certify_def(name_id, seq)?;
         }
         self.decl_count += 1;
+        Ok(())
+    }
+
+    /// Check one deferred declaration inside a Phase-2 worker, enforcing strict `d.seq < pd.seq` visibility.
+    pub fn check_pending_decl(&mut self, pd: PendingDecl, params: &[u32]) -> KResult<()> {
+        self.cur_seq = pd.seq;
+        self.start_declaration();
+        self.cur_params.clear();
+        self.cur_params.extend_from_slice(params);
+        self.cur_params_id = pd.params_id;
+
+        let lev = self.sort_of(pd.ty, ENV_EMPTY, 0, true).map_err(|e| match e {
+            Verdict::Reject(s) => Verdict::Reject(format!("{}: {s}", self.names.format_name(pd.name_id))),
+            Verdict::Decline(s) => Verdict::Decline(format!("{}: {s}", self.names.format_name(pd.name_id))),
+        })?;
+        if pd.kind == DeclKind::Thm && !self.levels.ueq(lev, LEVEL_ZERO) {
+            return Err(Verdict::reject("theorem type is not a proposition"));
+        }
+        if pd.kind != DeclKind::Axiom {
+            self.check_value_against_type(pd.body, pd.ty).map_err(|e| match e {
+                Verdict::Reject(s) => Verdict::Reject(format!("{}: {s}", self.names.format_name(pd.name_id))),
+                Verdict::Decline(s) => Verdict::Decline(format!("{}: {s}", self.names.format_name(pd.name_id))),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Phase 2: verify all deferred declarations in parallel using guided contiguous chunks.
+    /// Every worker processes chunks in strictly increasing `seq` order, preserving cache soundness
+    /// and cross-declaration memo reuse while dynamically load-balancing tail stragglers.
+    pub fn finish_parallel_checks(&mut self) -> KResult<()> {
+        let total = self.pending_decls.len();
+        if total == 0 {
+            return Ok(());
+        }
+        let nthreads = self.threads.min(total);
+        if nthreads <= 1 {
+            let pending = std::mem::take(&mut self.pending_decls);
+            let pparams = std::mem::take(&mut self.pending_params);
+            self.reserve_worker_tables(self.file_size, false);
+            let mut first_decline: Option<Verdict> = None;
+            for pd in pending {
+                let ps = &pparams[pd.params_start as usize..(pd.params_start + pd.params_len) as usize];
+                match self.check_pending_decl(pd, ps) {
+                    Ok(()) => {}
+                    Err(e @ Verdict::Reject(_)) => return Err(e),
+                    Err(e @ Verdict::Decline(_)) => {
+                        if first_decline.is_none() {
+                            first_decline = Some(e);
+                        }
+                    }
+                }
+            }
+            self.cur_seq = u32::MAX;
+            return match first_decline {
+                Some(e) => Err(e),
+                None => Ok(()),
+            };
+        }
+
+        // Disable synchronous MADV_HUGEPAGE compaction across concurrent worker threads
+        // to avoid Linux mmap_lock contention when faulting parallel tables!
+        crate::tables::set_use_hugepage(false);
+        let p2_start = std::time::Instant::now();
+
+        let pending = std::mem::take(&mut self.pending_decls);
+        let pparams = std::mem::take(&mut self.pending_params);
+        let per_worker_hint = (self.file_size / nthreads).max(64 << 10);
+
+        let cursor = AtomicUsize::new(0);
+        let stop_reject = AtomicBool::new(false);
+
+        let run_worker_loop = |worker: &mut Kernel| -> (Option<(u32, Verdict)>, Option<(u32, Verdict)>) {
+            let mut best_reject: Option<(u32, Verdict)> = None;
+            let mut best_decline: Option<(u32, Verdict)> = None;
+            loop {
+                if stop_reject.load(Ordering::Relaxed) {
+                    break;
+                }
+                // Module-scale guided contiguous chunks: keeps each worker inside contiguous
+                // Lean modules (minimizing duplicate caches & L3 thrashing) while dynamically
+                // load-balancing the tail!
+                let cur = cursor.load(Ordering::Relaxed);
+                if cur >= total {
+                    break;
+                }
+                let rem = total - cur;
+                let chunk = (rem / (nthreads * 4)).clamp(1, 2048);
+                let start = cursor.fetch_add(chunk, Ordering::Relaxed);
+                if start >= total {
+                    break;
+                }
+                let end = (start + chunk).min(total);
+                for i in start..end {
+                    if stop_reject.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let pd = pending[i];
+                    let ps = &pparams[pd.params_start as usize..(pd.params_start + pd.params_len) as usize];
+                    match worker.check_pending_decl(pd, ps) {
+                        Ok(()) => {}
+                        Err(e @ Verdict::Reject(_)) => {
+                            stop_reject.store(true, Ordering::Relaxed);
+                            if best_reject.as_ref().map_or(true, |(s, _)| pd.seq < *s) {
+                                best_reject = Some((pd.seq, e));
+                            }
+                            break;
+                        }
+                        Err(e @ Verdict::Decline(_)) => {
+                            if best_decline.as_ref().map_or(true, |(s, _)| pd.seq < *s) {
+                                best_decline = Some((pd.seq, e));
+                            }
+                        }
+                    }
+                }
+            }
+            (best_reject, best_decline)
+        };
+
+        let shared = Arc::clone(&self.shared);
+        let base_levels = self.levels.clone();
+
+        let (best_reject, best_decline) = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(nthreads - 1);
+            for _ in 1..nthreads {
+                let sh = Arc::clone(&shared);
+                let lv = base_levels.clone();
+                let f = &run_worker_loop;
+                handles.push(
+                    std::thread::Builder::new()
+                        .stack_size(256 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let mut worker = Kernel::spawn_worker(sh, lv, per_worker_hint);
+                            let res = f(&mut worker);
+                            std::mem::forget(worker);
+                            res
+                        })
+                        .expect("failed to spawn worker thread"),
+                );
+            }
+
+            // Main thread executes as Worker 0!
+            self.reserve_worker_tables(per_worker_hint, true);
+            let mut best_rej: Option<(u32, Verdict)> = None;
+            let mut best_dec: Option<(u32, Verdict)> = None;
+            let (r0, d0) = run_worker_loop(self);
+            if let Some(x) = r0 {
+                best_rej = Some(x);
+            }
+            if let Some(x) = d0 {
+                best_dec = Some(x);
+            }
+
+            for h in handles {
+                let (rj, dc) = h.join().expect("worker thread panicked");
+                if let Some((s, v)) = rj {
+                    if best_rej.as_ref().map_or(true, |(bs, _)| s < *bs) {
+                        best_rej = Some((s, v));
+                    }
+                }
+                if let Some((s, v)) = dc {
+                    if best_dec.as_ref().map_or(true, |(bs, _)| s < *bs) {
+                        best_dec = Some((s, v));
+                    }
+                }
+            }
+            (best_rej, best_dec)
+        });
+        if std::env::var_os("HYPERLEAN_STATS").is_some() {
+            eprintln!("phase2: {:.3}s ({total} decls on {nthreads} threads)", p2_start.elapsed().as_secs_f64());
+        }
+
+        self.cur_seq = u32::MAX;
+        if let Some((_, v)) = best_reject {
+            return Err(v);
+        }
+        if let Some((_, v)) = best_decline {
+            return Err(v);
+        }
         Ok(())
     }
 
@@ -167,13 +383,29 @@ impl Kernel {
         match kind_str {
             "inductive" => {
                 self.start_declaration();
-                self.with_scratch(|k| k.check_inductive(data))?;
+                match self.with_scratch(|k| k.check_inductive(data)) {
+                    Ok(()) => {}
+                    Err(Verdict::Decline(msg)) if self.threads > 1 && !self.pending_decls.is_empty() => {
+                        if self.deferred_decline.is_none() {
+                            self.deferred_decline = Some(msg);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
                 self.decl_count += 1;
                 Ok(())
             }
             "quot" => {
                 self.start_declaration();
-                self.with_scratch(|k| k.check_quotient(data))?;
+                match self.with_scratch(|k| k.check_quotient(data)) {
+                    Ok(()) => {}
+                    Err(Verdict::Decline(msg)) if self.threads > 1 && !self.pending_decls.is_empty() => {
+                        if self.deferred_decline.is_none() {
+                            self.deferred_decline = Some(msg);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
                 self.decl_count += 1;
                 Ok(())
             }
@@ -192,7 +424,7 @@ impl Kernel {
                     if name_id == 0 || self.is_taken(name_id) {
                         return Err(Verdict::reject("duplicate or anonymous unsafe declaration"));
                     }
-                    self.unsafe_names.insert(name_id);
+                    self.shared_mut().unsafe_names.insert(name_id);
                     if self.deferred_decline.is_none() {
                         self.deferred_decline = Some("unsafe or partial declaration".to_string());
                     }

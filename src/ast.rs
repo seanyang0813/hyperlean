@@ -107,6 +107,7 @@ pub struct Declaration {
     pub ty: u32,        // NodeId (1-based)
     pub body: u32,      // NodeId (1-based), 0 if opaque/axiom/thm/ctor/ind/rec/quot
     pub height: u32,    // 0 = opaque, 1..u32::MAX-1 = regular(h)+1, u32::MAX = abbrev
+    pub seq: u32,       // 1-based declaration sequence number for parallel visibility
 }
 
 #[derive(Clone, Debug)]

@@ -10,7 +10,7 @@ impl Kernel {
         if let Some(ops) = self.string_ops {
             return Ok(ops);
         }
-        if self.nat_ty == 0 {
+        if self.nat_ty == 0 || self.nat_seq >= self.cur_seq {
             return Err(Verdict::decline("string literal without validated Nat"));
         }
         let get = |k: &Kernel, path: &[&[u8]]| -> KResult<u32> {
@@ -18,7 +18,7 @@ impl Kernel {
                 .names
                 .lookup_path(path)
                 .ok_or_else(|| Verdict::decline("missing string literal primitive"))?;
-            if !k.decls.contains(id) {
+            if k.get_decl(id).is_none() {
                 return Err(Verdict::decline("undeclared string literal primitive"));
             }
             Ok(id)
@@ -127,7 +127,7 @@ impl Kernel {
 
     /// Certify newly defined Nat operations by verifying their actual defining equations!
     /// Soundness guarantee: a forged `Nat.add` or `Nat.log2` will NOT be certified as native!
-    pub fn try_certify_def(&mut self, name: u32) -> KResult<()> {
+    pub fn try_certify_def(&mut self, name: u32, seq: u32) -> KResult<()> {
         if self.nat_ty == 0 {
             return Ok(());
         }
@@ -152,12 +152,12 @@ impl Kernel {
             };
             if let Some(op) = op {
                 if self.certify_nat_op(name, op) {
-                    self.native_nat_ops.insert(name, op);
+                    self.shared_mut().native_nat_ops.insert(name, op);
                     self.set_head_class(name, crate::env::HC_NAT_OP);
                 }
             }
         } else if self.names.parent(name) == 0 && self.names.is_str(name) && self.names.str_bytes(name) == b"ite" {
-            self.try_certify_ite(name);
+            self.try_certify_ite(name, seq);
         }
         Ok(())
     }
@@ -355,7 +355,7 @@ impl Kernel {
         Ok(true)
     }
 
-    fn try_certify_ite(&mut self, ite_id: u32) {
+    fn try_certify_ite(&mut self, ite_id: u32, seq: u32) {
         let Some(dec_id) = self.names.lookup_path(&[b"Decidable"]) else {
             return;
         };
@@ -385,9 +385,11 @@ impl Kernel {
         self.probe_fuel = saved_probe;
         self.probe_exhausted = saved_exh;
         if ok {
-            self.ite_const = ite_id;
-            self.dec_is_true = is_true;
-            self.dec_is_false = is_false;
+            let sh = self.shared_mut();
+            sh.ite_const = ite_id;
+            sh.ite_seq = seq;
+            sh.dec_is_true = is_true;
+            sh.dec_is_false = is_false;
         }
     }
 

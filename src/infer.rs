@@ -198,7 +198,7 @@ impl Kernel {
             TermTag::Let => self.infer_let(n, env, sub, check),
             TermTag::Proj => self.infer_proj(n, env, sub, check),
             TermTag::NatLit => {
-                if self.nat_ty == 0 {
+                if self.nat_ty == 0 || self.nat_seq >= self.cur_seq {
                     return Err(Verdict::decline("Nat literal before Nat declaration"));
                 }
                 if check {
@@ -222,7 +222,7 @@ impl Kernel {
     }
 
     fn infer_const(&mut self, n: Node, sub: u32, check: bool) -> KResult<ValId> {
-        let Some(&d) = self.decls.get(n.a) else {
+        let Some(d) = self.get_decl(n.a) else {
             if self.unsafe_names.contains(&n.a) {
                 return Err(Verdict::reject("safe declaration uses unsafe constant"));
             }
@@ -701,7 +701,7 @@ impl Kernel {
                 Ok(self.mk_sort(s))
             }
             ValKind::Nat | ValKind::BigNat => {
-                if self.nat_ty == 0 {
+                if self.nat_ty == 0 || self.nat_seq >= self.cur_seq {
                     return Err(Verdict::decline("Nat value without Nat declaration"));
                 }
                 Ok(self.mk_const(self.nat_ty, 0))
@@ -711,7 +711,7 @@ impl Kernel {
                 Ok(self.mk_const(ops[0], 0))
             }
             ValKind::Const => {
-                let Some(&d) = self.decls.get(r.a) else {
+                let Some(d) = self.get_decl(r.a) else {
                     return Err(Verdict::reject("undeclared constant in value_type"));
                 };
                 let sub = self.levels.intern_sub(d.params_id, r.b);

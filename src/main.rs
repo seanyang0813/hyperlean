@@ -65,8 +65,8 @@ impl Drop for MmapGuard {
     }
 }
 
-fn run_checker(path: Option<String>) -> KResult<()> {
-    let mut kernel = Kernel::new();
+fn run_checker(path: Option<String>, threads: usize) -> KResult<()> {
+    let mut kernel = Kernel::new(threads);
     let res = match path {
         Some(p) => {
             let file = File::open(&p)
@@ -121,8 +121,9 @@ fn run_checker(path: Option<String>) -> KResult<()> {
     };
     if std::env::var_os("HYPERLEAN_STATS").is_some() {
         eprintln!(
-            "stats: decls={} nodes={} vals={} envs={} args={} bignats={} spines={}/{} evals={}/{} checked={}/{} verdicts={}/{} closures={}/{} alpha_n={} alpha_r={} derived={} fires={} vstack_cap={}",
+            "stats: decls={} threads={} nodes={} vals={} envs={} args={} bignats={} spines={}/{} evals={}/{} checked={}/{} verdicts={}/{} closures={}/{} alpha_n={} alpha_r={} derived={} fires={} vstack_cap={}",
             kernel.decl_count,
+            kernel.threads,
             kernel.nodes.len(),
             kernel.store.recs.len(),
             kernel.store.envs.len(),
@@ -149,23 +150,51 @@ fn run_checker(path: Option<String>) -> KResult<()> {
     res
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let path = match args.len() {
-        0 => None,
-        1 => Some(args[0].clone()),
-        _ => {
-            eprintln!("usage: hyperlean [export.ndjson]");
+fn parse_threads(s: &str) -> usize {
+    match s.parse::<usize>() {
+        Ok(0) => std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+        Ok(n) => n,
+        Err(_) => {
+            eprintln!("invalid thread count: {s}");
             std::process::exit(3);
         }
-    };
+    }
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut threads: usize = 1;
+    let mut path: Option<String> = None;
+    while let Some(arg) = args.next() {
+        if arg == "-j" || arg == "--threads" {
+            let Some(val) = args.next() else {
+                eprintln!("usage: hyperlean [-j N] [export.ndjson]");
+                std::process::exit(3);
+            };
+            threads = parse_threads(&val);
+        } else if let Some(rest) = arg.strip_prefix("-j") {
+            threads = parse_threads(rest);
+        } else if let Some(rest) = arg.strip_prefix("--threads=") {
+            threads = parse_threads(rest);
+        } else if arg == "-h" || arg == "--help" {
+            eprintln!("usage: hyperlean [-j N] [export.ndjson]");
+            std::process::exit(0);
+        } else if path.is_none() {
+            path = Some(arg);
+        } else {
+            eprintln!("usage: hyperlean [-j N] [export.ndjson]");
+            std::process::exit(3);
+        }
+    }
 
     // Run on a 256 MiB stack thread so deeply nested Lean terms never overflow the stack.
     let builder = std::thread::Builder::new()
         .name("hyperlean-main".into())
         .stack_size(256 * 1024 * 1024);
     let handle = builder
-        .spawn(move || run_checker(path))
+        .spawn(move || run_checker(path, threads))
         .expect("failed to spawn checker thread");
 
     match handle.join() {

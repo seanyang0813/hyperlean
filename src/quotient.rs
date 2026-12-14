@@ -195,25 +195,27 @@ impl Kernel {
             _ => unreachable!(),
         }
 
+        let seq = self.alloc_seq();
         let decl = Declaration {
             params_id: self.cur_params_id,
             ty: ty_node,
             body: 0,
             height: HINT_OPAQUE,
+            seq,
         };
-        self.decls.insert(id, decl);
-        match kind {
-            "type" => self.quot_ty = id,
-            "ctor" => self.quot_mk = id,
-            "lift" => {
-                self.quot_lift = id;
-                self.set_head_class(id, crate::env::HC_REC);
+        {
+            let sh = self.shared_mut();
+            sh.decls.insert(id, decl);
+            match kind {
+                "type" => sh.quot_ty = id,
+                "ctor" => sh.quot_mk = id,
+                "lift" => sh.quot_lift = id,
+                "ind" => sh.quot_ind = id,
+                _ => {}
             }
-            "ind" => {
-                self.quot_ind = id;
-                self.set_head_class(id, crate::env::HC_REC);
-            }
-            _ => {}
+        }
+        if matches!(kind, "lift" | "ind") {
+            self.set_head_class(id, crate::env::HC_REC);
         }
         Ok(())
     }

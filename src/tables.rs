@@ -5,14 +5,24 @@
 
 use crate::name::fast_hash_u64;
 use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MADV_HUGEPAGE: i32 = 14;
 extern "C" {
     fn madvise(addr: *mut u8, length: usize, advice: i32) -> i32;
 }
 
+static USE_HUGEPAGE: AtomicBool = AtomicBool::new(true);
+
+pub fn set_use_hugepage(enabled: bool) {
+    USE_HUGEPAGE.store(enabled, Ordering::Relaxed);
+}
+
 #[inline]
 pub fn advise_hugepage<T>(v: &Vec<T>) {
+    if !USE_HUGEPAGE.load(Ordering::Relaxed) {
+        return;
+    }
     let bytes = v.capacity() * std::mem::size_of::<T>();
     if bytes >= (2 << 20) {
         unsafe {
@@ -31,7 +41,7 @@ pub fn alloc_zeroed_vec<T: Copy>(len: usize) -> Vec<T> {
     if ptr.is_null() {
         handle_alloc_error(layout);
     }
-    if layout.size() >= (2 << 20) {
+    if layout.size() >= (2 << 20) && USE_HUGEPAGE.load(Ordering::Relaxed) {
         unsafe {
             madvise(ptr as *mut u8, layout.size(), MADV_HUGEPAGE);
         }
@@ -288,6 +298,7 @@ impl Memo96 {
 }
 
 /// Exact open-addressing hash table (`u64 -> u64`, `val == 0` means empty).
+#[derive(Clone)]
 pub struct Memo64 {
     pub entries: Vec<ScopeSlot>,
     pub mask: usize,

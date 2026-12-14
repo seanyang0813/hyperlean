@@ -560,4 +560,32 @@ impl Tables {
         }
         false
     }
+
+    /// Compact L3-friendly table reservation for parallel workers (avoids thrashing shared L3 cache
+    /// and eliminates massive concurrent 4KB page-fault contention).
+    pub fn reserve_for_worker(&mut self, retention_limit: usize) -> bool {
+        if retention_limit < 64_000 {
+            return false;
+        }
+        // `retained()` counts spines + evals + envs + checked + inferred + verdicts + closures.
+        // At reset, envs is ~38% of retained, spines ~26%, evals/closures ~13% each, verdicts ~9%, checked ~4%.
+        let envs_cap = ((retention_limit * 2) / 3).next_power_of_two().clamp(1 << 14, 1 << 21);
+        let spines_cap = (retention_limit / 2).next_power_of_two().clamp(1 << 14, 1 << 21);
+        let mid_cap = (retention_limit / 4).next_power_of_two().clamp(1 << 13, 1 << 20);
+        let small_cap = (retention_limit / 8).next_power_of_two().clamp(1 << 12, 1 << 19);
+        self.envs.reserve_empty(envs_cap);
+        self.spines.reserve_empty(spines_cap);
+        self.evals.reserve_empty(mid_cap);
+        self.closures.reserve_empty(mid_cap);
+        self.verdicts.reserve_empty(mid_cap);
+        self.checked.reserve_empty(small_cap);
+        self.inferred.reserve_empty(small_cap >> 1);
+        self.consts.reserve_empty((small_cap >> 2).clamp(1 << 12, 1 << 17));
+        self.agrees.resize_clear(1 << 17);
+        self.infer_agrees.resize_clear(1 << 17);
+        self.heads.resize_clear(1 << 16);
+        self.insts.resize_clear(1 << 17);
+        self.trims.resize_clear(1 << 15);
+        true
+    }
 }
