@@ -205,8 +205,14 @@ impl Kernel {
         match kind {
             "type" => self.quot_ty = id,
             "ctor" => self.quot_mk = id,
-            "lift" => self.quot_lift = id,
-            "ind" => self.quot_ind = id,
+            "lift" => {
+                self.quot_lift = id;
+                self.set_head_class(id, crate::env::HC_REC);
+            }
+            "ind" => {
+                self.quot_ind = id;
+                self.set_head_class(id, crate::env::HC_REC);
+            }
             _ => {}
         }
         Ok(())

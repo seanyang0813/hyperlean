@@ -178,82 +178,85 @@ impl Kernel {
         Ok(args[params.len()..].to_vec())
     }
 
-    /// Check whether semantic value `v` mentions constant `target` anywhere (reducing through WHNF).
+    /// Check whether semantic value `v` syntactically mentions constant `target` (through binders/let-vars).
+    /// Avoids unfolding previously declared constants (which cannot reference a newly-declared inductive!).
     fn mentions(&mut self, v: ValId, target: u32) -> KResult<bool> {
-        let mut visited = vec![0u64; (self.store.recs.len() + 64) >> 6];
-        self.mentions_rec(v, target, &mut visited)
+        let mut cache = [0u32; 256];
+        let mut visits = 0u32;
+        let mut overflow: Option<HashSet<ValId>> = None;
+        self.mentions_rec(v, target, &mut cache, &mut visits, &mut overflow)
     }
 
-    fn mentions_rec(&mut self, v: ValId, target: u32, visited: &mut Vec<u64>) -> KResult<bool> {
+    fn mentions_rec(
+        &mut self,
+        v: ValId,
+        target: u32,
+        cache: &mut [u32; 256],
+        visits: &mut u32,
+        overflow: &mut Option<HashSet<ValId>>,
+    ) -> KResult<bool> {
         let v = self.force(v)?;
-        let idx = v as usize;
-        let word = idx >> 6;
-        if word >= visited.len() {
-            visited.resize(word + 1, 0);
-        }
-        let bit = 1u64 << (idx & 63);
-        if (visited[word] & bit) != 0 {
+        let slot = ((v.wrapping_mul(0x9e37_79b9)) >> 24) as usize;
+        if cache[slot] == v {
             return Ok(false);
         }
-        visited[word] |= bit;
-        let r = self.rec(v);
-        match r.kind() {
-            ValKind::Const => {
-                if r.a == target {
-                    return Ok(true);
-                }
-                if self.decls.get(r.a).map(|d| d.body != 0).unwrap_or(false) {
-                    let w = self.whnf(v)?;
-                    if w != v {
-                        return self.mentions_rec(w, target, visited);
+        if let Some(set) = overflow.as_mut() {
+            if !set.insert(v) {
+                return Ok(false);
+            }
+        } else {
+            *visits += 1;
+            if *visits > 128 {
+                let mut set = HashSet::with_capacity(256);
+                for &x in cache.iter() {
+                    if x != 0 {
+                        set.insert(x);
                     }
                 }
-                Ok(false)
+                set.insert(v);
+                *overflow = Some(set);
             }
+        }
+        cache[slot] = v;
+        let r = self.rec(v);
+        match r.kind() {
+            ValKind::Const => Ok(r.a == target),
             ValKind::App => {
-                if self.mentions_rec(r.a, target, visited)? {
+                if self.mentions_rec(r.a, target, cache, visits, overflow)? {
                     return Ok(true);
                 }
                 let start = r.b as usize;
                 let len = r.d() as usize;
                 for i in 0..len {
                     let a = self.store.args[start + i];
-                    if self.mentions_rec(a, target, visited)? {
+                    if self.mentions_rec(a, target, cache, visits, overflow)? {
                         return Ok(true);
                     }
-                }
-                let w = self.whnf(v)?;
-                if w != v {
-                    return self.mentions_rec(w, target, visited);
                 }
                 Ok(false)
             }
             ValKind::Proj => {
-                if r.a == target || self.mentions_rec(r.b, target, visited)? {
+                if r.a == target {
                     return Ok(true);
                 }
-                let w = self.whnf(v)?;
-                if w != v {
-                    return self.mentions_rec(w, target, visited);
-                }
-                Ok(false)
+                self.mentions_rec(r.b, target, cache, visits, overflow)
             }
             ValKind::Binder => {
                 let dom = self.binder_dom(v)?;
-                if self.mentions_rec(dom, target, visited)? {
+                if self.mentions_rec(dom, target, cache, visits, overflow)? {
                     return Ok(true);
                 }
                 let saved_depth = self.depth;
                 let x = self.mk_var(1 << 27 | saved_depth, dom);
                 self.depth = saved_depth + 1;
                 let body_res = self.enter_binder(v, x);
-                let res = body_res.and_then(|b| self.mentions_rec(b, target, visited));
+                let res = body_res.and_then(|b| self.mentions_rec(b, target, cache, visits, overflow));
                 self.depth = saved_depth;
                 res
             }
             ValKind::Var => {
                 if r.has_let_val() {
-                    self.mentions_rec(r.c, target, visited)
+                    self.mentions_rec(r.c, target, cache, visits, overflow)
                 } else {
                     Ok(false)
                 }
@@ -570,6 +573,7 @@ impl Kernel {
                 rules: rules_out,
             },
         );
+        self.set_head_class(rid, crate::env::HC_REC);
         self.families.insert(
             id,
             FamilyMeta {
@@ -615,6 +619,8 @@ impl Kernel {
                 self.nat_ty = id;
                 self.nat_zero = ctor_ids[0];
                 self.nat_succ = ctor_ids[1];
+                self.set_head_class(ctor_ids[0], crate::env::HC_NAT_ZERO);
+                self.set_head_class(ctor_ids[1], crate::env::HC_NAT_SUCC);
             } else if self.names.lookup_str(0, b"Bool") == Some(id)
                 && ctor_infos[0].fields.is_empty()
                 && ctor_infos[1].fields.is_empty()
@@ -1110,6 +1116,7 @@ impl Kernel {
                     rules: rules_out,
                 },
             );
+            self.set_head_class(rid, crate::env::HC_REC);
         }
 
         // Install outer families, constructors, and structures

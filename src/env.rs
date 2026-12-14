@@ -16,6 +16,14 @@ pub const VALUE_RETENTION: usize = 65_000_000;
 pub const PROBE_BUDGET: i64 = 16_384;
 pub const CHEAP_PROBE_BUDGET: i64 = 1_024;
 
+/// Constant head classification for O(1) WHNF dispatch without touching memo tables.
+pub const HC_INERT: u8 = 0;    // Axiom, Inductive, Theorem, Opaque, normal Ctor
+pub const HC_DEF: u8 = 1;      // Definition with body != 0 (not a native Nat op)
+pub const HC_REC: u8 = 2;      // Recursor, Quot.lift, Quot.ind
+pub const HC_NAT_ZERO: u8 = 3; // Nat.zero
+pub const HC_NAT_SUCC: u8 = 4; // Nat.succ
+pub const HC_NAT_OP: u8 = 5;   // Certified native binary Nat op (may also unfold)
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum NatOp {
@@ -153,6 +161,7 @@ pub struct Kernel {
 
     // Environment declarations (flat NameTable indexed by NamePool ID)
     pub decls: NameTable<Declaration>,
+    pub head_class: Vec<u8>,
     pub recursors: NameTable<RecInfo>,
     pub structures: NameTable<StructInfo>,
     pub constructors: NameTable<CtorMeta>,
@@ -171,6 +180,7 @@ pub struct Kernel {
     // Reusable evaluation/inference stacks
     pub val_stack: Vec<ValId>,
     pub expr_stack: Vec<u32>,
+    pub succ_stack: Vec<ValId>,
 
     // Current declaration parameters & state
     pub cur_params_id: u32,
@@ -246,6 +256,7 @@ impl Kernel {
             literals,
             nat_lit_cache,
             decls: NameTable::new(),
+            head_class: Vec::with_capacity(4096),
             recursors: NameTable::new(),
             structures: NameTable::new(),
             constructors: NameTable::new(),
@@ -258,6 +269,7 @@ impl Kernel {
             scratch_tables: Tables::new(false),
             val_stack: Vec::with_capacity(1024),
             expr_stack: Vec::with_capacity(1024),
+            succ_stack: Vec::with_capacity(256),
             cur_params_id: 0,
             cur_params: Vec::new(),
             depth: 0,
@@ -372,6 +384,48 @@ impl Kernel {
         Ok(())
     }
 
+    #[inline(always)]
+    pub fn head_class(&self, name: u32) -> u8 {
+        let idx = name as usize;
+        if idx < self.head_class.len() {
+            unsafe { *self.head_class.get_unchecked(idx) }
+        } else {
+            HC_INERT
+        }
+    }
+
+    #[inline]
+    pub fn set_head_class(&mut self, name: u32, cls: u8) {
+        let idx = name as usize;
+        if idx >= self.head_class.len() {
+            self.head_class.resize(idx + 1, HC_INERT);
+        }
+        self.head_class[idx] = cls;
+    }
+
+    #[inline(always)]
+    fn push_node_pair(&mut self, node: Node, facts: ExprFacts) {
+        let len = self.nodes.len();
+        if len == self.nodes.capacity() || len == self.facts.capacity() {
+            self.grow_node_pair();
+        }
+        unsafe {
+            *self.nodes.as_mut_ptr().add(len) = node;
+            self.nodes.set_len(len + 1);
+            *self.facts.as_mut_ptr().add(len) = facts;
+            self.facts.set_len(len + 1);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_node_pair(&mut self) {
+        let new_cap = (self.nodes.capacity().max(self.facts.capacity()) * 2).max(4096);
+        let len = self.nodes.len();
+        self.nodes.reserve(new_cap - len);
+        self.facts.reserve(new_cap - len);
+    }
+
     /// Add an App node directly (hottest path during NDJSON import!).
     #[inline(always)]
     pub fn add_app_node(&mut self, raw: u32, fn_id: u32, arg_id: u32) -> KResult<()> {
@@ -408,8 +462,7 @@ impl Kernel {
         if !self.term_ids.register(raw, idx) {
             return Err(Verdict::reject(format!("duplicate expr export ID {raw}")));
         }
-        self.nodes.push(node);
-        self.facts.push(facts);
+        self.push_node_pair(node, facts);
         Ok(())
     }
 
@@ -463,8 +516,7 @@ impl Kernel {
         if !self.term_ids.register(raw, idx) {
             return Err(Verdict::reject(format!("duplicate expr export ID {raw}")));
         }
-        self.nodes.push(node);
-        self.facts.push(facts);
+        self.push_node_pair(node, facts);
         Ok(())
     }
 

@@ -192,7 +192,7 @@ impl Kernel {
         let header_line = strip_cr(&data[..first_nl]);
         self.check_header(header_line)?;
 
-        let mut pos = if first_nl < data.len() {
+        let pos = if first_nl < data.len() {
             first_nl + 1
         } else {
             data.len()
@@ -203,22 +203,31 @@ impl Kernel {
         let safe_end = data.len().saturating_sub(64);
         let base = data.as_ptr();
         let end_ptr = unsafe { base.add(data.len()) };
+        let safe_ptr = unsafe { base.add(safe_end) };
 
-        while pos < data.len() {
-            line_no += 1;
-            if pos < safe_end {
-                let p = unsafe { base.add(pos) };
+        let mut p = unsafe { base.add(pos) };
+        while p < end_ptr {
+            while p < safe_ptr {
+                line_no += 1;
                 if let Some(next_p) = unsafe { self.try_fast_record(p, end_ptr)? } {
-                    pos = unsafe { next_p.offset_from(base) as usize };
-                    continue;
+                    p = next_p;
+                } else {
+                    line_no -= 1;
+                    break;
                 }
             }
-            let nl = memchr_nl(data, pos).unwrap_or(data.len());
-            let line = strip_cr(&data[pos..nl]);
+            if p >= end_ptr {
+                break;
+            }
+            line_no += 1;
+            let cur_pos = unsafe { p.offset_from(base) as usize };
+            let nl = memchr_nl(data, cur_pos).unwrap_or(data.len());
+            let line = strip_cr(&data[cur_pos..nl]);
             if !line.is_empty() {
                 self.process_slow_line(line).map_err(|e| attach_line(e, line_no))?;
             }
-            pos = if nl < data.len() { nl + 1 } else { data.len() };
+            let next_pos = if nl < data.len() { nl + 1 } else { data.len() };
+            p = unsafe { base.add(next_pos) };
         }
 
         if let Some(reason) = self.deferred_decline.take() {
@@ -243,12 +252,12 @@ impl Kernel {
     /// or `Err(Verdict)` on a semantic/reference error.
     #[inline(always)]
     unsafe fn try_fast_record(&mut self, p: *const u8, end: *const u8) -> KResult<Option<*const u8>> {
+        let w = load64(p);
         // Hot #1 (~80.4% of all lines!): `{"app":{"arg":A,"fn":F},"ie":ID}\n`
-        if load64(p) == u64::from_le_bytes(*b"{\"app\":{") {
+        if w == u64::from_le_bytes(*b"{\"app\":{") {
             return self.fast_app(p);
         }
-        // Check first 4 bytes to dispatch directly!
-        let w = load64(p);
+        // Check byte 2 to dispatch directly!
         let b2 = ((w >> 16) & 0xff) as u8;
         match b2 {
             b'i' => {

@@ -1,5 +1,5 @@
 use crate::ast::{Declaration, TermTag, HINT_ABBREV, HINT_OPAQUE};
-use crate::env::{Kernel, ALPHA_ADAPTIVE_STEPS, VALUE_RETENTION};
+use crate::env::{Kernel, ALPHA_ADAPTIVE_STEPS, HC_DEF, VALUE_RETENTION};
 use crate::error::{KResult, Verdict};
 use crate::json::JsonVal;
 use crate::level::LEVEL_ZERO;
@@ -38,6 +38,7 @@ impl Kernel {
         self.depth = 0;
         self.val_stack.clear();
         self.expr_stack.clear();
+        self.succ_stack.clear();
     }
 
     /// Fast path for compact safe `def`/`thm`/`axiom`/`opaque` records parsed by SWAR reader!
@@ -112,6 +113,7 @@ impl Kernel {
         };
         self.decls.insert(name_id, decl);
         if kind == DeclKind::Def {
+            self.set_head_class(name_id, HC_DEF);
             self.try_certify_def(name_id)?;
         }
         self.decl_count += 1;

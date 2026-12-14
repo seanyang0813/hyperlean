@@ -153,6 +153,7 @@ impl Kernel {
             if let Some(op) = op {
                 if self.certify_nat_op(name, op) {
                     self.native_nat_ops.insert(name, op);
+                    self.set_head_class(name, crate::env::HC_NAT_OP);
                 }
             }
         } else if self.names.parent(name) == 0 && self.names.is_str(name) && self.names.str_bytes(name) == b"ite" {

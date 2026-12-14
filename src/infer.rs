@@ -139,9 +139,7 @@ impl Kernel {
                 self.deep_agree(prev, env, id, f.support)
             };
             if ok {
-                let ty = last as ValId;
-                self.tables.infer_agrees.put(key, h, pack_u64(env, ty));
-                return Ok(ty);
+                return Ok(last as ValId);
             }
         }
         self.infer_open_app_miss(id, env, sub, check, s, key, h)
@@ -423,7 +421,7 @@ impl Kernel {
         let mut i = self.expr_stack.len();
         let mut t = if check && n.tag == TermTag::Lam {
             i -= 1;
-            let arg_id = self.expr_stack[i];
+            let arg_id = unsafe { *self.expr_stack.get_unchecked(i) };
             self.infer_redex(id, n, env, sub, arg_id)?
         } else {
             self.infer(id, env, sub, check)?
@@ -433,7 +431,7 @@ impl Kernel {
             let r = self.rec(p);
             let body = self.node(r.a);
             i -= 1;
-            let arg_id = self.expr_stack[i];
+            let arg_id = unsafe { *self.expr_stack.get_unchecked(i) };
             let x = self.spine_arg(arg_id, env, sub, check, r.b, body)?;
             if i > base
                 && body.tag == TermTag::Pi
@@ -626,7 +624,7 @@ impl Kernel {
             let body_id = cur_node.b;
             let body = self.node(body_id);
             i -= 1;
-            let arg_id = self.expr_stack[i];
+            let arg_id = unsafe { *self.expr_stack.get_unchecked(i) };
             x = self.spine_arg(arg_id, env, sub, check, dom, body)?;
             if i == base || body.tag != TermTag::Pi {
                 let res = if body.tag == TermTag::Bound {

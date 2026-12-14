@@ -22,23 +22,36 @@ fn hash_closure(r: ValRec) -> u64 {
 
 #[inline(always)]
 fn hash_spine(head: ValId, args: &[ValId]) -> u64 {
-    let mut h = ((head as u64) << 16) ^ (args.len() as u64);
-    h = h.wrapping_mul(0x9e3779b97f4a7c15);
-    for &a in args {
+    let len = args.len();
+    let mut h = (((head as u64) << 16) ^ (len as u64)).wrapping_mul(0x9e3779b97f4a7c15);
+    let ptr = args.as_ptr();
+    let mut i = 0usize;
+    while i < len {
+        let a = unsafe { *ptr.add(i) };
         h = (h ^ (a as u64)).wrapping_mul(0x517cc1b727220a95);
+        i += 1;
     }
     h ^ (h >> 32)
 }
 
 #[inline(always)]
 fn hash_spine_two(head: ValId, a1: &[ValId], a2: &[ValId]) -> u64 {
-    let mut h = ((head as u64) << 16) ^ ((a1.len() + a2.len()) as u64);
-    h = h.wrapping_mul(0x9e3779b97f4a7c15);
-    for &a in a1 {
+    let l1 = a1.len();
+    let l2 = a2.len();
+    let mut h = (((head as u64) << 16) ^ ((l1 + l2) as u64)).wrapping_mul(0x9e3779b97f4a7c15);
+    let p1 = a1.as_ptr();
+    let mut i = 0usize;
+    while i < l1 {
+        let a = unsafe { *p1.add(i) };
         h = (h ^ (a as u64)).wrapping_mul(0x517cc1b727220a95);
+        i += 1;
     }
-    for &a in a2 {
+    let p2 = a2.as_ptr();
+    let mut j = 0usize;
+    while j < l2 {
+        let a = unsafe { *p2.add(j) };
         h = (h ^ (a as u64)).wrapping_mul(0x517cc1b727220a95);
+        j += 1;
     }
     h ^ (h >> 32)
 }
@@ -324,18 +337,43 @@ impl Kernel {
         }
         let mask = spines.mask;
         let len32 = len as u32;
+        let ap = args.as_ptr();
         let mut idx = (h as usize) & mask;
         loop {
             let slot = unsafe { *spines.slots.get_unchecked(idx) };
             if slot.val == 0 {
-                let start = store.args.len() as u32;
+                let start = store.args.len();
+                store.args.reserve(len);
                 let mut open = store.rec(head).is_open();
-                for &a in args {
-                    open |= store.rec(a).is_open();
+                unsafe {
+                    let dst = store.args.as_mut_ptr().add(start);
+                    let mut i = 0usize;
+                    if !open {
+                        while i < len {
+                            let a = *ap.add(i);
+                            *dst.add(i) = a;
+                            i += 1;
+                            if store.rec(a).is_open() {
+                                open = true;
+                                break;
+                            }
+                        }
+                    }
+                    while i < len {
+                        *dst.add(i) = *ap.add(i);
+                        i += 1;
+                    }
+                    store.args.set_len(start + len);
                 }
-                store.args.extend_from_slice(args);
                 let flags = if open { META_OPEN } else { 0 };
-                let v = store.push_val(ValRec::pack(ValKind::App, flags, head, start, 0, len32));
+                let v = store.push_val(ValRec::pack(
+                    ValKind::App,
+                    flags,
+                    head,
+                    start as u32,
+                    0,
+                    len32,
+                ));
                 unsafe {
                     *spines.slots.get_unchecked_mut(idx) = SpineSlot { tag, val: v };
                 }
@@ -344,8 +382,20 @@ impl Kernel {
             }
             if slot.tag == tag {
                 let r = store.rec(slot.val);
-                if r.a == head && r.d() == len32 && store.app_args(slot.val) == args {
-                    return Ok(slot.val);
+                if r.a == head && r.d() == len32 {
+                    let sp = unsafe { store.args.as_ptr().add(r.b as usize) };
+                    let mut i = 0usize;
+                    let mut eq = true;
+                    while i < len {
+                        if unsafe { *sp.add(i) != *ap.add(i) } {
+                            eq = false;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if eq {
+                        return Ok(slot.val);
+                    }
                 }
             }
             idx = (idx + 1) & mask;
@@ -382,24 +432,62 @@ impl Kernel {
         }
         let mask = spines.mask;
         let total32 = total as u32;
+        let ep = extra.as_ptr();
         let mut idx = (h as usize) & mask;
         loop {
             let slot = unsafe { *spines.slots.get_unchecked(idx) };
             if slot.val == 0 {
-                let start = store.args.len() as u32;
-                let mut open = store.rec(real_head).is_open();
+                let start = store.args.len();
                 store.args.reserve(total);
-                for i in existing_start..existing_start + existing_len {
-                    let a = unsafe { *store.args.get_unchecked(i) };
-                    open |= store.rec(a).is_open();
-                    store.args.push(a);
+                let mut open = store.rec(real_head).is_open();
+                unsafe {
+                    let base_ptr = store.args.as_mut_ptr();
+                    let dst = base_ptr.add(start);
+                    let src_ex = base_ptr.add(existing_start);
+                    let mut i = 0usize;
+                    if !open {
+                        while i < existing_len {
+                            let a = *src_ex.add(i);
+                            *dst.add(i) = a;
+                            i += 1;
+                            if store.rec(a).is_open() {
+                                open = true;
+                                break;
+                            }
+                        }
+                    }
+                    while i < existing_len {
+                        *dst.add(i) = *src_ex.add(i);
+                        i += 1;
+                    }
+                    let dst2 = dst.add(existing_len);
+                    let mut j = 0usize;
+                    if !open {
+                        while j < extra_len {
+                            let a = *ep.add(j);
+                            *dst2.add(j) = a;
+                            j += 1;
+                            if store.rec(a).is_open() {
+                                open = true;
+                                break;
+                            }
+                        }
+                    }
+                    while j < extra_len {
+                        *dst2.add(j) = *ep.add(j);
+                        j += 1;
+                    }
+                    store.args.set_len(start + total);
                 }
-                for &a in extra {
-                    open |= store.rec(a).is_open();
-                }
-                store.args.extend_from_slice(extra);
                 let flags = if open { META_OPEN } else { 0 };
-                let v = store.push_val(ValRec::pack(ValKind::App, flags, real_head, start, 0, total32));
+                let v = store.push_val(ValRec::pack(
+                    ValKind::App,
+                    flags,
+                    real_head,
+                    start as u32,
+                    0,
+                    total32,
+                ));
                 unsafe {
                     *spines.slots.get_unchecked_mut(idx) = SpineSlot { tag, val: v };
                 }
@@ -409,10 +497,30 @@ impl Kernel {
             if slot.tag == tag {
                 let r = store.rec(slot.val);
                 if r.a == real_head && r.d() == total32 {
-                    let sargs = store.app_args(slot.val);
-                    let existing = unsafe { store.args.get_unchecked(existing_start..existing_start + existing_len) };
-                    if &sargs[..existing_len] == existing && &sargs[existing_len..] == extra {
-                        return Ok(slot.val);
+                    let sp = unsafe { store.args.as_ptr().add(r.b as usize) };
+                    let src_ex = unsafe { store.args.as_ptr().add(existing_start) };
+                    let mut eq = true;
+                    let mut i = 0usize;
+                    while i < existing_len {
+                        if unsafe { *sp.add(i) != *src_ex.add(i) } {
+                            eq = false;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if eq {
+                        let sp2 = unsafe { sp.add(existing_len) };
+                        let mut j = 0usize;
+                        while j < extra_len {
+                            if unsafe { *sp2.add(j) != *ep.add(j) } {
+                                eq = false;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if eq {
+                            return Ok(slot.val);
+                        }
                     }
                 }
             }

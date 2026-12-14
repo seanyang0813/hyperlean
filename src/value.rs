@@ -522,17 +522,17 @@ impl Tables {
     }
 
     pub fn widen_windows(&mut self) {
-        if self.agrees.entries.len() < (1 << 18) {
-            self.agrees.resize_clear(1 << 18);
-            self.infer_agrees.resize_clear(1 << 18);
-            self.heads.resize_clear(1 << 17);
-            self.insts.resize_clear(1 << 18);
-            self.trims.resize_clear(1 << 15);
+        if self.agrees.entries.len() < (1 << 19) {
+            self.agrees.resize_clear(1 << 19);
+            self.infer_agrees.resize_clear(1 << 19);
+            self.heads.resize_clear(1 << 18);
+            self.insts.resize_clear(1 << 19);
+            self.trims.resize_clear(1 << 16);
         }
     }
 
     /// Pre-size durable tables proportionally to input NDJSON file size to avoid
-    /// repeated geometric doubling rehashes and small-table brk `memset`s.
+    /// repeated geometric doubling rehashes and direct-mapped cache evictions.
     pub fn reserve_for_file_size(&mut self, size: usize) -> bool {
         if size < (256 << 10) {
             return false;
@@ -546,6 +546,14 @@ impl Tables {
         self.verdicts.reserve_empty((n >> 2).clamp(1 << 13, 1 << 21));
         self.inferred.reserve_empty((n >> 3).clamp(1 << 12, 1 << 19));
         self.consts.reserve_empty((n >> 4).clamp(1 << 12, 1 << 18));
+        if size >= (64 << 20) {
+            self.agrees.resize_clear(1 << 21);
+            self.infer_agrees.resize_clear(1 << 21);
+            self.heads.resize_clear(1 << 20);
+            self.insts.resize_clear(1 << 21);
+            self.trims.resize_clear(1 << 16);
+            return true;
+        }
         if size >= (8 << 20) {
             self.widen_windows();
             return true;

@@ -660,6 +660,7 @@ impl Kernel {
         let saved_depth = self.depth;
         let saved_vstack = self.val_stack.len();
         let saved_estack = self.expr_stack.len();
+        let saved_sstack = self.succ_stack.len();
         self.fuel = budget;
         self.probe_fuel = outer_fuel;
         self.probe_exhausted = false;
@@ -676,6 +677,7 @@ impl Kernel {
             Err(_) if exh => {
                 self.val_stack.truncate(saved_vstack);
                 self.expr_stack.truncate(saved_estack);
+                self.succ_stack.truncate(saved_sstack);
                 Ok(-1)
             }
             Err(e) => Err(e),

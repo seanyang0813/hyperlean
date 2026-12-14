@@ -1,6 +1,9 @@
 use crate::ast::{Declaration, RecInfo};
 use crate::bignat::BigNat;
-use crate::env::{pack_u64, Kernel, NatOp, PROBE_BUDGET};
+use crate::env::{
+    pack_u64, Kernel, NatOp, HC_DEF, HC_INERT, HC_NAT_OP, HC_NAT_SUCC, HC_NAT_ZERO, HC_REC,
+    PROBE_BUDGET,
+};
 use crate::error::KResult;
 use crate::level::LEVEL_ZERO;
 use crate::tables::mix_key96;
@@ -57,15 +60,30 @@ impl Kernel {
     }
 
     fn app_core(&mut self, v: ValId) -> KResult<ValId> {
+        let r = self.rec(v);
+        let head = r.a;
+        let hr = self.rec(head);
+        let hk = hr.kind();
+        match hk {
+            ValKind::Const => {
+                if self.head_class(hr.a) != HC_REC {
+                    return Ok(v);
+                }
+            }
+            ValKind::Proj => {}
+            ValKind::Var => {
+                if !hr.has_let_val() {
+                    return Ok(v);
+                }
+            }
+            _ => return Ok(v),
+        }
         if !self.nomemo {
             let known = self.store.get_core(v);
             if known != VAL_NONE {
                 return Ok(known);
             }
         }
-        let r = self.rec(v);
-        let head = r.a;
-        let hk = self.val_kind(head);
         let step = match hk {
             ValKind::Const => self.reduce_rec(head, v)?,
             ValKind::Proj => {
@@ -83,18 +101,13 @@ impl Kernel {
                 }
             }
             ValKind::Var => {
-                let hr = self.rec(head);
-                if hr.has_let_val() {
-                    let vbase = self.val_stack.len();
-                    let start = r.b as usize;
-                    let len = r.d() as usize;
-                    self.val_stack.extend_from_slice(&self.store.args[start..start + len]);
-                    let res = self.apply_from_stack(hr.c, vbase);
-                    self.val_stack.truncate(vbase);
-                    res?
-                } else {
-                    VAL_NONE
-                }
+                let vbase = self.val_stack.len();
+                let start = r.b as usize;
+                let len = r.d() as usize;
+                self.val_stack.extend_from_slice(&self.store.args[start..start + len]);
+                let res = self.apply_from_stack(hr.c, vbase);
+                self.val_stack.truncate(vbase);
+                res?
             }
             _ => VAL_NONE,
         };
@@ -439,6 +452,7 @@ impl Kernel {
         let saved_depth = self.depth;
         let saved_vstack = self.val_stack.len();
         let saved_estack = self.expr_stack.len();
+        let saved_sstack = self.succ_stack.len();
         self.fuel = budget;
         self.probe_fuel = if saved_probe >= 0 { saved_probe } else { outer_fuel };
         self.probe_exhausted = false;
@@ -454,6 +468,7 @@ impl Kernel {
             Err(_) if exhausted => {
                 self.val_stack.truncate(saved_vstack);
                 self.expr_stack.truncate(saved_estack);
+                self.succ_stack.truncate(saved_sstack);
                 Ok(VAL_NONE)
             }
             Err(e) => Err(e),
@@ -463,15 +478,38 @@ impl Kernel {
     /// Full weak head normal form (whnf_core + Nat arithmetic + derived rules + delta unfolding).
     #[inline(always)]
     pub fn whnf(&mut self, v: ValId) -> KResult<ValId> {
-        let k = self.val_kind(v);
-        match k {
-            ValKind::App | ValKind::Const | ValKind::Proj => {}
+        let r = self.rec(v);
+        match r.kind() {
+            ValKind::App => {
+                let hr = self.rec(r.a);
+                match hr.kind() {
+                    ValKind::Const => {
+                        let hc = self.head_class(hr.a);
+                        if hc == HC_INERT || hc == HC_NAT_ZERO {
+                            return Ok(v);
+                        }
+                    }
+                    ValKind::Var => {
+                        if !hr.has_let_val() {
+                            return Ok(v);
+                        }
+                    }
+                    ValKind::Proj => {}
+                    _ => return Ok(v),
+                }
+            }
+            ValKind::Const => {
+                let hc = self.head_class(r.a);
+                if hc == HC_INERT || hc == HC_REC || hc == HC_NAT_SUCC {
+                    return Ok(v);
+                }
+            }
+            ValKind::Proj => {}
             ValKind::Delayed => {
                 let f = self.force(v)?;
                 return self.whnf(f);
             }
             ValKind::Var => {
-                let r = self.rec(v);
                 return if r.has_let_val() {
                     self.whnf(r.c)
                 } else {
@@ -486,63 +524,178 @@ impl Kernel {
                 return Ok(known);
             }
         }
-        self.whnf_slow(v, false)
+        self.whnf_slow(v)
     }
 
     #[inline(never)]
-    fn whnf_slow(&mut self, mut t: ValId, stop_succ: bool) -> KResult<ValId> {
+    fn whnf_slow(&mut self, v: ValId) -> KResult<ValId> {
         let base = self.val_stack.len();
-        loop {
-            self.tick()?;
-            let k = self.val_kind(t);
-            if !matches!(k, ValKind::App | ValKind::Const | ValKind::Proj) {
-                if k == ValKind::Delayed {
-                    t = self.force(t)?;
-                    continue;
-                }
-                if k == ValKind::Var && self.rec(t).has_let_val() {
-                    t = self.rec(t).c;
-                    continue;
-                }
-                break;
-            }
-            if !self.nomemo {
-                let known = self.store.get_whnf(t);
-                if known != VAL_NONE {
-                    t = known;
-                    break;
-                }
-            }
-            self.val_stack.push(t);
-            let core = self.whnf_core(t)?;
-            if stop_succ && self.is_nat_succ_app(core) {
-                t = core;
-                break;
-            }
-            if let Some(n) = self.reduce_nat(core)? {
-                t = n;
-                break;
-            }
-            // During symbolic rule derivation, keep Nat ops on open values folded
-            if self.deriving && self.is_open_nat_op(core) {
+        let res = match self.whnf_loop::<false>(v) {
+            Ok(t) => t,
+            Err(e) => {
                 self.val_stack.truncate(base);
-                return Ok(core);
+                return Err(e);
             }
-            let unfolded = self.unfold_step(core)?;
-            if unfolded == VAL_NONE {
-                t = core;
-                break;
-            }
-            t = unfolded;
-        }
-        if !self.nomemo && !stop_succ {
+        };
+        if !self.nomemo {
             for i in base..self.val_stack.len() {
-                let x = self.val_stack[i];
-                self.store.set_whnf(x, t);
+                let x = unsafe { *self.val_stack.get_unchecked(i) };
+                self.store.set_whnf(x, res);
             }
         }
         self.val_stack.truncate(base);
-        Ok(t)
+        Ok(res)
+    }
+
+    /// Specialized WHNF reduction loop using `head_class` O(1) dispatch.
+    /// Pushes visited reducible aliases onto `self.val_stack` for the caller to settle.
+    fn whnf_loop<const STOP_SUCC: bool>(&mut self, mut t: ValId) -> KResult<ValId> {
+        loop {
+            self.tick()?;
+            let r = self.rec(t);
+            match r.kind() {
+                ValKind::App => {
+                    let hr = self.rec(r.a);
+                    match hr.kind() {
+                        ValKind::Const => {
+                            let hc = self.head_class(hr.a);
+                            if hc == HC_INERT || hc == HC_NAT_ZERO {
+                                return Ok(t);
+                            }
+                            if !self.nomemo {
+                                let known = self.store.get_whnf(t);
+                                if known != VAL_NONE {
+                                    return Ok(known);
+                                }
+                            }
+                            if STOP_SUCC && hc == HC_NAT_SUCC && r.d() == 1 {
+                                return Ok(t);
+                            }
+                            self.val_stack.push(t);
+                            match hc {
+                                HC_DEF => {
+                                    let unfolded = self.unfold_step(t)?;
+                                    if unfolded == VAL_NONE {
+                                        return Ok(t);
+                                    }
+                                    t = unfolded;
+                                }
+                                HC_REC => {
+                                    let core = self.app_core(t)?;
+                                    if core == t {
+                                        return Ok(t);
+                                    }
+                                    t = core;
+                                }
+                                HC_NAT_SUCC => {
+                                    if r.d() == 1 {
+                                        if let Some(n) = self.reduce_succ(t)? {
+                                            return Ok(n);
+                                        }
+                                    }
+                                    return Ok(t);
+                                }
+                                HC_NAT_OP => {
+                                    if r.d() == 2 {
+                                        if let Some(n) = self.reduce_nat_binop(hr.a, t)? {
+                                            return Ok(n);
+                                        }
+                                        if self.deriving && self.val_is_open(t) {
+                                            self.val_stack.pop();
+                                            return Ok(t);
+                                        }
+                                    }
+                                    let unfolded = self.unfold_step(t)?;
+                                    if unfolded == VAL_NONE {
+                                        return Ok(t);
+                                    }
+                                    t = unfolded;
+                                }
+                                _ => return Ok(t),
+                            }
+                        }
+                        ValKind::Proj => {
+                            if !self.nomemo {
+                                let known = self.store.get_whnf(t);
+                                if known != VAL_NONE {
+                                    return Ok(known);
+                                }
+                            }
+                            self.val_stack.push(t);
+                            let core = self.app_core(t)?;
+                            if core == t {
+                                return Ok(t);
+                            }
+                            t = core;
+                        }
+                        ValKind::Var => {
+                            if !hr.has_let_val() {
+                                return Ok(t);
+                            }
+                            if !self.nomemo {
+                                let known = self.store.get_whnf(t);
+                                if known != VAL_NONE {
+                                    return Ok(known);
+                                }
+                            }
+                            self.val_stack.push(t);
+                            let core = self.app_core(t)?;
+                            if core == t {
+                                return Ok(t);
+                            }
+                            t = core;
+                        }
+                        _ => return Ok(t),
+                    }
+                }
+                ValKind::Const => {
+                    let hc = self.head_class(r.a);
+                    if hc == HC_INERT || hc == HC_REC || hc == HC_NAT_SUCC {
+                        return Ok(t);
+                    }
+                    if !self.nomemo {
+                        let known = self.store.get_whnf(t);
+                        if known != VAL_NONE {
+                            return Ok(known);
+                        }
+                    }
+                    self.val_stack.push(t);
+                    if hc == HC_NAT_ZERO {
+                        return Ok(self.mk_nat(0));
+                    }
+                    let unfolded = self.unfold_step(t)?;
+                    if unfolded == VAL_NONE {
+                        return Ok(t);
+                    }
+                    t = unfolded;
+                }
+                ValKind::Proj => {
+                    if !self.nomemo {
+                        let known = self.store.get_whnf(t);
+                        if known != VAL_NONE {
+                            return Ok(known);
+                        }
+                    }
+                    self.val_stack.push(t);
+                    let core = self.proj_core(t)?;
+                    if core == t {
+                        return Ok(t);
+                    }
+                    t = core;
+                }
+                ValKind::Delayed => {
+                    t = self.force(t)?;
+                }
+                ValKind::Var => {
+                    if r.has_let_val() {
+                        t = r.c;
+                    } else {
+                        return Ok(t);
+                    }
+                }
+                _ => return Ok(t),
+            }
+        }
     }
 
     #[inline(always)]
@@ -557,20 +710,20 @@ impl Kernel {
         }
     }
 
-    #[inline]
-    fn is_open_nat_op(&self, v: ValId) -> bool {
-        if !self.val_is_open(v) {
-            return false;
-        }
-        let h = self.head_val(v);
-        let hr = self.rec(h);
-        hr.kind() == ValKind::Const && self.native_nat_ops.contains(hr.a)
-    }
-
     /// Perform a single delta unfolding step on `v` (using derived rules when available!).
     pub fn unfold_step(&mut self, v: ValId) -> KResult<ValId> {
         let k = self.val_kind(v);
         if k != ValKind::Const && k != ValKind::App {
+            return Ok(VAL_NONE);
+        }
+        let h = self.head_val(v);
+        let hr = self.rec(h);
+        if hr.kind() != ValKind::Const {
+            return Ok(VAL_NONE);
+        }
+        let name = hr.a;
+        let hc = self.head_class(name);
+        if hc != HC_DEF && hc != HC_NAT_OP {
             return Ok(VAL_NONE);
         }
         if !self.nomemo {
@@ -579,20 +732,8 @@ impl Kernel {
                 return Ok(if cached == UNFOLD_NO { VAL_NONE } else { cached });
             }
         }
-        let h = self.head_val(v);
-        let hr = self.rec(h);
-        if hr.kind() != ValKind::Const {
-            if !self.nomemo {
-                self.store.set_unfold(v, UNFOLD_NO);
-            }
-            return Ok(VAL_NONE);
-        }
-        let name = hr.a;
         let levels = hr.b;
         let Some(&decl) = self.decls.get(name) else {
-            if !self.nomemo {
-                self.store.set_unfold(v, UNFOLD_NO);
-            }
             return Ok(VAL_NONE);
         };
         if decl.body == 0 {
@@ -662,56 +803,221 @@ impl Kernel {
         }
     }
 
-    /// Reduce certified Nat operations and `Nat.zero` / `Nat.succ` constructor forms.
-    pub fn reduce_nat(&mut self, v: ValId) -> KResult<Option<ValId>> {
-        if self.nat_ty == 0 {
-            return Ok(None);
+    #[inline(always)]
+    fn add_nat_u64(&mut self, base: u64, count: u64) -> ValId {
+        match base.checked_add(count) {
+            Some(s) => self.mk_nat(s),
+            None => self.mk_bignat(BigNat::from_u128(base as u128 + count as u128)),
         }
-        let r = self.rec(v);
-        if r.kind() == ValKind::Const {
-            if r.a == self.nat_zero {
-                return Ok(Some(self.mk_nat(0)));
+    }
+
+    /// Memoize all stuck intermediate `Nat.succ` nodes so repeated WHNF calls on suffixes are O(1)!
+    #[inline]
+    fn memo_succ_chain_stuck(&mut self, sbase: usize) {
+        if !self.nomemo && !self.deriving {
+            for i in sbase..self.succ_stack.len() {
+                let u = unsafe { *self.succ_stack.get_unchecked(i) };
+                self.store.set_whnf(u, u);
             }
-            return Ok(None);
         }
-        if r.kind() != ValKind::App {
-            return Ok(None);
+    }
+
+    /// Memoize skip-checkpoints (every 32nd node) on long numeral `Nat.succ^N(base)` chains,
+    /// bounding repeated WHNF suffix lookups to <= 31 steps with negligible memory overhead!
+    #[inline]
+    fn memo_succ_chain_nat(&mut self, sbase: usize, base_n: u64, count: u64) {
+        if self.nomemo || self.deriving {
+            return;
         }
-        let hr = self.rec(r.a);
-        if hr.kind() != ValKind::Const {
-            return Ok(None);
+        let len = self.succ_stack.len() - sbase;
+        if len < 32 {
+            return;
         }
-        let name = hr.a;
-        let nargs = r.d() as usize;
-        if name == self.nat_succ && nargs == 1 {
-            // Walk Nat.succ chain iteratively to avoid stack overflow on unary numerals!
-            let mut count = 1u64;
-            let mut cur = self.store.app_arg(v, 0);
-            loop {
-                let w = self.whnf_slow(cur, true)?;
-                if self.is_nat_succ_app(w) {
-                    count += 1;
-                    cur = self.store.app_arg(w, 0);
-                } else if self.is_nat(w) {
-                    let wr = self.rec(w);
-                    if wr.kind() == ValKind::Nat {
-                        let base = wr.nat_u64();
-                        return Ok(Some(match base.checked_add(count) {
-                            Some(s) => self.mk_nat(s),
-                            None => self.mk_bignat(BigNat::from_u128(base as u128 + count as u128)),
-                        }));
-                    } else {
-                        let bn = BigNat::add_u64_limbs(self.store.bignats.limbs(wr.a as usize), count);
-                        return Ok(Some(self.mk_bignat(bn)));
+        // succ_stack[sbase + j] has value `base_n + (count - 1 - j)` = `base_n + (len - j)`
+        let mut j = len;
+        while j >= 32 {
+            j -= 32;
+            let u = unsafe { *self.succ_stack.get_unchecked(sbase + j) };
+            let delta = (count - 1) - (j as u64);
+            if let Some(s) = base_n.checked_add(delta) {
+                let nv = self.mk_nat(s);
+                self.store.set_whnf(u, nv);
+            }
+        }
+    }
+
+    /// Iteratively reduce `Nat.succ^k(x)` without quadratic re-walking or uncached `whnf_slow` churn.
+    fn reduce_succ(&mut self, v: ValId) -> KResult<Option<ValId>> {
+        let mut cur = self.store.app_arg(v, 0);
+        // Ultra-fast 1-step path for `Nat.succ <Nat>`
+        let cr0 = self.rec(cur);
+        if cr0.kind() == ValKind::Nat {
+            return Ok(Some(self.add_nat_u64(cr0.nat_u64(), 1)));
+        }
+        let mut count = 1u64;
+        let sbase = self.succ_stack.len();
+        loop {
+            let cr = self.rec(cur);
+            match cr.kind() {
+                ValKind::Nat => {
+                    let base_n = cr.nat_u64();
+                    let res = self.add_nat_u64(base_n, count);
+                    self.memo_succ_chain_nat(sbase, base_n, count);
+                    self.succ_stack.truncate(sbase);
+                    return Ok(Some(res));
+                }
+                ValKind::BigNat => {
+                    let bn = BigNat::add_u64_limbs(self.store.bignats.limbs(cr.a as usize), count);
+                    self.succ_stack.truncate(sbase);
+                    return Ok(Some(self.mk_bignat(bn)));
+                }
+                ValKind::Const => {
+                    let hc = self.head_class(cr.a);
+                    if hc == HC_NAT_ZERO {
+                        let res = self.mk_nat(count);
+                        self.memo_succ_chain_nat(sbase, 0, count);
+                        self.succ_stack.truncate(sbase);
+                        return Ok(Some(res));
                     }
-                } else {
+                    if hc == HC_INERT || hc == HC_REC || hc == HC_NAT_SUCC {
+                        self.memo_succ_chain_stuck(sbase);
+                        self.succ_stack.truncate(sbase);
+                        return Ok(None);
+                    }
+                    if !self.nomemo {
+                        let known = self.store.get_whnf(cur);
+                        if known != VAL_NONE {
+                            return self.finish_succ_known(known, count, sbase);
+                        }
+                    }
+                }
+                ValKind::App => {
+                    if !self.nomemo {
+                        let known = self.store.get_whnf(cur);
+                        if known != VAL_NONE {
+                            return self.finish_succ_known(known, count, sbase);
+                        }
+                    }
+                    let hr = self.rec(cr.a);
+                    match hr.kind() {
+                        ValKind::Const => {
+                            let hc = self.head_class(hr.a);
+                            if hc == HC_NAT_SUCC && cr.d() == 1 {
+                                if (count & 63) == 0 {
+                                    self.tick()?;
+                                }
+                                self.succ_stack.push(cur);
+                                count += 1;
+                                cur = self.store.app_arg(cur, 0);
+                                continue;
+                            }
+                            if hc == HC_INERT || hc == HC_NAT_ZERO {
+                                self.memo_succ_chain_stuck(sbase);
+                                self.succ_stack.truncate(sbase);
+                                return Ok(None);
+                            }
+                        }
+                        ValKind::Var if !hr.has_let_val() => {
+                            self.memo_succ_chain_stuck(sbase);
+                            self.succ_stack.truncate(sbase);
+                            return Ok(None);
+                        }
+                        ValKind::Proj | ValKind::Var => {}
+                        _ => {
+                            self.memo_succ_chain_stuck(sbase);
+                            self.succ_stack.truncate(sbase);
+                            return Ok(None);
+                        }
+                    }
+                }
+                ValKind::Proj => {
+                    if !self.nomemo {
+                        let known = self.store.get_whnf(cur);
+                        if known != VAL_NONE {
+                            return self.finish_succ_known(known, count, sbase);
+                        }
+                    }
+                }
+                ValKind::Delayed => {
+                    cur = self.force(cur)?;
+                    continue;
+                }
+                ValKind::Var => {
+                    if cr.has_let_val() {
+                        cur = cr.c;
+                        continue;
+                    }
+                    self.memo_succ_chain_stuck(sbase);
+                    self.succ_stack.truncate(sbase);
+                    return Ok(None);
+                }
+                _ => {
+                    self.memo_succ_chain_stuck(sbase);
+                    self.succ_stack.truncate(sbase);
                     return Ok(None);
                 }
             }
+            // General case: reduce `cur` stopping at `Nat.succ` and settle non-succ aliases!
+            let vbase = self.val_stack.len();
+            let w = match self.whnf_loop::<true>(cur) {
+                Ok(w) => w,
+                Err(e) => {
+                    self.val_stack.truncate(vbase);
+                    self.succ_stack.truncate(sbase);
+                    return Err(e);
+                }
+            };
+            if self.is_nat_succ_app(w) {
+                self.val_stack.truncate(vbase);
+                if !self.nomemo {
+                    let known = self.store.get_whnf(w);
+                    if known != VAL_NONE {
+                        return self.finish_succ_known(known, count, sbase);
+                    }
+                }
+                self.succ_stack.push(w);
+                count += 1;
+                cur = self.store.app_arg(w, 0);
+            } else {
+                if !self.nomemo {
+                    for i in vbase..self.val_stack.len() {
+                        let x = unsafe { *self.val_stack.get_unchecked(i) };
+                        self.store.set_whnf(x, w);
+                    }
+                }
+                self.val_stack.truncate(vbase);
+                return self.finish_succ_known(w, count, sbase);
+            }
         }
-        if nargs != 2 {
-            return Ok(None);
+    }
+
+    #[inline(always)]
+    fn finish_succ_known(&mut self, w: ValId, count: u64, sbase: usize) -> KResult<Option<ValId>> {
+        let wr = self.rec(w);
+        if wr.kind() == ValKind::Nat {
+            let base_n = wr.nat_u64();
+            let res = self.add_nat_u64(base_n, count);
+            self.memo_succ_chain_nat(sbase, base_n, count);
+            self.succ_stack.truncate(sbase);
+            Ok(Some(res))
+        } else if wr.kind() == ValKind::BigNat {
+            let bn = BigNat::add_u64_limbs(self.store.bignats.limbs(wr.a as usize), count);
+            self.succ_stack.truncate(sbase);
+            Ok(Some(self.mk_bignat(bn)))
+        } else if wr.kind() == ValKind::Const && wr.a == self.nat_zero {
+            let res = self.mk_nat(count);
+            self.memo_succ_chain_nat(sbase, 0, count);
+            self.succ_stack.truncate(sbase);
+            Ok(Some(res))
+        } else {
+            self.memo_succ_chain_stuck(sbase);
+            self.succ_stack.truncate(sbase);
+            Ok(None)
         }
+    }
+
+    #[inline]
+    fn reduce_nat_binop(&mut self, name: u32, v: ValId) -> KResult<Option<ValId>> {
         let Some(&op) = self.native_nat_ops.get(name) else {
             return Ok(None);
         };
@@ -719,7 +1025,6 @@ impl Kernel {
         let b = self.store.app_arg(v, 1);
 
         // Fused bitfield extraction: `Nat.land (x >>> k) mask` or `Nat.mod (x >>> k) m`!
-        // Avoids allocating & copying a huge shifted BigNat just to read 1-64 bits!
         if matches!(op, NatOp::Land | NatOp::Mod) {
             if let Some(fused) = self.try_fused_shift_extract(op, a, b)? {
                 return Ok(Some(fused));
@@ -735,6 +1040,32 @@ impl Kernel {
             return Ok(None);
         }
         self.eval_nat_op(op, wa, wb)
+    }
+
+    /// Reduce certified Nat operations and `Nat.zero` / `Nat.succ` constructor forms.
+    pub fn reduce_nat(&mut self, v: ValId) -> KResult<Option<ValId>> {
+        let r = self.rec(v);
+        match r.kind() {
+            ValKind::Const => {
+                if self.head_class(r.a) == HC_NAT_ZERO {
+                    Ok(Some(self.mk_nat(0)))
+                } else {
+                    Ok(None)
+                }
+            }
+            ValKind::App => {
+                let hr = self.rec(r.a);
+                if hr.kind() != ValKind::Const {
+                    return Ok(None);
+                }
+                match self.head_class(hr.a) {
+                    HC_NAT_SUCC if r.d() == 1 => self.reduce_succ(v),
+                    HC_NAT_OP if r.d() == 2 => self.reduce_nat_binop(hr.a, v),
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     #[inline(never)]

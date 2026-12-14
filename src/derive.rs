@@ -346,6 +346,7 @@ impl Kernel {
         let saved_exh = self.probe_exhausted;
         let saved_vstack = self.val_stack.len();
         let saved_estack = self.expr_stack.len();
+        let saved_sstack = self.succ_stack.len();
         let budget = (outer_fuel - 1).min(DERIVE_BUDGET);
         if budget <= 16 {
             return Ok(HOT_NEVER);
@@ -367,6 +368,7 @@ impl Kernel {
         self.nomemo = saved_nomemo;
         self.val_stack.truncate(saved_vstack);
         self.expr_stack.truncate(saved_estack);
+        self.succ_stack.truncate(saved_sstack);
 
         match res {
             Ok(Some(root)) => {
