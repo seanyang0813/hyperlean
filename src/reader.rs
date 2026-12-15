@@ -188,8 +188,32 @@ unsafe fn scan_simple_ascii_str<'a>(
 }
 
 impl Kernel {
-    /// Import and check an entire NDJSON byte buffer (e.g. from `mmap` or `Vec<u8>`).
+    /// Import and check an mmap'd NDJSON file, periodically evicting already-parsed pages
+    /// via `MADV_DONTNEED` and unmapping the file before Phase-2 parallel verification.
+    pub fn check_mmap(&mut self, guard: crate::MmapGuard) -> KResult<()> {
+        let data = unsafe { std::slice::from_raw_parts(guard.ptr, guard.len) };
+        self.parse_bytes_stream(data, true)?;
+        drop(guard);
+        self.finalize_checks()
+    }
+
+    /// Import and check an in-memory NDJSON byte buffer (e.g. from stdin or fallback read).
     pub fn check_bytes(&mut self, data: &[u8]) -> KResult<()> {
+        self.parse_bytes_stream(data, false)?;
+        self.finalize_checks()
+    }
+
+    fn finalize_checks(&mut self) -> KResult<()> {
+        if self.threads > 1 && !self.pending_decls.is_empty() {
+            self.finish_parallel_checks()?;
+        }
+        if let Some(reason) = self.deferred_decline.take() {
+            return Err(Verdict::decline(reason));
+        }
+        Ok(())
+    }
+
+    fn parse_bytes_stream(&mut self, data: &[u8], is_mmap: bool) -> KResult<()> {
         if data.is_empty() {
             return Err(Verdict::reject("empty export"));
         }
@@ -212,12 +236,36 @@ impl Kernel {
         let end_ptr = unsafe { base.add(data.len()) };
         let safe_ptr = unsafe { base.add(safe_end) };
 
+        const EVICT_STRIDE: usize = 32 << 20; // Evict parsed mmap pages every 32 MiB
+        let mut evicted_end: usize = 0;
+        let mut next_evict_ptr = if is_mmap {
+            unsafe { base.add(EVICT_STRIDE.min(data.len())) }
+        } else {
+            end_ptr
+        };
+
         let mut p = unsafe { base.add(pos) };
         while p < end_ptr {
             while p < safe_ptr {
                 line_no += 1;
                 if let Some(next_p) = unsafe { self.try_fast_record(p, end_ptr)? } {
                     p = next_p;
+                    if is_mmap && p >= next_evict_ptr {
+                        let cur_off = unsafe { p.offset_from(base) as usize };
+                        let aligned = cur_off & !4095usize;
+                        if aligned > evicted_end {
+                            unsafe {
+                                crate::madvise(
+                                    base.add(evicted_end) as *mut u8,
+                                    aligned - evicted_end,
+                                    crate::MADV_DONTNEED,
+                                );
+                            }
+                            evicted_end = aligned;
+                        }
+                        next_evict_ptr =
+                            unsafe { base.add((cur_off + EVICT_STRIDE).min(data.len())) };
+                    }
                 } else {
                     line_no -= 1;
                     break;
@@ -236,14 +284,6 @@ impl Kernel {
             }
             let next_pos = if nl < data.len() { nl + 1 } else { data.len() };
             p = unsafe { base.add(next_pos) };
-        }
-
-        if self.threads > 1 && !self.pending_decls.is_empty() {
-            self.finish_parallel_checks()?;
-        }
-
-        if let Some(reason) = self.deferred_decline.take() {
-            return Err(Verdict::decline(reason));
         }
         Ok(())
     }
@@ -300,10 +340,10 @@ impl Kernel {
     /// `{"app":{"arg":A,"fn":F},"ie":ID}\n`
     #[inline(always)]
     unsafe fn fast_app(&mut self, p: *const u8) -> KResult<Option<*const u8>> {
-        let Some(q) = match_bytes(p.add(8), b"\"arg\":") else {
+        if load64(p.add(6)) != u64::from_le_bytes(*b":{\"arg\":") {
             return Ok(None);
-        };
-        let Some((arg_raw, q)) = fast_u32(q) else {
+        }
+        let Some((arg_raw, q)) = fast_u32(p.add(14)) else {
             return Ok(None);
         };
         let Some(q) = match_bytes(q, b",\"fn\":") else {

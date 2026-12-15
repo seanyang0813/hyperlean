@@ -103,6 +103,9 @@ pub struct AlphaCache {
     pub result_keys: Vec<u32>,
 
     pub key_stack: Vec<u32>,
+    pub build_stack: Vec<(u32, bool)>,
+    pub build_slots: Vec<u32>,
+    pub build_key: Vec<u32>,
 }
 
 impl AlphaCache {
@@ -128,6 +131,9 @@ impl AlphaCache {
             }],
             result_keys: Vec::new(),
             key_stack: Vec::with_capacity(256),
+            build_stack: Vec::new(),
+            build_slots: Vec::new(),
+            build_key: Vec::new(),
         }
     }
 
@@ -295,8 +301,9 @@ pub struct SharedEnv {
 
     // Flat 1-based AST storage (index 0 is dummy sentinel)
     pub nodes: Vec<Node>,
-    pub facts: Vec<ExprFacts>,
-    pub literals: Vec<String>, // 1-based (index 0 dummy)
+    pub fact_masks: Vec<u64>,
+    pub deep_supports: HashMap<u32, u32>, // only populated for rare nodes with support >= 255
+    pub literals: Vec<String>,            // 1-based (index 0 dummy)
 
     // Environment declarations (flat NameTable indexed by NamePool ID)
     pub decls: NameTable<Declaration>,
@@ -330,14 +337,15 @@ impl SharedEnv {
     pub fn new() -> Self {
         let mut nodes = Vec::with_capacity(4096);
         nodes.push(Node::new(TermTag::Bound, 0, 0, 0)); // dummy 0
-        let mut facts = Vec::with_capacity(4096);
-        facts.push(ExprFacts::default()); // dummy 0
+        let mut fact_masks = Vec::with_capacity(4096);
+        fact_masks.push(0); // dummy 0
         let mut literals = Vec::with_capacity(256);
         literals.push(String::new());
         Self {
             names: NamePool::new(),
             nodes,
-            facts,
+            fact_masks,
+            deep_supports: HashMap::new(),
             literals,
             decls: NameTable::new(),
             head_class: Vec::with_capacity(4096),
@@ -575,6 +583,14 @@ impl Kernel {
         }
     }
 
+    pub fn free_phase1_maps(&mut self) {
+        self.name_ids = DenseIdMap::new();
+        self.exp_names = Vec::new();
+        self.level_ids = DenseIdMap::new();
+        self.exp_levels = Vec::new();
+        self.term_ids = DenseIdMap::new();
+    }
+
     pub fn reserve_worker_tables(&mut self, size_hint: usize, parallel: bool) {
         if parallel {
             let ret = std::env::var("HYPERLEAN_WORKER_RETENTION")
@@ -610,7 +626,7 @@ impl Kernel {
         {
             let sh = self.shared_mut();
             sh.nodes.reserve(hint);
-            sh.facts.reserve(hint);
+            sh.fact_masks.reserve(hint);
         }
         let n_hint = (size / 512).clamp(1024, 1 << 23);
         self.exp_names.reserve(n_hint);
@@ -627,8 +643,42 @@ impl Kernel {
     }
 
     #[inline(always)]
+    pub fn fact_mask(&self, id: u32) -> u64 {
+        unsafe { *self.fact_masks.get_unchecked(id as usize) }
+    }
+
+    #[inline(always)]
+    pub fn fact_support(&self, id: u32) -> u32 {
+        let s = self.node(id).support_sat;
+        if s < u8::MAX {
+            s as u32
+        } else {
+            self.deep_support_cold(id)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn deep_support_cold(&self, id: u32) -> u32 {
+        self.deep_supports
+            .get(&id)
+            .copied()
+            .unwrap_or(u8::MAX as u32)
+    }
+
+    #[inline(always)]
     pub fn fact(&self, id: u32) -> ExprFacts {
-        unsafe { *self.facts.get_unchecked(id as usize) }
+        let n = self.node(id);
+        let support = if n.support_sat < u8::MAX {
+            n.support_sat as u32
+        } else {
+            self.deep_support_cold(id)
+        };
+        ExprFacts {
+            mask: self.fact_mask(id),
+            support,
+            level_dep: n.is_level_dep(),
+        }
     }
 
     #[inline(always)]
@@ -696,27 +746,34 @@ impl Kernel {
     }
 
     #[inline(always)]
-    fn push_node_pair(&mut self, node: Node, facts: ExprFacts) {
+    fn push_node_pair(&mut self, node: Node, mask: u64) -> u32 {
         let sh = self.shared_mut();
         let len = sh.nodes.len();
-        if len == sh.nodes.capacity() || len == sh.facts.capacity() {
+        if len == sh.nodes.capacity() || len == sh.fact_masks.capacity() {
             Self::grow_node_pair(sh);
         }
         unsafe {
             *sh.nodes.as_mut_ptr().add(len) = node;
             sh.nodes.set_len(len + 1);
-            *sh.facts.as_mut_ptr().add(len) = facts;
-            sh.facts.set_len(len + 1);
+            *sh.fact_masks.as_mut_ptr().add(len) = mask;
+            sh.fact_masks.set_len(len + 1);
         }
+        len as u32
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_deep_support(&mut self, id: u32, sup: u32) {
+        self.shared_mut().deep_supports.insert(id, sup);
     }
 
     #[cold]
     #[inline(never)]
     fn grow_node_pair(sh: &mut SharedEnv) {
-        let new_cap = (sh.nodes.capacity().max(sh.facts.capacity()) * 2).max(4096);
+        let new_cap = (sh.nodes.capacity().max(sh.fact_masks.capacity()) * 2).max(4096);
         let len = sh.nodes.len();
         sh.nodes.reserve(new_cap - len);
-        sh.facts.reserve(new_cap - len);
+        sh.fact_masks.reserve(new_cap - len);
     }
 
     /// Add an App node directly (hottest path during NDJSON import!).
@@ -739,17 +796,26 @@ impl Kernel {
         }
         let prefix = fn_node.short_spine_len();
         let slen = (prefix + 1).min(SPINE_LIMIT);
-        let ff = self.fact(fn_id);
-        let af = self.fact(arg_id);
-        let facts = ExprFacts {
-            mask: ff.mask | af.mask,
-            support: ff.support.max(af.support),
-            level_dep: ff.level_dep | af.level_dep,
-        };
+        let mask = self.fact_mask(fn_id) | self.fact_mask(arg_id);
+        let support_sat = fn_node.support_sat.max(arg_node.support_sat);
+        let level_flag = (fn_node.flags | arg_node.flags) & crate::ast::FLAG_LEVELDEP;
+        let flags = (slen << 3)
+            | level_flag
+            | (if support_sat == 0 {
+                crate::ast::FLAG_CLOSED
+            } else {
+                0
+            })
+            | (if (mask & 1) != 0 {
+                crate::ast::FLAG_READSZERO
+            } else {
+                0
+            });
         let node = Node {
             tag: TermTag::App,
-            flags: (slen << 3) | facts.to_flags(),
+            flags,
             uses: 0,
+            support_sat,
             a: fn_id,
             b: arg_id,
             c: bound,
@@ -758,7 +824,11 @@ impl Kernel {
         if !self.term_ids.register(raw, idx) {
             return Err(Verdict::reject(format!("duplicate expr export ID {raw}")));
         }
-        self.push_node_pair(node, facts);
+        let id = self.push_node_pair(node, mask);
+        if support_sat == u8::MAX {
+            let deep = self.fact_support(fn_id).max(self.fact_support(arg_id));
+            self.record_deep_support(id, deep);
+        }
         Ok(())
     }
 
@@ -808,11 +878,15 @@ impl Kernel {
             TermTag::NatLit | TermTag::StrLit => ExprFacts::default(),
         };
         node.flags |= facts.to_flags();
+        node.support_sat = facts.support.min(u8::MAX as u32) as u8;
         let idx = (self.nodes.len() - 1) as u32;
         if !self.term_ids.register(raw, idx) {
             return Err(Verdict::reject(format!("duplicate expr export ID {raw}")));
         }
-        self.push_node_pair(node, facts);
+        let id = self.push_node_pair(node, facts.mask);
+        if node.support_sat == u8::MAX {
+            self.record_deep_support(id, facts.support);
+        }
         Ok(())
     }
 

@@ -211,6 +211,7 @@ impl Kernel {
     /// Every worker processes chunks in strictly increasing `seq` order, preserving cache soundness
     /// and cross-declaration memo reuse while dynamically load-balancing tail stragglers.
     pub fn finish_parallel_checks(&mut self) -> KResult<()> {
+        self.free_phase1_maps();
         let total = self.pending_decls.len();
         if total == 0 {
             return Ok(());
@@ -258,15 +259,19 @@ impl Kernel {
                 if stop_reject.load(Ordering::Relaxed) {
                     break;
                 }
-                // Module-scale guided contiguous chunks: keeps each worker inside contiguous
-                // Lean modules (minimizing duplicate caches & L3 thrashing) while dynamically
-                // load-balancing the tail.
+                // Factoring with fine-grained tail (Hummel, Schonberg & Flynn, CACM 1992):
+                // contiguous module-scale chunks early for cache reuse, dropping to single-decl
+                // granularity near the tail where top-level heavy target theorems live.
                 let cur = cursor.load(Ordering::Relaxed);
                 if cur >= total {
                     break;
                 }
                 let rem = total - cur;
-                let chunk = (rem / (nthreads * 4)).clamp(1, 2048);
+                let chunk = if rem <= nthreads * 128 {
+                    1
+                } else {
+                    (rem / (nthreads * 12)).clamp(1, 512)
+                };
                 let start = cursor.fetch_add(chunk, Ordering::Relaxed);
                 if start >= total {
                     break;

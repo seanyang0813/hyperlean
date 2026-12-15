@@ -32,7 +32,25 @@ python3 scripts/bench-corpora.py --dir benchmarks/data --jobs 1 2
 
 # Optional: include exact single-threaded callgrind instruction counts (Ir)
 python3 scripts/bench-corpora.py --dir benchmarks/data --jobs 1 --callgrind --only init kernel-reduce
+
+# Build our custom 5-program Lean 4 kernel stress suite into benchmarks/data/custom/
+python3 scripts/build-suite.py --out benchmarks/data/custom
+
+# Run multi-dimensional geometric-mean head-to-head comparison vs slean-kcheck
+python3 scripts/compare-bench.py --hyperlean target/release/hyperlean --slean /path/to/slean-kcheck --dirs benchmarks/data --jobs 1 2
 ```
+
+## Custom Local Benchmark Suite (`benchmarks/suite/`)
+
+In addition to external corpora, [`benchmarks/suite/`](suite/) provides 5 standalone Lean 4 (`v4.36.0`) kernel stress programs compiled and exported via [`scripts/build-suite.py`](../scripts/build-suite.py):
+
+| Program | Kernel Subsystems Stressed |
+| --- | --- |
+| [`BigNatBitOps.lean`](suite/BigNatBitOps.lean) | Multi-limb `BigNat` arithmetic (`add`, `mul`, `pow`, `div`, `mod`, `gcd`, `land`, `lor`, `xor`, `shiftLeft`/`shiftRight`) and fused bitfield extraction |
+| [`DeepConversion.lean`](suite/DeepConversion.lean) | Deep `let`-DAG sharing, definitional conversion chains, and indexed inductive equality (`Vec8`) |
+| [`DeepEtaDiamond.lean`](suite/DeepEtaDiamond.lean) | Nested structure-eta diamonds, function eta, and multi-field `Proj` reduction |
+| [`MutualRecBrec.lean`](suite/MutualRecBrec.lean) | Mutual/nested structural recursion, `brecOn`/`Acc.rec`, and `Quot.lift`/`Quot.ind` |
+| [`WideParallel.lean`](suite/WideParallel.lean) | Many independent heavy `bv_decide` / `decide +kernel` theorems testing multi-threaded scaling and fine-tail scheduling |
 
 ## Real Bugs Already Caught by Wild Workloads
 

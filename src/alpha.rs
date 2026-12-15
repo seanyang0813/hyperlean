@@ -134,13 +134,17 @@ impl Kernel {
         }
         let mut walk = ALPHA_WALK_LIMIT;
         let mut cells = ALPHA_CELL_LIMIT;
-        let mut stack: Vec<(u32, bool)> = vec![(root, false)];
-        let mut slots_buf: Vec<u32> = Vec::with_capacity(16);
-        let mut key_buf: Vec<u32> = Vec::with_capacity(32);
+        let mut stack = std::mem::take(&mut self.alpha.build_stack);
+        let mut slots_buf = std::mem::take(&mut self.alpha.build_slots);
+        let mut key_buf = std::mem::take(&mut self.alpha.build_key);
+        stack.clear();
+        stack.push((root, false));
+        let mut ok = true;
         while let Some((id, ready)) = stack.pop() {
             walk -= 1;
             if walk < 0 {
-                return None;
+                ok = false;
+                break;
             }
             if self.alpha_get_node(id).is_some() {
                 continue;
@@ -184,7 +188,8 @@ impl Kernel {
                 continue;
             }
             if self.alpha.node_entries.len() >= ALPHA_NODE_LIMIT {
-                return None;
+                ok = false;
+                break;
             }
             slots_buf.clear();
             key_buf.clear();
@@ -201,7 +206,10 @@ impl Kernel {
                     key_buf.push(n.b);
                 }
                 for &(cid, is_binder) in &children[..nch] {
-                    let cshape = self.alpha_get_node(cid)?;
+                    let Some(cshape) = self.alpha_get_node(cid) else {
+                        ok = false;
+                        break;
+                    };
                     key_buf.push(cshape.shape);
                     key_buf.push(cshape.slot_len as u32);
                     let cs_start = cshape.slot_start as usize;
@@ -209,7 +217,8 @@ impl Kernel {
                     for &idx in &self.alpha.slot_pool[cs_start..cs_end] {
                         cells -= (slots_buf.len() as i32) + 1;
                         if cells < 0 {
-                            return None;
+                            ok = false;
+                            break;
                         }
                         if is_binder && idx == 0 {
                             key_buf.push(0);
@@ -224,10 +233,17 @@ impl Kernel {
                             key_buf.push(pos as u32);
                         }
                     }
+                    if !ok {
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
                 }
             }
             if key_buf.len() > u16::MAX as usize || slots_buf.len() > u16::MAX as usize {
-                return None;
+                ok = false;
+                break;
             }
             let shape_id = self.alpha_intern_shape(&key_buf);
             let slot_start = self.alpha.slot_pool.len() as u32;
@@ -242,7 +258,14 @@ impl Kernel {
             let k = (id as u64) + 1;
             self.alpha.node_map.put(k, mix_key(k), entry_idx + 1);
         }
-        self.alpha_get_node(root)
+        self.alpha.build_stack = stack;
+        self.alpha.build_slots = slots_buf;
+        self.alpha.build_key = key_buf;
+        if ok {
+            self.alpha_get_node(root)
+        } else {
+            None
+        }
     }
 
     /// Look up `(mode, shape(id), sub, env[slots])` with ZERO heap allocation and ZERO SipHash.

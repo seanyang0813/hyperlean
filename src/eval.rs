@@ -696,7 +696,8 @@ impl Kernel {
 
     #[cold]
     #[inline(never)]
-    pub fn deep_agree(&mut self, mut prev: EnvId, mut env: EnvId, id: u32, support: u32) -> bool {
+    pub fn deep_agree(&mut self, mut prev: EnvId, mut env: EnvId, id: u32) -> bool {
+        let support = self.fact_support(id);
         if support > self.env_size(prev) || support > self.env_size(env) {
             return false;
         }
@@ -719,22 +720,24 @@ impl Kernel {
     }
 
     /// Trim `env` to keep only slots read by `id`, putting `VAL_UNUSED` in unread slots.
+    #[inline]
     pub fn trim_env(&mut self, env: EnvId, id: u32) -> KResult<EnvId> {
-        let f = self.fact(id);
-        if f.support == 0 {
+        let sup = self.node(id).support_sat as u32;
+        if sup == 0 {
             return Ok(ENV_EMPTY);
         }
         if env == ENV_EMPTY {
             return Err(Verdict::reject("free de Bruijn index"));
         }
-        if f.support > 64 {
+        if sup > 64 {
             return Ok(env);
         }
-        let complete = (f.mask & f.mask.wrapping_add(1)) == 0;
-        if complete && self.env_size(env) == f.support {
+        let mask = self.fact_mask(id);
+        let complete = (mask & mask.wrapping_add(1)) == 0;
+        if complete && self.env_size(env) == sup {
             return Ok(env);
         }
-        self.trimmed(env, f.mask)
+        self.trimmed(env, mask)
     }
 
     fn trimmed(&mut self, env: EnvId, mask: u64) -> KResult<EnvId> {
@@ -883,11 +886,10 @@ impl Kernel {
             if prev == env {
                 return Ok(last as ValId);
             }
-            let f = self.fact(id);
-            let ok = if f.support <= 64 {
-                self.agree(prev, env, f.mask)
+            let ok = if self.node(id).support_sat <= 64 {
+                self.agree(prev, env, self.fact_mask(id))
             } else {
-                self.deep_agree(prev, env, id, f.support)
+                self.deep_agree(prev, env, id)
             };
             if ok {
                 let val = last as ValId;
@@ -980,7 +982,7 @@ impl Kernel {
             }
             TermTag::Pi => {
                 let dom = self.eval(n.a, env, sub)?;
-                let parent = if self.fact(n.b).support <= 1 {
+                let parent = if self.node(n.b).support_sat <= 1 {
                     ENV_EMPTY
                 } else {
                     env
@@ -1181,7 +1183,13 @@ impl Kernel {
     }
 
     #[inline(never)]
-    fn enter_binder_miss(&mut self, binder: ValId, arg: ValId, key: u64, h: u64) -> KResult<ValId> {
+    pub(crate) fn enter_binder_miss(
+        &mut self,
+        binder: ValId,
+        arg: ValId,
+        key: u64,
+        h: u64,
+    ) -> KResult<ValId> {
         self.rec_depth += 1;
         if self.rec_depth > MAX_REC_DEPTH {
             self.rec_depth -= 1;

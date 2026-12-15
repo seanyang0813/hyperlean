@@ -147,11 +147,10 @@ impl Kernel {
             if prev == env {
                 return Ok(last as ValId);
             }
-            let f = self.fact(id);
-            let ok = if f.support <= 64 {
-                self.agree(prev, env, f.mask)
+            let ok = if n.support_sat <= 64 {
+                self.agree(prev, env, self.fact_mask(id))
             } else {
-                self.deep_agree(prev, env, id, f.support)
+                self.deep_agree(prev, env, id)
             };
             if ok {
                 return Ok(last as ValId);
@@ -299,7 +298,7 @@ impl Kernel {
             self.depth = saved_depth;
             res?;
         }
-        let body_env = if self.fact(n.b).support <= 1 {
+        let body_env = if self.node(n.b).support_sat <= 1 {
             ENV_EMPTY
         } else {
             self.trim_env(env, id)?
@@ -492,7 +491,7 @@ impl Kernel {
 
     /// Infer an application spine `f a1 ... ak` using:
     /// - Shared partial-application stopping (`uses >= 2`)
-    /// - Direct beta-redex checking (`inferredex`) when head is a `Lam`
+    /// - Direct beta-redex checking (`infer_redex`) when head is a `Lam`
     /// - Unused argument skipping (`!reads_zero(body)`)
     /// - Direct bidirectional lambda checking (`check_lambda`) for lambda arguments
     /// - First-use Pi-spine fusion (`cold_pi` + `follow_pis`)
@@ -527,17 +526,38 @@ impl Kernel {
                 && !r.is_typed()
                 && self.probe_fuel < 0
                 && !self.alpha_on
-                && self.cold_pi(p, x)
             {
-                let (next_t, next_i) = self.follow_pis(r, body, x, i, base, env, sub, check)?;
-                t = next_t;
-                i = next_i;
+                if let Some(next_t) = self.enter_or_mark_cold_pi(p, x)? {
+                    t = next_t;
+                } else {
+                    let (next_t, next_i) = self.follow_pis(r, body, x, i, base, env, sub, check)?;
+                    t = next_t;
+                    i = next_i;
+                }
             } else {
                 t = self.enter_binder(p, x)?;
             }
         }
         self.expr_stack.truncate(base);
         Ok(t)
+    }
+
+    /// Single fused probe into `tables.insts`: returns `Ok(None)` on first visit (marking the
+    /// entry cold so `infer_spine` runs `follow_pis`), or `Ok(Some(val))` on warm hit / miss.
+    #[inline(always)]
+    fn enter_or_mark_cold_pi(&mut self, p: ValId, x: ValId) -> KResult<Option<ValId>> {
+        let key = pack_u64(p, x);
+        let h = mix_key(key);
+        let raw = self.tables.insts.get(key, h);
+        if raw == 0 {
+            self.tables.insts.put(key, h, 1u64 << 32);
+            return Ok(None);
+        }
+        let known = raw as ValId;
+        if known != VAL_NONE {
+            return Ok(Some(known));
+        }
+        Ok(Some(self.enter_binder_miss(p, x, key, h)?))
     }
 
     fn infer_redex(
@@ -570,7 +590,7 @@ impl Kernel {
         if body_ty == local_var {
             return self.eval(arg_id, env, sub);
         }
-        let trimmed = if self.fact(n.b).support <= 1 {
+        let trimmed = if self.node(n.b).support_sat <= 1 {
             ENV_EMPTY
         } else {
             self.trim_env(env, id)?
@@ -582,17 +602,6 @@ impl Kernel {
             VAL_UNUSED
         };
         self.enter_binder(p, arg_val)
-    }
-
-    #[inline(always)]
-    fn cold_pi(&mut self, p: ValId, x: ValId) -> bool {
-        let key = pack_u64(p, x);
-        let h = mix_key(key);
-        if self.tables.insts.get(key, h) != 0 {
-            return false;
-        }
-        self.tables.insts.put(key, h, 1u64 << 32);
-        true
     }
 
     #[inline(always)]

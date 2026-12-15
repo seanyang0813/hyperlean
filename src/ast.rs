@@ -30,7 +30,9 @@ pub struct Node {
     /// Bits 3..7: short application spine length (saturated at 31).
     pub flags: u8,
     /// Number of function-position references to this App prefix (saturated at 2).
-    pub uses: u16,
+    pub uses: u8,
+    /// Free de Bruijn variable support saturated at `u8::MAX` (255 => exact value in `SharedEnv::deep_supports`).
+    pub support_sat: u8,
     pub a: u32,
     pub b: u32,
     pub c: u32,
@@ -43,6 +45,7 @@ impl Node {
             tag,
             flags: 0,
             uses: 0,
+            support_sat: 0,
             a,
             b,
             c,

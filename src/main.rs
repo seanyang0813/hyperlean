@@ -27,25 +27,89 @@ mod value;
 
 use env::Kernel;
 use error::{KResult, Verdict};
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-// Zero-dependency POSIX mmap FFI for zero-copy file reading.
+// Zero-dependency POSIX mmap / madvise FFI for zero-copy file reading and 2 MiB THP arenas.
 const PROT_READ: i32 = 1;
 const MAP_PRIVATE: i32 = 2;
 const MADV_SEQUENTIAL: i32 = 2;
+pub const MADV_DONTNEED: i32 = 4;
+const MADV_HUGEPAGE: i32 = 14;
 const MAP_FAILED: *mut u8 = !0usize as *mut u8;
+const THP_THRESHOLD: usize = 4 << 20;
+const HUGE_PAGE_SIZE: usize = 2 << 20;
+
+/// Enabled only for multi-threaded mode (`-j N`, N > 1), where per-worker tables are compact
+/// L3-sized arenas (`4–32 MiB`) that benefit from 2 MiB huge pages without triggering
+/// Linux `defrag=madvise` synchronous compaction stalls on multi-GB `-j 1` tables.
+static THP_ENABLED: AtomicBool = AtomicBool::new(false);
 
 extern "C" {
     fn mmap(addr: *mut u8, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     fn munmap(addr: *mut u8, length: usize) -> i32;
-    fn madvise(addr: *mut u8, length: usize, advice: i32) -> i32;
+    pub fn madvise(addr: *mut u8, length: usize, advice: i32) -> i32;
 }
 
-struct MmapGuard {
-    ptr: *mut u8,
-    len: usize,
+/// Zero-dependency global allocator that advises Linux Transparent Huge Pages (`MADV_HUGEPAGE`)
+/// on whole interior 2 MiB huge pages inside large (`>= 4 MiB`) anonymous allocations when
+/// `THP_ENABLED` is active, cutting 4 KB page faults and dTLB misses without partial VMA splits.
+struct ThpAlloc;
+
+#[inline]
+unsafe fn hint_hugepage(ptr: *mut u8, size: usize) {
+    if THP_ENABLED.load(Ordering::Relaxed) && !ptr.is_null() && size >= THP_THRESHOLD {
+        let start = (ptr as usize).next_multiple_of(HUGE_PAGE_SIZE);
+        let end = ((ptr as usize) + size) & !(HUGE_PAGE_SIZE - 1);
+        if end > start {
+            madvise(start as *mut u8, end - start, MADV_HUGEPAGE);
+        }
+    }
+}
+
+unsafe impl GlobalAlloc for ThpAlloc {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = System.alloc(layout);
+        if layout.size() >= THP_THRESHOLD {
+            hint_hugepage(ptr, layout.size());
+        }
+        ptr
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = System.alloc_zeroed(layout);
+        if layout.size() >= THP_THRESHOLD {
+            hint_hugepage(ptr, layout.size());
+        }
+        ptr
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout);
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new_ptr = System.realloc(ptr, layout, new_size);
+        if new_size >= THP_THRESHOLD {
+            hint_hugepage(new_ptr, new_size);
+        }
+        new_ptr
+    }
+}
+
+#[global_allocator]
+static GLOBAL: ThpAlloc = ThpAlloc;
+
+pub struct MmapGuard {
+    pub ptr: *mut u8,
+    pub len: usize,
 }
 
 impl Drop for MmapGuard {
@@ -59,6 +123,9 @@ impl Drop for MmapGuard {
 }
 
 fn run_checker(path: Option<String>, threads: usize) -> KResult<()> {
+    if threads > 1 {
+        THP_ENABLED.store(true, Ordering::Relaxed);
+    }
     let mut kernel = Kernel::new(threads);
     let res = match path {
         Some(p) => {
@@ -86,9 +153,8 @@ fn run_checker(path: Option<String>, threads: usize) -> KResult<()> {
                     unsafe {
                         madvise(ptr, len, MADV_SEQUENTIAL);
                     }
-                    let _guard = MmapGuard { ptr, len };
-                    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-                    kernel.check_bytes(slice)
+                    let guard = MmapGuard { ptr, len };
+                    kernel.check_mmap(guard)
                 } else {
                     let mut buf = Vec::with_capacity(len);
                     let mut f = file;
