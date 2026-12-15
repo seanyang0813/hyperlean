@@ -27,7 +27,9 @@ impl BigNat {
         let lo = v as u64;
         let hi = (v >> 64) as u64;
         if hi != 0 {
-            Self { limbs: vec![lo, hi] }
+            Self {
+                limbs: vec![lo, hi],
+            }
         } else if lo != 0 {
             Self { limbs: vec![lo] }
         } else {
@@ -53,15 +55,6 @@ impl BigNat {
             0 => Some(0),
             1 => Some(self.limbs[0]),
             _ => None,
-        }
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub fn bit_len(&self) -> u64 {
-        match self.limbs.last() {
-            None => 0,
-            Some(&top) => ((self.limbs.len() - 1) as u64) * 64 + (64 - top.leading_zeros() as u64),
         }
     }
 
@@ -129,14 +122,11 @@ impl BigNat {
         r
     }
 
-    #[allow(dead_code)]
-    pub fn add(&self, other: &Self) -> Self {
-        Self::add_limbs(&self.limbs, &other.limbs)
-    }
-
     pub fn add_u64_limbs(limbs: &[u64], y: u64) -> Self {
         if y == 0 {
-            return Self { limbs: limbs.to_vec() };
+            return Self {
+                limbs: limbs.to_vec(),
+            };
         }
         if limbs.is_empty() {
             return Self::from_u64(y);
@@ -197,7 +187,9 @@ impl BigNat {
 
     pub fn sub_u64_limbs(limbs: &[u64], y: u64) -> Self {
         if y == 0 {
-            return Self { limbs: limbs.to_vec() };
+            return Self {
+                limbs: limbs.to_vec(),
+            };
         }
         if limbs.is_empty() {
             return Self::zero();
@@ -225,7 +217,9 @@ impl BigNat {
             return Self::zero();
         }
         if y == 1 {
-            return Self { limbs: limbs.to_vec() };
+            return Self {
+                limbs: limbs.to_vec(),
+            };
         }
         let mut out = vec![0u64; limbs.len() + 1];
         let ym = y as u128;
@@ -296,7 +290,9 @@ impl BigNat {
 
     pub fn shl_limbs(limbs: &[u64], shift: usize) -> Self {
         if limbs.is_empty() || shift == 0 {
-            return Self { limbs: limbs.to_vec() };
+            return Self {
+                limbs: limbs.to_vec(),
+            };
         }
         let word_shift = shift / 64;
         let bit_shift = shift % 64;
@@ -324,7 +320,9 @@ impl BigNat {
 
     pub fn shr_limbs(limbs: &[u64], shift: u64) -> Self {
         if limbs.is_empty() || shift == 0 {
-            return Self { limbs: limbs.to_vec() };
+            return Self {
+                limbs: limbs.to_vec(),
+            };
         }
         let word_shift = (shift / 64) as usize;
         if word_shift >= limbs.len() {
@@ -377,7 +375,9 @@ impl BigNat {
 
     pub fn bitor_u64_limbs(limbs: &[u64], y: u64) -> Self {
         if y == 0 {
-            return Self { limbs: limbs.to_vec() };
+            return Self {
+                limbs: limbs.to_vec(),
+            };
         }
         if limbs.is_empty() {
             return Self::from_u64(y);
@@ -401,7 +401,9 @@ impl BigNat {
 
     pub fn bitxor_u64_limbs(limbs: &[u64], y: u64) -> Self {
         if y == 0 {
-            return Self { limbs: limbs.to_vec() };
+            return Self {
+                limbs: limbs.to_vec(),
+            };
         }
         if limbs.is_empty() {
             return Self::from_u64(y);
@@ -503,7 +505,9 @@ impl BigNat {
 
     pub fn pow_limbs(limbs: &[u64], mut exp: u64) -> Self {
         let mut res = Self::from_u64(1);
-        let mut base = Self { limbs: limbs.to_vec() };
+        let mut base = Self {
+            limbs: limbs.to_vec(),
+        };
         while exp > 0 {
             if exp & 1 == 1 {
                 res = res.mul(&base);

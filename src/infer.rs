@@ -70,6 +70,7 @@ impl Kernel {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn infer_miss(
         &mut self,
         id: u32,
@@ -160,6 +161,7 @@ impl Kernel {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn infer_open_app_miss(
         &mut self,
         id: u32,
@@ -196,7 +198,14 @@ impl Kernel {
         Ok(ty)
     }
 
-    fn infer_node(&mut self, id: u32, n: Node, env: EnvId, sub: u32, check: bool) -> KResult<ValId> {
+    fn infer_node(
+        &mut self,
+        id: u32,
+        n: Node,
+        env: EnvId,
+        sub: u32,
+        check: bool,
+    ) -> KResult<ValId> {
         self.tick()?;
         match n.tag {
             TermTag::App => self.infer_spine(id, env, sub, check),
@@ -250,7 +259,9 @@ impl Kernel {
         let expected_n = self.levels.list_slice(d.params_id).len();
         let got_n = self.levels.list_slice(n.b).len();
         if expected_n != got_n {
-            return Err(Verdict::reject("constant universe parameter count mismatch"));
+            return Err(Verdict::reject(
+                "constant universe parameter count mismatch",
+            ));
         }
         if check && n.is_level_dep() && !self.levels.list_check_params(n.b, &self.cur_params) {
             return Err(Verdict::reject("undeclared universe parameter in Const"));
@@ -437,12 +448,12 @@ impl Kernel {
             let pstart = self.rec(ty_w).b as usize;
             for i in 0..np {
                 let p = self.store.args[pstart + i];
-                let pi = self.to_pi(cursor)?;
+                let pi = self.expect_pi(cursor)?;
                 cursor = self.enter_binder(pi, p)?;
             }
         }
         for i in 0..field_idx {
-            let pi = self.to_pi(cursor)?;
+            let pi = self.expect_pi(cursor)?;
             let r = self.rec(pi);
             let dom = r.b;
             let reads = self.node(r.a).reads_zero();
@@ -456,7 +467,7 @@ impl Kernel {
             };
             cursor = self.enter_binder(pi, arg)?;
         }
-        let pi = self.to_pi(cursor)?;
+        let pi = self.expect_pi(cursor)?;
         let field_ty = self.rec(pi).b;
         if src_is_prop && !self.is_prop(field_ty)? {
             return Err(Verdict::reject("projection of non-Prop field from Prop"));
@@ -465,7 +476,7 @@ impl Kernel {
     }
 
     #[inline(always)]
-    pub fn to_pi(&mut self, v: ValId) -> KResult<ValId> {
+    pub fn expect_pi(&mut self, v: ValId) -> KResult<ValId> {
         let r = self.rec(v);
         if r.kind() == ValKind::Binder && r.is_pi() {
             return Ok(v);
@@ -505,7 +516,7 @@ impl Kernel {
             self.infer(id, env, sub, check)?
         };
         while i > base {
-            let p = self.to_pi(t)?;
+            let p = self.expect_pi(t)?;
             let r = self.rec(p);
             let body = self.node(r.a);
             i -= 1;
@@ -611,7 +622,13 @@ impl Kernel {
 
     /// Bidirectional checking of a lambda expression against an expected Pi type `want`.
     /// Avoids allocating a typed Pi closure and avoids re-inferring the body a second time!
-    pub fn check_lambda(&mut self, mut id: u32, mut env: EnvId, sub: u32, mut want: ValId) -> KResult<bool> {
+    pub fn check_lambda(
+        &mut self,
+        mut id: u32,
+        mut env: EnvId,
+        sub: u32,
+        mut want: ValId,
+    ) -> KResult<bool> {
         let saved_depth = self.depth;
         let res = (|| -> KResult<bool> {
             let mut n = self.node(id);
@@ -678,6 +695,7 @@ impl Kernel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn follow_pis(
         &mut self,
         r: crate::value::ValRec,
@@ -800,7 +818,7 @@ impl Kernel {
                 let len = r.d() as usize;
                 let mut i = 0usize;
                 while i < len {
-                    let pi = self.to_pi(t)?;
+                    let pi = self.expect_pi(t)?;
                     let pr = self.rec(pi);
                     let mut body_id = pr.a;
                     let mut bn = self.node(body_id);

@@ -79,12 +79,6 @@ impl NamePool {
         pool
     }
 
-    #[allow(dead_code)]
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.parents.len()
-    }
-
     #[inline(always)]
     pub fn is_str(&self, id: u32) -> bool {
         let l = unsafe { *self.lengths.get_unchecked(id as usize) };
@@ -101,29 +95,6 @@ impl NamePool {
     #[inline(always)]
     pub fn parent(&self, id: u32) -> u32 {
         unsafe { *self.parents.get_unchecked(id as usize) }
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub fn is_num(&self, id: u32) -> Option<u64> {
-        let l = unsafe { *self.lengths.get_unchecked(id as usize) };
-        if l == KIND_NUM {
-            Some(unsafe { *self.labels.get_unchecked(id as usize) })
-        } else {
-            None
-        }
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub fn is_bignum(&self, id: u32) -> Option<&BigNat> {
-        let l = unsafe { *self.lengths.get_unchecked(id as usize) };
-        if l == KIND_BIGNUM {
-            let idx = unsafe { *self.labels.get_unchecked(id as usize) } as usize;
-            Some(&self.big_nums[idx])
-        } else {
-            None
-        }
     }
 
     pub fn intern_str(&mut self, parent: u32, s: &[u8]) -> u32 {
@@ -285,7 +256,11 @@ impl NamePool {
             let h64 = if len == KIND_NUM {
                 mix64(((parent as u64) << 32) ^ lab ^ 0x243f6a8885a308d3)
             } else if len == KIND_BIGNUM {
-                mix64((parent as u64) ^ self.big_nums[lab as usize].content_hash() ^ 0x13198a2e03707344)
+                mix64(
+                    (parent as u64)
+                        ^ self.big_nums[lab as usize].content_hash()
+                        ^ 0x13198a2e03707344,
+                )
             } else {
                 let s = &self.bytes[lab as usize..lab as usize + len as usize];
                 hash_bytes((parent as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ 1, s)
@@ -312,7 +287,10 @@ impl NamePool {
             if len == KIND_NUM {
                 parts.push(self.labels[id as usize].to_string());
             } else if len == KIND_BIGNUM {
-                parts.push(format!("{:?}", self.big_nums[self.labels[id as usize] as usize]));
+                parts.push(format!(
+                    "{:?}",
+                    self.big_nums[self.labels[id as usize] as usize]
+                ));
             } else {
                 let s = self.str_bytes(id);
                 parts.push(String::from_utf8_lossy(s).into_owned());

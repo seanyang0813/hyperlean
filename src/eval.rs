@@ -99,7 +99,9 @@ impl Kernel {
         match self.tables.sorts.get_or_slot(key, h) {
             Ok(v) => v as ValId,
             Err(slot) => {
-                let v = self.store.push_val(ValRec::pack(ValKind::Sort, 0, level, 0, 0, 0));
+                let v = self
+                    .store
+                    .push_val(ValRec::pack(ValKind::Sort, 0, level, 0, 0, 0));
                 self.tables.sorts.put_at(slot, key, h, v as u64);
                 v
             }
@@ -141,9 +143,12 @@ impl Kernel {
             let slot = unsafe { *self.tables.bignat_intern.slots.get_unchecked(idx) };
             if slot.val == 0 {
                 let bidx = self.store.bignats.push(&bn);
-                let v = self.store.push_val(ValRec::pack(ValKind::BigNat, 0, bidx, 0, 0, 0));
+                let v = self
+                    .store
+                    .push_val(ValRec::pack(ValKind::BigNat, 0, bidx, 0, 0, 0));
                 unsafe {
-                    *self.tables.bignat_intern.slots.get_unchecked_mut(idx) = SpineSlot { tag, val: v };
+                    *self.tables.bignat_intern.slots.get_unchecked_mut(idx) =
+                        SpineSlot { tag, val: v };
                 }
                 self.tables.bignat_intern.count += 1;
                 return v;
@@ -170,7 +175,9 @@ impl Kernel {
 
     #[inline(never)]
     fn mk_const_new(&mut self, name: u32, levels: u32, slot: usize, key: u64, h: u64) -> ValId {
-        let v = self.store.push_val(ValRec::pack(ValKind::Const, 0, name, levels, 0, 0));
+        let v = self
+            .store
+            .push_val(ValRec::pack(ValKind::Const, 0, name, levels, 0, 0));
         self.tables.consts.put_at(slot, key, h, v as u64);
         v
     }
@@ -310,9 +317,14 @@ impl Kernel {
             return Ok(known);
         }
         let flags = if self.val_is_open(src) { META_OPEN } else { 0 };
-        let v = self
-            .store
-            .push_val(ValRec::pack(ValKind::Proj, flags, type_name, src, 0, field_idx));
+        let v = self.store.push_val(ValRec::pack(
+            ValKind::Proj,
+            flags,
+            type_name,
+            src,
+            0,
+            field_idx,
+        ));
         self.tables.projs.put(k0, field_idx, h, v);
         Ok(v)
     }
@@ -418,7 +430,11 @@ impl Kernel {
         let store = &mut self.store;
         let spines = &mut self.tables.spines;
         let h = {
-            let existing = unsafe { store.args.get_unchecked(existing_start..existing_start + existing_len) };
+            let existing = unsafe {
+                store
+                    .args
+                    .get_unchecked(existing_start..existing_start + existing_len)
+            };
             hash_spine_two(real_head, existing, extra)
         };
         let tag = h as u32;
@@ -633,7 +649,11 @@ impl Kernel {
         }
         if depth == 0 {
             let rem = (f.support - base).min(64);
-            return if rem >= 64 { u64::MAX } else { (1u64 << rem) - 1 };
+            return if rem >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << rem) - 1
+            };
         }
         if let Some(&m) = self.dep_windows.get(&(id, base)) {
             return m;
@@ -723,7 +743,14 @@ impl Kernel {
             if (mask & 1) != 0 && node.tail == ENV_EMPTY {
                 return Ok(env);
             }
-            return Ok(self.push_env(ENV_EMPTY, if (mask & 1) != 0 { node.head } else { VAL_UNUSED }));
+            return Ok(self.push_env(
+                ENV_EMPTY,
+                if (mask & 1) != 0 {
+                    node.head
+                } else {
+                    VAL_UNUSED
+                },
+            ));
         }
         if (mask & mask.wrapping_add(1)) == 0 && node.size() == mask.count_ones() {
             return Ok(env);
@@ -737,7 +764,11 @@ impl Kernel {
             return Err(Verdict::reject("free de Bruijn index"));
         }
         let inner = self.trimmed(node.tail, mask >> 1)?;
-        let head = if (mask & 1) != 0 { node.head } else { VAL_UNUSED };
+        let head = if (mask & 1) != 0 {
+            node.head
+        } else {
+            VAL_UNUSED
+        };
         let res = if inner == node.tail && head == node.head {
             env
         } else {
@@ -900,7 +931,7 @@ impl Kernel {
     ) -> KResult<ValId> {
         if !n.is_closed() && n.tag == TermTag::Lam {
             if self.alpha_on && self.probe_fuel < 0 {
-                if let Some(v) = self.eval_lambda_alpha(id, n, env, sub, k0, h)? {
+                if let Some(v) = self.eval_lambda_alpha(id, n, env, sub)? {
                     return Ok(v);
                 }
             }
@@ -1150,13 +1181,7 @@ impl Kernel {
     }
 
     #[inline(never)]
-    fn enter_binder_miss(
-        &mut self,
-        binder: ValId,
-        arg: ValId,
-        key: u64,
-        h: u64,
-    ) -> KResult<ValId> {
+    fn enter_binder_miss(&mut self, binder: ValId, arg: ValId, key: u64, h: u64) -> KResult<ValId> {
         self.rec_depth += 1;
         if self.rec_depth > MAX_REC_DEPTH {
             self.rec_depth -= 1;
@@ -1241,7 +1266,11 @@ impl Kernel {
                             start += 1;
                             body = bn.b;
                             bn = self.node(body);
-                            let a = if bn.reads_zero() { next_arg } else { VAL_UNUSED };
+                            let a = if bn.reads_zero() {
+                                next_arg
+                            } else {
+                                VAL_UNUSED
+                            };
                             capture = self.push_env(capture, a);
                         }
                         head = if bn.is_closed() {

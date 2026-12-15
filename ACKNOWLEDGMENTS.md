@@ -44,7 +44,7 @@
 - **Repository**: https://github.com/vjeux/slean (author: vjeux)
 - **License**: Apache-2.0
 - **Influence**:
-  - Rust NbE kernel architecture insights and transparent hugepage (`MADV_HUGEPAGE`) allocation strategy for large arenas (`src/tables.rs`, `src/value.rs`).
+  - Rust NbE kernel architecture insights and memory layout benchmarking (we evaluated transparent hugepage `MADV_HUGEPAGE` hints and intentionally omitted them to avoid Linux kernel compaction stalls).
 
 ### 7. Daniel Lemire — SWAR Decimal Integer Parsing
 - **Reference**: Daniel Lemire, *"SWAR explained: parsing eight digits"*, January 2022, https://lemire.me/blog/2022/01/21/swar-explained-parsing-eight-digits/

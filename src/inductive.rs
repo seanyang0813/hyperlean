@@ -25,8 +25,6 @@ struct RecField {
 
 struct RecMinor {
     ctor: ValId,
-    #[allow(dead_code)]
-    ctor_id: u32,
     ctor_params: u32,
     fields: Vec<ValId>,
     indices: Vec<ValId>,
@@ -42,7 +40,10 @@ impl Kernel {
         }
         // Check isUnsafe flag on any type/ctor/rec
         for t in types {
-            if t.get("isUnsafe").and_then(|v| v.as_bool().ok()).unwrap_or(false) {
+            if t.get("isUnsafe")
+                .and_then(|v| v.as_bool().ok())
+                .unwrap_or(false)
+            {
                 return self.defer_unsafe_inductive(d);
             }
         }
@@ -59,7 +60,9 @@ impl Kernel {
                 for item in arr {
                     let id = self.lookup_exp_name(item.req("name")?.as_u32()?)?;
                     if id == 0 || self.is_taken(id) {
-                        return Err(Verdict::reject("duplicate or anonymous unsafe inductive name"));
+                        return Err(Verdict::reject(
+                            "duplicate or anonymous unsafe inductive name",
+                        ));
                     }
                     self.shared_mut().unsafe_names.insert(id);
                 }
@@ -108,10 +111,15 @@ impl Kernel {
         self.mk_var(d, dom)
     }
 
-    fn telescope(&mut self, mut t: ValId, count: usize, fresh: &mut u32) -> KResult<(Vec<ValId>, ValId)> {
+    fn telescope(
+        &mut self,
+        mut t: ValId,
+        count: usize,
+        fresh: &mut u32,
+    ) -> KResult<(Vec<ValId>, ValId)> {
         let mut vars = Vec::with_capacity(count);
         for _ in 0..count {
-            let pi = self.to_pi(t)?;
+            let pi = self.expect_pi(t)?;
             let dom = self.rec(pi).b;
             let x = self.fresh_var(fresh, dom);
             vars.push(x);
@@ -122,7 +130,7 @@ impl Kernel {
 
     fn open_params(&mut self, mut t: ValId, params: &[ValId]) -> KResult<ValId> {
         for &p in params {
-            let pi = self.to_pi(t)?;
+            let pi = self.expect_pi(t)?;
             let dom = self.rec(pi).b;
             let p_ty = self.value_type(p)?;
             if !self.rigid(dom, p_ty)? {
@@ -146,7 +154,9 @@ impl Kernel {
         let dom = self.binder_dom(w)?;
         let x_ty = self.value_type(x)?;
         if !self.rigid(dom, x_ty)? {
-            return Err(Verdict::reject("binder domain mismatch in inductive/recursor"));
+            return Err(Verdict::reject(
+                "binder domain mismatch in inductive/recursor",
+            ));
         }
         self.enter_binder(w, x)
     }
@@ -170,7 +180,9 @@ impl Kernel {
         let w = self.whnf(result)?;
         let (hd, args) = self.spine_of(w);
         if !self.rigid(hd, family_head)? || args.len() != params.len() + ni {
-            return Err(Verdict::reject("constructor result does not match inductive family"));
+            return Err(Verdict::reject(
+                "constructor result does not match inductive family",
+            ));
         }
         for (a, &p) in args.iter().zip(params.iter()) {
             if !self.rigid(*a, p)? {
@@ -252,7 +264,8 @@ impl Kernel {
                 let x = self.mk_var(1 << 27 | saved_depth, dom);
                 self.depth = saved_depth + 1;
                 let body_res = self.enter_binder(v, x);
-                let res = body_res.and_then(|b| self.mentions_rec(b, target, cache, visits, overflow));
+                let res =
+                    body_res.and_then(|b| self.mentions_rec(b, target, cache, visits, overflow));
                 self.depth = saved_depth;
                 res
             }
@@ -279,7 +292,9 @@ impl Kernel {
     fn check_single_inductive(&mut self, d: &JsonVal, t: &JsonVal) -> KResult<()> {
         let recs = d.req("recs")?.as_arr()?;
         if recs.len() != 1 {
-            return Err(Verdict::reject("expected single recursor for simple inductive"));
+            return Err(Verdict::reject(
+                "expected single recursor for simple inductive",
+            ));
         }
         let (id, decl, ps) = self.parse_ind_decl(t)?;
         let all_arr = t.req("all")?.as_arr()?;
@@ -364,8 +379,14 @@ impl Kernel {
                     }
                 }
                 if self.mentions(x_ty, id)? {
-                    let (binders, rec_args) =
-                        self.check_single_rec_field(x_ty, id, family_head, &params, ni, &mut fresh)?;
+                    let (binders, rec_args) = self.check_single_rec_field(
+                        x_ty,
+                        id,
+                        family_head,
+                        &params,
+                        ni,
+                        &mut fresh,
+                    )?;
                     reflexive |= !binders.is_empty();
                     recursive.push((x, binders, rec_args));
                 }
@@ -433,7 +454,7 @@ impl Kernel {
         let mut cursor = self.open_params(rty_val, &params)?;
 
         // Motive
-        let c_pi = self.to_pi(cursor)?;
+        let c_pi = self.expect_pi(cursor)?;
         let motive_dom = self.rec(c_pi).b;
         let motive = self.fresh_var(&mut fresh, motive_dom);
         let fam_params = self.apply_slice(family_head, &params)?;
@@ -449,12 +470,12 @@ impl Kernel {
         // Minors
         let mut minors = Vec::with_capacity(ctor_infos.len());
         for ci in &ctor_infos {
-            let mpi = self.to_pi(cursor)?;
+            let mpi = self.expect_pi(cursor)?;
             let mdom = self.rec(mpi).b;
             let minor_v = self.fresh_var(&mut fresh, mdom);
             let mut m = self.open_params(mdom, &ci.fields)?;
             for (x, binders, rec_args) in &ci.recursive {
-                let ih_pi = self.to_pi(m)?;
+                let ih_pi = self.expect_pi(m)?;
                 let ih_dom = self.rec(ih_pi).b;
                 let ih = self.fresh_var(&mut fresh, ih_dom);
                 let ih_target = self.open_params(ih_dom, binders)?;
@@ -545,7 +566,9 @@ impl Kernel {
                 let x_at = self.apply_slice(*x, binders)?;
                 let expected_call = self.apply1(rec_at, x_at)?;
                 if !self.rigid(hyp, expected_call)? {
-                    return Err(Verdict::reject("incorrect recursive call in computation rule"));
+                    return Err(Verdict::reject(
+                        "incorrect recursive call in computation rule",
+                    ));
                 }
             }
             let direct = if ci.recursive.is_empty() {
@@ -614,7 +637,12 @@ impl Kernel {
         self.set_head_class(rid, crate::env::HC_REC);
 
         // Recognize exact Nat & Bool inductive shapes!
-        if ps.is_empty() && np == 0 && ni == 0 && ctor_infos.len() == 2 && self.levels.ueq(term_level, one) {
+        if ps.is_empty()
+            && np == 0
+            && ni == 0
+            && ctor_infos.len() == 2
+            && self.levels.ueq(term_level, one)
+        {
             if self.names.lookup_str(0, b"Nat") == Some(id)
                 && !reflexive
                 && ctor_infos[0].fields.is_empty()
@@ -673,7 +701,9 @@ impl Kernel {
         let hr = self.rec(hd);
         if hr.kind() != ValKind::Const || hr.a != id {
             if hr.kind() == ValKind::Const && self.families.contains(hr.a) {
-                return Err(Verdict::decline("nested recursive field in single inductive"));
+                return Err(Verdict::decline(
+                    "nested recursive field in single inductive",
+                ));
             }
             return Err(Verdict::reject("invalid non-positive inductive occurrence"));
         }
@@ -692,7 +722,9 @@ impl Kernel {
         for t in types {
             let id = self.lookup_exp_name(t.req("name")?.as_u32()?)?;
             if id == 0 || ids.contains(&id) {
-                return Err(Verdict::reject("invalid or duplicate mutual inductive name"));
+                return Err(Verdict::reject(
+                    "invalid or duplicate mutual inductive name",
+                ));
             }
             ids.push(id);
         }
@@ -728,7 +760,9 @@ impl Kernel {
             if t.req("numParams")?.as_u32()? as usize != np
                 || t.req("numNested")?.as_u32()? as usize != naux
             {
-                return Err(Verdict::reject("inconsistent mutual inductive params/nested"));
+                return Err(Verdict::reject(
+                    "inconsistent mutual inductive params/nested",
+                ));
             }
             let (fid, fd) = if j == 0 {
                 (first_id, first_decl)
@@ -795,7 +829,9 @@ impl Kernel {
                     || actual != cid
                     || ctor_meta_map.contains_key(&cid)
                 {
-                    return Err(Verdict::reject("incorrect mutual/nested constructor metadata"));
+                    return Err(Verdict::reject(
+                        "incorrect mutual/nested constructor metadata",
+                    ));
                 }
                 self.sort_of(cd.ty, ENV_EMPTY, 0, true)?;
                 let nf = cj.req("numFields")?.as_u32()? as usize;
@@ -831,7 +867,7 @@ impl Kernel {
                     cur = self.open_params(cur, &outer_params)?;
                 } else {
                     for &p in &fam_params {
-                        let pi = self.to_pi(cur)?;
+                        let pi = self.expect_pi(cur)?;
                         cur = self.enter_binder(pi, p)?;
                     }
                 }
@@ -849,7 +885,9 @@ impl Kernel {
                         let flev = self.value_sort_level(fty)?;
                         let m = self.levels.mk_max(flev, sorts[index]);
                         if !self.levels.ueq(m, sorts[index]) {
-                            return Err(Verdict::reject("nested constructor field universe too large"));
+                            return Err(Verdict::reject(
+                                "nested constructor field universe too large",
+                            ));
                         }
                     }
                     if self.mentions_any(fty, &ids)? {
@@ -880,13 +918,13 @@ impl Kernel {
                     }
                     cur = self.enter_binder(cur, x)?;
                 }
-                let out_idx = self.mutual_indices(cur, families[index], fam_indices[index].len(), &ids)?;
+                let out_idx =
+                    self.mutual_indices(cur, families[index], fam_indices[index].len(), &ids)?;
                 if index < nouter && ctor_meta_map[&cid].1 != fields.len() {
                     return Err(Verdict::reject("incorrect nested field count"));
                 }
                 group.push(RecMinor {
                     ctor: ctor_applied,
-                    ctor_id: cid,
                     ctor_params: fam_params.len() as u32,
                     fields,
                     indices: out_idx,
@@ -908,8 +946,11 @@ impl Kernel {
             .any(|m| !m.recursive.is_empty());
         let reflexive = minors.iter().flat_map(|g| g.iter()).any(|m| m.reflexive);
         for t in types {
-            if t.req("isRec")?.as_bool()? != is_rec || t.req("isReflexive")?.as_bool()? != reflexive {
-                return Err(Verdict::reject("incorrect mutual/nested isRec/isReflexive flag"));
+            if t.req("isRec")?.as_bool()? != is_rec || t.req("isReflexive")?.as_bool()? != reflexive
+            {
+                return Err(Verdict::reject(
+                    "incorrect mutual/nested isRec/isReflexive flag",
+                ));
             }
         }
         for (&cid, &(cd, _)) in &ctor_meta_map {
@@ -923,7 +964,11 @@ impl Kernel {
         }
         for k in 1..=naux {
             let label = format!("rec_{k}");
-            rec_names.push(self.names.lookup_str(first_id, label.as_bytes()).unwrap_or(0));
+            rec_names.push(
+                self.names
+                    .lookup_str(first_id, label.as_bytes())
+                    .unwrap_or(0),
+            );
         }
         for &rn in &rec_names {
             if rn != 0 && self.is_taken(rn) {
@@ -958,10 +1003,9 @@ impl Kernel {
             };
             let r_all = rj.req("all")?.as_arr()?;
             let all_ok = r_all.len() == ids.len()
-                && r_all
-                    .iter()
-                    .enumerate()
-                    .all(|(k, x)| self.lookup_exp_name(x.as_u32().unwrap_or(u32::MAX)).ok() == Some(ids[k]));
+                && r_all.iter().enumerate().all(|(k, x)| {
+                    self.lookup_exp_name(x.as_u32().unwrap_or(u32::MAX)).ok() == Some(ids[k])
+                });
             if !valid_levels
                 || !all_ok
                 || rj.req("numParams")?.as_u32()? as usize != np
@@ -1001,7 +1045,7 @@ impl Kernel {
                     let mut m = self.open_params(self.rec(ms[mi]).b, &spec.fields)?;
                     mi += 1;
                     for rf in &spec.recursive {
-                        let ih_pi = self.to_pi(m)?;
+                        let ih_pi = self.expect_pi(m)?;
                         let ih_dom = self.rec(ih_pi).b;
                         let ih = self.fresh_var(&mut fresh, ih_dom);
                         let ih_target = self.open_params(ih_dom, &rf.binders)?;
@@ -1206,7 +1250,9 @@ impl Kernel {
                 if !((self.val_kind(ty) == ValKind::Binder && self.rec(ty).is_pi())
                     || self.nested_head(ty, ids)?)
                 {
-                    return Err(Verdict::reject("invalid occurrence of mutual/nested inductive"));
+                    return Err(Verdict::reject(
+                        "invalid occurrence of mutual/nested inductive",
+                    ));
                 }
             }
         }
@@ -1265,7 +1311,9 @@ impl Kernel {
         let idx_args = args[c_np..].to_vec();
         for &a in &idx_args {
             if self.mentions_any(a, ids)? {
-                return Err(Verdict::reject("nested inductive occurs in container index"));
+                return Err(Verdict::reject(
+                    "nested inductive occurs in container index",
+                ));
             }
         }
         let c_params = &args[..c_np];
@@ -1288,7 +1336,7 @@ impl Kernel {
         let c_sub = self.levels.intern_sub(c_decl.params_id, hr.b);
         let mut cur = self.eval(c_decl.ty, ENV_EMPTY, c_sub)?;
         for &p in c_params {
-            let pi = self.to_pi(cur)?;
+            let pi = self.expect_pi(cur)?;
             cur = self.enter_binder(pi, p)?;
         }
         let (c_idx_vars, _) = self.telescope(cur, c_ni, fresh)?;

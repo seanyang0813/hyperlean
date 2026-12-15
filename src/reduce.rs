@@ -4,7 +4,7 @@
 //! with `hyperlean`'s 1-byte `head_class` O(1) dispatch, skip-checkpointed `reduce_succ`, and fused
 //! shift-bitfield extraction. See `ACKNOWLEDGMENTS.md`.
 
-use crate::ast::{Declaration, RecInfo};
+use crate::ast::Declaration;
 use crate::bignat::BigNat;
 use crate::env::{
     pack_u64, Kernel, NatOp, HC_DEF, HC_INERT, HC_NAT_OP, HC_NAT_SUCC, HC_NAT_ZERO, HC_REC,
@@ -100,7 +100,8 @@ impl Kernel {
                     let vbase = self.val_stack.len();
                     let start = r.b as usize;
                     let len = r.d() as usize;
-                    self.val_stack.extend_from_slice(&self.store.args[start..start + len]);
+                    self.val_stack
+                        .extend_from_slice(&self.store.args[start..start + len]);
                     let res = self.apply_from_stack(f, vbase);
                     self.val_stack.truncate(vbase);
                     res?
@@ -110,7 +111,8 @@ impl Kernel {
                 let vbase = self.val_stack.len();
                 let start = r.b as usize;
                 let len = r.d() as usize;
-                self.val_stack.extend_from_slice(&self.store.args[start..start + len]);
+                self.val_stack
+                    .extend_from_slice(&self.store.args[start..start + len]);
                 let res = self.apply_from_stack(hr.c, vbase);
                 self.val_stack.truncate(vbase);
                 res?
@@ -198,7 +200,8 @@ impl Kernel {
         } else {
             let vbase = self.val_stack.len();
             let start = self.rec(v).b as usize;
-            self.val_stack.extend_from_slice(&self.store.args[start + pos..start + n]);
+            self.val_stack
+                .extend_from_slice(&self.store.args[start + pos..start + n]);
             let out = self.apply_from_stack(res, vbase);
             self.val_stack.truncate(vbase);
             out
@@ -243,7 +246,10 @@ impl Kernel {
                 rule.nfields as usize,
                 rule.rhs,
                 rule.minor as usize,
-                rule.direct_rec_fields.as_ref().map(|v| v.is_empty()).unwrap_or(false),
+                rule.direct_rec_fields
+                    .as_ref()
+                    .map(|v| v.is_empty())
+                    .unwrap_or(false),
             )
         };
         if self.app_nargs(mv) != ctor_params + nfields {
@@ -260,8 +266,9 @@ impl Kernel {
             }
             if major_idx + 1 < n {
                 let v_args_start = self.rec(v).b as usize;
-                self.val_stack
-                    .extend_from_slice(&self.store.args[v_args_start + major_idx + 1..v_args_start + n]);
+                self.val_stack.extend_from_slice(
+                    &self.store.args[v_args_start + major_idx + 1..v_args_start + n],
+                );
             }
             let res = self.apply_from_stack(minor_val, vbase);
             self.val_stack.truncate(vbase);
@@ -460,7 +467,11 @@ impl Kernel {
         let saved_estack = self.expr_stack.len();
         let saved_sstack = self.succ_stack.len();
         self.fuel = budget;
-        self.probe_fuel = if saved_probe >= 0 { saved_probe } else { outer_fuel };
+        self.probe_fuel = if saved_probe >= 0 {
+            saved_probe
+        } else {
+            outer_fuel
+        };
         self.probe_exhausted = false;
         let res = self.whnf(v);
         let spent = budget - self.fuel;
@@ -692,12 +703,8 @@ impl Kernel {
                 ValKind::Delayed => {
                     t = self.force(t)?;
                 }
-                ValKind::Var => {
-                    if r.has_let_val() {
-                        t = r.c;
-                    } else {
-                        return Ok(t);
-                    }
+                ValKind::Var if r.has_let_val() => {
+                    t = r.c;
                 }
                 _ => return Ok(t),
             }
@@ -735,7 +742,11 @@ impl Kernel {
         if !self.nomemo {
             let cached = self.store.get_unfold(v);
             if cached != UNFOLD_NONE {
-                return Ok(if cached == UNFOLD_NO { VAL_NONE } else { cached });
+                return Ok(if cached == UNFOLD_NO {
+                    VAL_NONE
+                } else {
+                    cached
+                });
             }
         }
         let levels = hr.b;
@@ -789,7 +800,11 @@ impl Kernel {
             consumed += 1;
             body = bn.b;
             bn = self.node(body);
-            let a = if bn.reads_zero() { arg } else { crate::value::VAL_UNUSED };
+            let a = if bn.reads_zero() {
+                arg
+            } else {
+                crate::value::VAL_UNUSED
+            };
             env = self.push_env(env, a);
         }
         let val = if bn.is_closed() {
@@ -1083,7 +1098,9 @@ impl Kernel {
             return Ok(None);
         }
         let ahr = self.rec(ar.a);
-        if ahr.kind() != ValKind::Const || self.native_nat_ops.get(ahr.a) != Some(&NatOp::ShiftRight) {
+        if ahr.kind() != ValKind::Const
+            || self.native_nat_ops.get(ahr.a) != Some(&NatOp::ShiftRight)
+        {
             return Ok(None);
         }
         let wb = self.whnf(b)?;
@@ -1119,7 +1136,11 @@ impl Kernel {
         let shift = kr.nat_u64();
         let xr = self.rec(wx);
         let low64 = if xr.kind() == ValKind::Nat {
-            if shift >= 64 { 0 } else { xr.nat_u64() >> shift }
+            if shift >= 64 {
+                0
+            } else {
+                xr.nat_u64() >> shift
+            }
         } else {
             let limbs = self.store.bignats.limbs(xr.a as usize);
             let w = (shift / 64) as usize;
@@ -1164,7 +1185,7 @@ impl Kernel {
                         None => self.mk_bignat(BigNat::from_u128(x as u128 * y as u128)),
                     }));
                 }
-                NatOp::Div => return Ok(Some(self.mk_nat(if y == 0 { 0 } else { x / y }))),
+                NatOp::Div => return Ok(Some(self.mk_nat(x.checked_div(y).unwrap_or(0)))),
                 NatOp::Mod => return Ok(Some(self.mk_nat(if y == 0 { x } else { x % y }))),
                 NatOp::Gcd => {
                     let mut a = x;
@@ -1177,11 +1198,19 @@ impl Kernel {
                     return Ok(Some(self.mk_nat(a)));
                 }
                 NatOp::Beq => {
-                    let c = if x == y { self.bool_true } else { self.bool_false };
+                    let c = if x == y {
+                        self.bool_true
+                    } else {
+                        self.bool_false
+                    };
                     return Ok(Some(self.mk_const(c, 0)));
                 }
                 NatOp::Ble => {
-                    let c = if x <= y { self.bool_true } else { self.bool_false };
+                    let c = if x <= y {
+                        self.bool_true
+                    } else {
+                        self.bool_false
+                    };
                     return Ok(Some(self.mk_const(c, 0)));
                 }
                 NatOp::Land => return Ok(Some(self.mk_nat(x & y))),
@@ -1462,10 +1491,5 @@ impl Kernel {
         }
         let oflist_c = self.mk_const(oflist, 0);
         self.apply1(oflist_c, xs)
-    }
-
-    #[allow(dead_code)]
-    pub fn _rec_info_ref(&self, name: u32) -> Option<&RecInfo> {
-        self.recursors.get(name)
     }
 }

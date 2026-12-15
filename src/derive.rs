@@ -71,6 +71,7 @@ impl Kernel {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn hot_step_slow(
         &mut self,
         name: u32,
@@ -117,9 +118,7 @@ impl Kernel {
         let mut env_slots = [0u32; 64];
         let mut slot_len = arity;
         let arg_start = self.rec(v).b as usize;
-        for i in 0..arity {
-            env_slots[i] = self.store.args[arg_start + i];
-        }
+        env_slots[..arity].copy_from_slice(&self.store.args[arg_start..arg_start + arity]);
         let mut node_idx = rule.root;
         let (direct, ops_start, ops_len, out_reg, nvregs, neregs) = loop {
             match unsafe { *self.derive.nodes.get_unchecked(node_idx as usize) } {
@@ -148,7 +147,11 @@ impl Kernel {
                         } else {
                             self.store.bignats.limbs(self.rec(w).a as usize).is_empty()
                         };
-                        let want_ctor = if is_zero { self.nat_zero } else { self.nat_succ };
+                        let want_ctor = if is_zero {
+                            self.nat_zero
+                        } else {
+                            self.nat_succ
+                        };
                         for bi in b_start..b_end {
                             let br = unsafe { *self.derive.branches.get_unchecked(bi) };
                             if br.ctor == want_ctor {
@@ -188,9 +191,8 @@ impl Kernel {
                                     }
                                     if wn > 0 {
                                         let ws = self.rec(w).b as usize;
-                                        for j in 0..wn {
-                                            env_slots[slot_len + j] = self.store.args[ws + j];
-                                        }
+                                        env_slots[slot_len..slot_len + wn]
+                                            .copy_from_slice(&self.store.args[ws..ws + wn]);
                                         slot_len += wn;
                                     }
                                     matched = Some(br.node);
@@ -694,8 +696,15 @@ impl Kernel {
         self.probe_fuel = outer_fuel;
         self.probe_exhausted = false;
 
-        let res =
-            self.explore_derive(f_val, arity, base_depth, dummy_ty, &mut slots, 0, nodes_before);
+        let res = self.explore_derive(
+            f_val,
+            arity,
+            base_depth,
+            dummy_ty,
+            &mut slots,
+            0,
+            nodes_before,
+        );
 
         let spent = budget - self.fuel;
         self.fuel = outer_fuel - spent;
@@ -844,6 +853,7 @@ impl Kernel {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn explore_derive(
         &mut self,
         f_val: ValId,

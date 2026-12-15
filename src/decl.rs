@@ -66,10 +66,8 @@ impl Kernel {
                 if p == 0 {
                     return Err(Verdict::reject("anonymous universe parameter"));
                 }
-                for j in 0..i {
-                    if resolved[j] == p {
-                        return Err(Verdict::reject("duplicate universe parameter"));
-                    }
+                if resolved[..i].contains(&p) {
+                    return Err(Verdict::reject("duplicate universe parameter"));
                 }
                 resolved[i] = p;
             }
@@ -102,7 +100,11 @@ impl Kernel {
                 params_id,
                 ty,
                 body: if kind == DeclKind::Def { body } else { 0 },
-                height: if kind == DeclKind::Def { hint } else { HINT_OPAQUE },
+                height: if kind == DeclKind::Def {
+                    hint
+                } else {
+                    HINT_OPAQUE
+                },
                 seq,
             };
             self.shared_mut().decls.insert(name_id, decl);
@@ -129,23 +131,36 @@ impl Kernel {
         self.start_declaration();
         self.enter_params(ps);
         let lev = self.sort_of(ty, ENV_EMPTY, 0, true).map_err(|e| match e {
-            Verdict::Reject(s) => Verdict::Reject(format!("{}: {s}", self.names.format_name(name_id))),
-            Verdict::Decline(s) => Verdict::Decline(format!("{}: {s}", self.names.format_name(name_id))),
+            Verdict::Reject(s) => {
+                Verdict::Reject(format!("{}: {s}", self.names.format_name(name_id)))
+            }
+            Verdict::Decline(s) => {
+                Verdict::Decline(format!("{}: {s}", self.names.format_name(name_id)))
+            }
         })?;
         if kind == DeclKind::Thm && !self.levels.ueq(lev, LEVEL_ZERO) {
             return Err(Verdict::reject("theorem type is not a proposition"));
         }
         if raw_value.is_some() {
-            self.check_value_against_type(body, ty).map_err(|e| match e {
-                Verdict::Reject(s) => Verdict::Reject(format!("{}: {s}", self.names.format_name(name_id))),
-                Verdict::Decline(s) => Verdict::Decline(format!("{}: {s}", self.names.format_name(name_id))),
-            })?;
+            self.check_value_against_type(body, ty)
+                .map_err(|e| match e {
+                    Verdict::Reject(s) => {
+                        Verdict::Reject(format!("{}: {s}", self.names.format_name(name_id)))
+                    }
+                    Verdict::Decline(s) => {
+                        Verdict::Decline(format!("{}: {s}", self.names.format_name(name_id)))
+                    }
+                })?;
         }
         let decl = Declaration {
             params_id: self.cur_params_id,
             ty,
             body: if kind == DeclKind::Def { body } else { 0 },
-            height: if kind == DeclKind::Def { hint } else { HINT_OPAQUE },
+            height: if kind == DeclKind::Def {
+                hint
+            } else {
+                HINT_OPAQUE
+            },
             seq,
         };
         self.shared_mut().decls.insert(name_id, decl);
@@ -165,18 +180,29 @@ impl Kernel {
         self.cur_params.extend_from_slice(params);
         self.cur_params_id = pd.params_id;
 
-        let lev = self.sort_of(pd.ty, ENV_EMPTY, 0, true).map_err(|e| match e {
-            Verdict::Reject(s) => Verdict::Reject(format!("{}: {s}", self.names.format_name(pd.name_id))),
-            Verdict::Decline(s) => Verdict::Decline(format!("{}: {s}", self.names.format_name(pd.name_id))),
-        })?;
+        let lev = self
+            .sort_of(pd.ty, ENV_EMPTY, 0, true)
+            .map_err(|e| match e {
+                Verdict::Reject(s) => {
+                    Verdict::Reject(format!("{}: {s}", self.names.format_name(pd.name_id)))
+                }
+                Verdict::Decline(s) => {
+                    Verdict::Decline(format!("{}: {s}", self.names.format_name(pd.name_id)))
+                }
+            })?;
         if pd.kind == DeclKind::Thm && !self.levels.ueq(lev, LEVEL_ZERO) {
             return Err(Verdict::reject("theorem type is not a proposition"));
         }
         if pd.kind != DeclKind::Axiom {
-            self.check_value_against_type(pd.body, pd.ty).map_err(|e| match e {
-                Verdict::Reject(s) => Verdict::Reject(format!("{}: {s}", self.names.format_name(pd.name_id))),
-                Verdict::Decline(s) => Verdict::Decline(format!("{}: {s}", self.names.format_name(pd.name_id))),
-            })?;
+            self.check_value_against_type(pd.body, pd.ty)
+                .map_err(|e| match e {
+                    Verdict::Reject(s) => {
+                        Verdict::Reject(format!("{}: {s}", self.names.format_name(pd.name_id)))
+                    }
+                    Verdict::Decline(s) => {
+                        Verdict::Decline(format!("{}: {s}", self.names.format_name(pd.name_id)))
+                    }
+                })?;
         }
         Ok(())
     }
@@ -196,7 +222,8 @@ impl Kernel {
             self.reserve_worker_tables(self.file_size, false);
             let mut first_decline: Option<Verdict> = None;
             for pd in pending {
-                let ps = &pparams[pd.params_start as usize..(pd.params_start + pd.params_len) as usize];
+                let ps =
+                    &pparams[pd.params_start as usize..(pd.params_start + pd.params_len) as usize];
                 match self.check_pending_decl(pd, ps) {
                     Ok(()) => {}
                     Err(e @ Verdict::Reject(_)) => return Err(e),
@@ -214,9 +241,7 @@ impl Kernel {
             };
         }
 
-        // Disable synchronous MADV_HUGEPAGE compaction across concurrent worker threads
-        // to avoid Linux mmap_lock contention when faulting parallel tables!
-        crate::tables::set_use_hugepage(false);
+        type WorkerVerdicts = (Option<(u32, Verdict)>, Option<(u32, Verdict)>);
         let p2_start = std::time::Instant::now();
 
         let pending = std::mem::take(&mut self.pending_decls);
@@ -226,7 +251,7 @@ impl Kernel {
         let cursor = AtomicUsize::new(0);
         let stop_reject = AtomicBool::new(false);
 
-        let run_worker_loop = |worker: &mut Kernel| -> (Option<(u32, Verdict)>, Option<(u32, Verdict)>) {
+        let run_worker_loop = |worker: &mut Kernel| -> WorkerVerdicts {
             let mut best_reject: Option<(u32, Verdict)> = None;
             let mut best_decline: Option<(u32, Verdict)> = None;
             loop {
@@ -235,7 +260,7 @@ impl Kernel {
                 }
                 // Module-scale guided contiguous chunks: keeps each worker inside contiguous
                 // Lean modules (minimizing duplicate caches & L3 thrashing) while dynamically
-                // load-balancing the tail!
+                // load-balancing the tail.
                 let cur = cursor.load(Ordering::Relaxed);
                 if cur >= total {
                     break;
@@ -247,23 +272,23 @@ impl Kernel {
                     break;
                 }
                 let end = (start + chunk).min(total);
-                for i in start..end {
+                for &pd in &pending[start..end] {
                     if stop_reject.load(Ordering::Relaxed) {
                         break;
                     }
-                    let pd = pending[i];
-                    let ps = &pparams[pd.params_start as usize..(pd.params_start + pd.params_len) as usize];
+                    let ps = &pparams
+                        [pd.params_start as usize..(pd.params_start + pd.params_len) as usize];
                     match worker.check_pending_decl(pd, ps) {
                         Ok(()) => {}
                         Err(e @ Verdict::Reject(_)) => {
                             stop_reject.store(true, Ordering::Relaxed);
-                            if best_reject.as_ref().map_or(true, |(s, _)| pd.seq < *s) {
+                            if best_reject.as_ref().is_none_or(|(s, _)| pd.seq < *s) {
                                 best_reject = Some((pd.seq, e));
                             }
                             break;
                         }
                         Err(e @ Verdict::Decline(_)) => {
-                            if best_decline.as_ref().map_or(true, |(s, _)| pd.seq < *s) {
+                            if best_decline.as_ref().is_none_or(|(s, _)| pd.seq < *s) {
                                 best_decline = Some((pd.seq, e));
                             }
                         }
@@ -295,7 +320,7 @@ impl Kernel {
                 );
             }
 
-            // Main thread executes as Worker 0!
+            // Main thread executes as Worker 0.
             self.reserve_worker_tables(per_worker_hint, true);
             let mut best_rej: Option<(u32, Verdict)> = None;
             let mut best_dec: Option<(u32, Verdict)> = None;
@@ -310,12 +335,12 @@ impl Kernel {
             for h in handles {
                 let (rj, dc) = h.join().expect("worker thread panicked");
                 if let Some((s, v)) = rj {
-                    if best_rej.as_ref().map_or(true, |(bs, _)| s < *bs) {
+                    if best_rej.as_ref().is_none_or(|(bs, _)| s < *bs) {
                         best_rej = Some((s, v));
                     }
                 }
                 if let Some((s, v)) = dc {
-                    if best_dec.as_ref().map_or(true, |(bs, _)| s < *bs) {
+                    if best_dec.as_ref().is_none_or(|(bs, _)| s < *bs) {
                         best_dec = Some((s, v));
                     }
                 }
@@ -323,7 +348,10 @@ impl Kernel {
             (best_rej, best_dec)
         });
         if std::env::var_os("HYPERLEAN_STATS").is_some() {
-            eprintln!("phase2: {:.3}s ({total} decls on {nthreads} threads)", p2_start.elapsed().as_secs_f64());
+            eprintln!(
+                "phase2: {:.3}s ({total} decls on {nthreads} threads)",
+                p2_start.elapsed().as_secs_f64()
+            );
         }
 
         self.cur_seq = u32::MAX;
@@ -385,7 +413,9 @@ impl Kernel {
                 self.start_declaration();
                 match self.with_scratch(|k| k.check_inductive(data)) {
                     Ok(()) => {}
-                    Err(Verdict::Decline(msg)) if self.threads > 1 && !self.pending_decls.is_empty() => {
+                    Err(Verdict::Decline(msg))
+                        if self.threads > 1 && !self.pending_decls.is_empty() =>
+                    {
                         if self.deferred_decline.is_none() {
                             self.deferred_decline = Some(msg);
                         }
@@ -399,7 +429,9 @@ impl Kernel {
                 self.start_declaration();
                 match self.with_scratch(|k| k.check_quotient(data)) {
                     Ok(()) => {}
-                    Err(Verdict::Decline(msg)) if self.threads > 1 && !self.pending_decls.is_empty() => {
+                    Err(Verdict::Decline(msg))
+                        if self.threads > 1 && !self.pending_decls.is_empty() =>
+                    {
                         if self.deferred_decline.is_none() {
                             self.deferred_decline = Some(msg);
                         }

@@ -1,35 +1,11 @@
 //! Compact cache-aligned hash tables and direct-mapped memo windows.
 //!
-//! Direct-mapped `ScopeWindow`/`TrimWindow` design inspired by `Lean.jl`; transparent hugepage
-//! (`MADV_HUGEPAGE`) arena allocation inspired by `slean`. See `ACKNOWLEDGMENTS.md`.
+//! Direct-mapped `ScopeWindow`/`TrimWindow` design inspired by `Lean.jl`; stored-hash
+//! `SpineTable::grow` inspired by Filliâtre & Conchon (ML Workshop 2006 §2.1).
+//! See `ACKNOWLEDGMENTS.md`.
 
 use crate::name::fast_hash_u64;
 use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
-use std::sync::atomic::{AtomicBool, Ordering};
-
-const MADV_HUGEPAGE: i32 = 14;
-extern "C" {
-    fn madvise(addr: *mut u8, length: usize, advice: i32) -> i32;
-}
-
-static USE_HUGEPAGE: AtomicBool = AtomicBool::new(false);
-
-pub fn set_use_hugepage(enabled: bool) {
-    USE_HUGEPAGE.store(enabled, Ordering::Relaxed);
-}
-
-#[inline]
-pub fn advise_hugepage<T>(v: &Vec<T>) {
-    if !USE_HUGEPAGE.load(Ordering::Relaxed) {
-        return;
-    }
-    let bytes = v.capacity() * std::mem::size_of::<T>();
-    if bytes >= (2 << 20) {
-        unsafe {
-            madvise(v.as_ptr() as *mut u8, bytes, MADV_HUGEPAGE);
-        }
-    }
-}
 
 #[inline]
 pub fn alloc_zeroed_vec<T: Copy>(len: usize) -> Vec<T> {
@@ -40,11 +16,6 @@ pub fn alloc_zeroed_vec<T: Copy>(len: usize) -> Vec<T> {
     let ptr = unsafe { alloc_zeroed(layout) as *mut T };
     if ptr.is_null() {
         handle_alloc_error(layout);
-    }
-    if layout.size() >= (2 << 20) && USE_HUGEPAGE.load(Ordering::Relaxed) {
-        unsafe {
-            madvise(ptr as *mut u8, layout.size(), MADV_HUGEPAGE);
-        }
     }
     unsafe { Vec::from_raw_parts(ptr, len, len) }
 }

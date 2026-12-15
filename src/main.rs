@@ -38,14 +38,7 @@ const MADV_SEQUENTIAL: i32 = 2;
 const MAP_FAILED: *mut u8 = !0usize as *mut u8;
 
 extern "C" {
-    fn mmap(
-        addr: *mut u8,
-        length: usize,
-        prot: i32,
-        flags: i32,
-        fd: i32,
-        offset: i64,
-    ) -> *mut u8;
+    fn mmap(addr: *mut u8, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     fn munmap(addr: *mut u8, length: usize) -> i32;
     fn madvise(addr: *mut u8, length: usize, advice: i32) -> i32;
 }
@@ -69,8 +62,8 @@ fn run_checker(path: Option<String>, threads: usize) -> KResult<()> {
     let mut kernel = Kernel::new(threads);
     let res = match path {
         Some(p) => {
-            let file = File::open(&p)
-                .map_err(|e| Verdict::decline(format!("cannot open {p}: {e}")))?;
+            let file =
+                File::open(&p).map_err(|e| Verdict::decline(format!("cannot open {p}: {e}")))?;
             let meta = file
                 .metadata()
                 .map_err(|e| Verdict::decline(format!("cannot stat {p}: {e}")))?;

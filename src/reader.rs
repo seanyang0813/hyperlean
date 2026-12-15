@@ -60,14 +60,13 @@ unsafe fn fast_u32(p: *const u8) -> Option<(u32, *const u8)> {
 unsafe fn fast_u32_long(mut p: *const u8, mut val: u64) -> Option<(u32, *const u8)> {
     for _ in 0..2 {
         let c = *p;
-        if c < b'0' || c > b'9' {
+        if !c.is_ascii_digit() {
             return Some((val as u32, p));
         }
         val = val * 10 + (c - b'0') as u64;
         p = p.add(1);
     }
-    let c = *p;
-    if c >= b'0' && c <= b'9' {
+    if (*p).is_ascii_digit() {
         return None;
     }
     if val < i32::MAX as u64 {
@@ -109,13 +108,13 @@ unsafe fn fast_u64(p: *const u8) -> Option<(u64, *const u8)> {
     q = q.add(8);
     for _ in 0..2 {
         let c = *q;
-        if c < b'0' || c > b'9' {
+        if !c.is_ascii_digit() {
             return Some((val, q));
         }
         val = val * 10 + (c - b'0') as u64;
         q = q.add(1);
     }
-    if *q >= b'0' && *q <= b'9' {
+    if (*q).is_ascii_digit() {
         None
     } else {
         Some((val, q))
@@ -168,7 +167,10 @@ unsafe fn skip_binder_info(p: *const u8) -> Option<*const u8> {
 
 /// Scan an ASCII-only unescaped JSON string up to `"` (rejecting `\` or control chars < 0x20 or non-ASCII >= 0x80 so UTF-8 validation is guaranteed trivial!).
 #[inline(always)]
-unsafe fn scan_simple_ascii_str<'a>(p: *const u8, limit: *const u8) -> Option<(&'a [u8], *const u8)> {
+unsafe fn scan_simple_ascii_str<'a>(
+    p: *const u8,
+    limit: *const u8,
+) -> Option<(&'a [u8], *const u8)> {
     let start = p;
     let mut q = p;
     while q < limit {
@@ -229,7 +231,8 @@ impl Kernel {
             let nl = memchr_nl(data, cur_pos).unwrap_or(data.len());
             let line = strip_cr(&data[cur_pos..nl]);
             if !line.is_empty() {
-                self.process_slow_line(line).map_err(|e| attach_line(e, line_no))?;
+                self.process_slow_line(line)
+                    .map_err(|e| attach_line(e, line_no))?;
             }
             let next_pos = if nl < data.len() { nl + 1 } else { data.len() };
             p = unsafe { base.add(next_pos) };
@@ -251,7 +254,9 @@ impl Kernel {
         let fmt = meta.req("format")?;
         let ver = fmt.req("version")?.as_str()?;
         if ver != "3.1.0" {
-            return Err(Verdict::decline(format!("unsupported export format version {ver}")));
+            return Err(Verdict::decline(format!(
+                "unsupported export format version {ver}"
+            )));
         }
         Ok(())
     }
@@ -260,7 +265,11 @@ impl Kernel {
     /// Returns `Ok(Some(next_ptr))` after `\n` if matched, `Ok(None)` to fall back to general JSON parser,
     /// or `Err(Verdict)` on a semantic/reference error.
     #[inline(always)]
-    unsafe fn try_fast_record(&mut self, p: *const u8, end: *const u8) -> KResult<Option<*const u8>> {
+    unsafe fn try_fast_record(
+        &mut self,
+        p: *const u8,
+        end: *const u8,
+    ) -> KResult<Option<*const u8>> {
         let w = load64(p);
         // Hot #1 (~80.4% of all lines!): `{"app":{"arg":A,"fn":F},"ie":ID}\n`
         if w == u64::from_le_bytes(*b"{\"app\":{") {
@@ -273,7 +282,7 @@ impl Kernel {
                 // `{"ie":...`, `{"in":...`, `{"il":...`
                 let b3 = ((w >> 24) & 0xff) as u8;
                 match b3 {
-                    b'e' => self.fast_ie_first(p, end),
+                    b'e' => self.fast_ie_first(p),
                     b'n' => self.fast_in(p, end),
                     b'l' => self.fast_il(p),
                     _ => Ok(None),
@@ -320,7 +329,7 @@ impl Kernel {
 
     /// `{"ie":ID,"lam":...}` / `{"ie":ID,"letE":...}` / `{"ie":ID,"proj":...}` / `{"ie":ID,"sort":L}`
     #[inline(always)]
-    unsafe fn fast_ie_first(&mut self, p: *const u8, _end: *const u8) -> KResult<Option<*const u8>> {
+    unsafe fn fast_ie_first(&mut self, p: *const u8) -> KResult<Option<*const u8>> {
         let Some(q) = match_bytes(p, b"{\"ie\":") else {
             return Ok(None);
         };

@@ -22,7 +22,7 @@ pub const ALPHA_CHECK: u32 = 3;
 #[derive(Clone, Copy, Debug)]
 pub struct AlphaKeyHandle {
     pub stack_base: usize,
-    pub hash: u64,
+    pub tag: u32,
 }
 
 #[inline(always)]
@@ -206,8 +206,7 @@ impl Kernel {
                     key_buf.push(cshape.slot_len as u32);
                     let cs_start = cshape.slot_start as usize;
                     let cs_end = cs_start + cshape.slot_len as usize;
-                    for si in cs_start..cs_end {
-                        let idx = self.alpha.slot_pool[si];
+                    for &idx in &self.alpha.slot_pool[cs_start..cs_end] {
                         cells -= (slots_buf.len() as i32) + 1;
                         if cells < 0 {
                             return None;
@@ -290,7 +289,7 @@ impl Kernel {
         loop {
             let slot = unsafe { *self.alpha.result_slots.get_unchecked(idx) };
             if slot.val == 0 {
-                return Ok(Some((AlphaKeyHandle { stack_base, hash: tag as u64 }, VAL_NONE)));
+                return Ok(Some((AlphaKeyHandle { stack_base, tag }, VAL_NONE)));
             }
             if slot.tag == tag {
                 let sp = unsafe { *self.alpha.result_spans.get_unchecked(slot.val as usize) };
@@ -300,7 +299,7 @@ impl Kernel {
                         unsafe { self.alpha.result_keys.get_unchecked(s..s + sp.len as usize) };
                     if existing == key {
                         self.alpha.key_stack.truncate(stack_base);
-                        return Ok(Some((AlphaKeyHandle { stack_base, hash: tag as u64 }, sp.val)));
+                        return Ok(Some((AlphaKeyHandle { stack_base, tag }, sp.val)));
                     }
                 }
             }
@@ -322,7 +321,7 @@ impl Kernel {
             self.alpha_grow_results();
         }
         let key_len = self.alpha.key_stack.len() - handle.stack_base;
-        let tag = handle.hash as u32;
+        let tag = handle.tag;
         let mask = self.alpha.result_mask;
         let mut idx = (tag as usize) & mask;
         loop {
@@ -348,8 +347,8 @@ impl Kernel {
                 let sp = unsafe { *self.alpha.result_spans.get_unchecked(slot.val as usize) };
                 if sp.len as usize == key_len {
                     let s = sp.start as usize;
-                    if &self.alpha.result_keys[s..s + key_len]
-                        == &self.alpha.key_stack[handle.stack_base..]
+                    if self.alpha.result_keys[s..s + key_len]
+                        == self.alpha.key_stack[handle.stack_base..]
                     {
                         unsafe {
                             self.alpha
@@ -397,8 +396,6 @@ impl Kernel {
         n: crate::ast::Node,
         env: EnvId,
         sub: u32,
-        _k0: u64,
-        _h: u64,
     ) -> KResult<Option<ValId>> {
         let Some((handle, known)) = self.alpha_lookup(id, env, sub, ALPHA_EVAL)? else {
             return Ok(None);

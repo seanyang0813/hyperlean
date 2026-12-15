@@ -279,7 +279,9 @@ impl<'a> Parser<'a> {
                         _ => return Err(Verdict::reject("invalid JSON escape sequence")),
                     }
                 }
-                0x00..=0x1f => return Err(Verdict::reject("unescaped control char in JSON string")),
+                0x00..=0x1f => {
+                    return Err(Verdict::reject("unescaped control char in JSON string"))
+                }
                 _ => out.push(ch),
             }
         }

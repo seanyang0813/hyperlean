@@ -55,8 +55,13 @@ impl Kernel {
         self.eval(d.ty, ENV_EMPTY, sub)
     }
 
-    fn check_pi_dom_and_enter(&mut self, pi: ValId, arg: ValId, expected_dom: ValId) -> KResult<ValId> {
-        let pi = self.to_pi(pi)?;
+    fn check_pi_dom_and_enter(
+        &mut self,
+        pi: ValId,
+        arg: ValId,
+        expected_dom: ValId,
+    ) -> KResult<ValId> {
+        let pi = self.expect_pi(pi)?;
         let dom = self.rec(pi).b;
         if !self.rigid(dom, expected_dom)? {
             return Err(Verdict::reject("incorrect primitive domain type"));
@@ -64,6 +69,7 @@ impl Kernel {
         self.enter_binder(pi, arg)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_string_types(
         &mut self,
         string: u32,
@@ -156,7 +162,10 @@ impl Kernel {
                     self.set_head_class(name, crate::env::HC_NAT_OP);
                 }
             }
-        } else if self.names.parent(name) == 0 && self.names.is_str(name) && self.names.str_bytes(name) == b"ite" {
+        } else if self.names.parent(name) == 0
+            && self.names.is_str(name)
+            && self.names.str_bytes(name) == b"ite"
+        {
             self.try_certify_ite(name, seq);
         }
         Ok(())
@@ -326,9 +335,15 @@ impl Kernel {
             // `Nat.log2` are NOT accelerated!).
             // Still, let's verify concrete test identities on `0, 1, 2, 3, 5, 7` via actual unfolding
             // so any forged `Nat.div`/`Nat.land`/etc. is caught immediately!
-            NatOp::Div => self.verify_binary_samples(f, &[(0, 0, 0), (5, 0, 0), (7, 2, 3), (6, 3, 2)]),
-            NatOp::Mod => self.verify_binary_samples(f, &[(0, 0, 0), (5, 0, 5), (7, 2, 1), (6, 3, 0)]),
-            NatOp::Gcd => self.verify_binary_samples(f, &[(0, 5, 5), (5, 0, 5), (12, 8, 4), (7, 5, 1)]),
+            NatOp::Div => {
+                self.verify_binary_samples(f, &[(0, 0, 0), (5, 0, 0), (7, 2, 3), (6, 3, 2)])
+            }
+            NatOp::Mod => {
+                self.verify_binary_samples(f, &[(0, 0, 0), (5, 0, 5), (7, 2, 1), (6, 3, 0)])
+            }
+            NatOp::Gcd => {
+                self.verify_binary_samples(f, &[(0, 5, 5), (5, 0, 5), (12, 8, 4), (7, 5, 1)])
+            }
             NatOp::Land => self.verify_binary_samples(f, &[(0, 5, 0), (6, 3, 2), (5, 3, 1)]),
             NatOp::Lor => self.verify_binary_samples(f, &[(0, 5, 5), (6, 3, 7), (5, 2, 7)]),
             NatOp::Xor => self.verify_binary_samples(f, &[(0, 5, 5), (6, 3, 5), (5, 5, 0)]),

@@ -6,7 +6,7 @@ use crate::bignat::BigNat;
 use crate::error::{KResult, Verdict};
 use crate::level::{LevelStore, LEVEL_ZERO};
 use crate::name::NamePool;
-use crate::tables::{Memo64, ScopeWindow};
+use crate::tables::Memo64;
 use crate::value::{Store, Tables, ValId};
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
@@ -19,12 +19,12 @@ pub const PROBE_BUDGET: i64 = 16_384;
 pub const CHEAP_PROBE_BUDGET: i64 = 1_024;
 
 /// Constant head classification for O(1) WHNF dispatch without touching memo tables.
-pub const HC_INERT: u8 = 0;    // Axiom, Inductive, Theorem, Opaque, normal Ctor
-pub const HC_DEF: u8 = 1;      // Definition with body != 0 (not a native Nat op)
-pub const HC_REC: u8 = 2;      // Recursor, Quot.lift, Quot.ind
+pub const HC_INERT: u8 = 0; // Axiom, Inductive, Theorem, Opaque, normal Ctor
+pub const HC_DEF: u8 = 1; // Definition with body != 0 (not a native Nat op)
+pub const HC_REC: u8 = 2; // Recursor, Quot.lift, Quot.ind
 pub const HC_NAT_ZERO: u8 = 3; // Nat.zero
 pub const HC_NAT_SUCC: u8 = 4; // Nat.succ
-pub const HC_NAT_OP: u8 = 5;   // Certified native binary Nat op (may also unfold)
+pub const HC_NAT_OP: u8 = 5; // Certified native binary Nat op (may also unfold)
 
 #[derive(Clone, Copy, Debug)]
 pub struct PendingDecl {
@@ -121,7 +121,11 @@ impl AlphaCache {
             result_slots: vec![crate::tables::SpineSlot::default(); r_cap],
             result_mask: r_cap - 1,
             result_count: 0,
-            result_spans: vec![AlphaResultSpan { start: 0, len: 0, val: 0 }],
+            result_spans: vec![AlphaResultSpan {
+                start: 0,
+                len: 0,
+                val: 0,
+            }],
             result_keys: Vec::new(),
             key_stack: Vec::with_capacity(256),
         }
@@ -153,15 +157,55 @@ impl AlphaCache {
 /// (inspired by Grégoire & Leroy ICFP 2002 / Boespflug PADL 2010 compiled reduction).
 #[derive(Clone, Copy, Debug)]
 pub enum TemplateOp {
-    Const { dst: u16, val: ValId },
-    Slot { dst: u16, slot: u16 },
-    ConstApp { dst: u16, head: ValId, args_start: u32, args_len: u16 },
-    Apply { dst: u16, head_reg: u16, args_start: u32, args_len: u16 },
-    Proj { dst: u16, type_name: u32, field_idx: u32, src_reg: u16 },
-    Binder { dst: u16, flags: u8, body: u32, dom_reg: u16, env_reg: u16, sub: u32 },
-    Delayed { dst: u16, expr: u32, env_reg: u16, sub: u32 },
-    ConstEnv { dst: u16, env: crate::value::EnvId },
-    PushEnv { dst: u16, tail_reg: u16, head_reg: u16 },
+    Const {
+        dst: u16,
+        val: ValId,
+    },
+    Slot {
+        dst: u16,
+        slot: u16,
+    },
+    ConstApp {
+        dst: u16,
+        head: ValId,
+        args_start: u32,
+        args_len: u16,
+    },
+    Apply {
+        dst: u16,
+        head_reg: u16,
+        args_start: u32,
+        args_len: u16,
+    },
+    Proj {
+        dst: u16,
+        type_name: u32,
+        field_idx: u32,
+        src_reg: u16,
+    },
+    Binder {
+        dst: u16,
+        flags: u8,
+        body: u32,
+        dom_reg: u16,
+        env_reg: u16,
+        sub: u32,
+    },
+    Delayed {
+        dst: u16,
+        expr: u32,
+        env_reg: u16,
+        sub: u32,
+    },
+    ConstEnv {
+        dst: u16,
+        env: crate::value::EnvId,
+    },
+    PushEnv {
+        dst: u16,
+        tail_reg: u16,
+        head_reg: u16,
+    },
 }
 
 /// Symbolic hot-rule derivation structures (sound partial evaluation + decision-tree compilation).
@@ -354,7 +398,7 @@ pub struct Kernel {
     // Current declaration parameters & state
     pub cur_params_id: u32,
     pub cur_params: Vec<u32>,
-    pub cur_seq: u32,  // Only decls with `d.seq < cur_seq` are visible (u32::MAX in Phase 1 / -j 1)
+    pub cur_seq: u32, // Only decls with `d.seq < cur_seq` are visible (u32::MAX in Phase 1 / -j 1)
     pub next_seq: u32, // Monotonic 1-based declaration sequence counter
     pub threads: usize,
     pub file_size: usize,
@@ -554,8 +598,6 @@ impl Kernel {
             self.store.reserve_vals(v_hint);
             self.store.envs.reserve(v_hint);
             self.store.args.reserve(v_hint * 2);
-            crate::tables::advise_hugepage(&self.store.envs);
-            crate::tables::advise_hugepage(&self.store.args);
         }
         if self.tables.reserve_for_file_size(size_hint) {
             self.widened = true;
@@ -569,8 +611,6 @@ impl Kernel {
             let sh = self.shared_mut();
             sh.nodes.reserve(hint);
             sh.facts.reserve(hint);
-            crate::tables::advise_hugepage(&sh.nodes);
-            crate::tables::advise_hugepage(&sh.facts);
         }
         let n_hint = (size / 512).clamp(1024, 1 << 23);
         self.exp_names.reserve(n_hint);
@@ -691,7 +731,10 @@ impl Kernel {
         let fn_node = self.node(fn_id);
         if fn_node.tag == TermTag::App && fn_node.uses < 2 {
             unsafe {
-                self.shared_mut().nodes.get_unchecked_mut(fn_id as usize).uses = fn_node.uses + 1;
+                self.shared_mut()
+                    .nodes
+                    .get_unchecked_mut(fn_id as usize)
+                    .uses = fn_node.uses + 1;
             }
         }
         let prefix = fn_node.short_spine_len();
@@ -846,6 +889,3 @@ pub fn ordered_pair(a: u32, b: u32) -> u64 {
         pack_u64(b, a)
     }
 }
-
-#[allow(dead_code)]
-pub fn _check_scope_window_used(_: &ScopeWindow) {}

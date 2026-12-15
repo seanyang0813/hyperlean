@@ -1,5 +1,5 @@
 use crate::bignat::BigNat;
-use crate::tables::{advise_hugepage, Memo64, Memo96, ScopeWindow, SpineTable, TrimWindow};
+use crate::tables::{Memo64, Memo96, ScopeWindow, SpineTable, TrimWindow};
 
 /// Semantic Value ID (1-based; 0 = NONE, 1 = UNUSED sentinel).
 pub type ValId = u32;
@@ -127,9 +127,8 @@ pub struct ValMemo {
     pub unfold: u32, // 0 = unknown, u32::MAX = cannot unfold, else ValId
 }
 
-/// Chunked hugepage-backed slab arena for storing `BigNat` limb slices with zero realloc copies
-/// and 500x fewer OS page faults on huge bit-sliced Nat computations!
-const BIGNAT_SLAB_WORDS: usize = 8 << 20; // 64 MiB per slab (32 x 2MiB huge pages)
+/// Chunked slab arena for storing `BigNat` limb slices with zero realloc copies.
+const BIGNAT_SLAB_WORDS: usize = 8 << 20; // 64 MiB per slab
 
 #[derive(Clone, Copy, Debug)]
 struct BigNatSpan {
@@ -178,7 +177,6 @@ impl BigNatArena {
         if need_new {
             let cap = n.max(BIGNAT_SLAB_WORDS);
             let slab = Vec::with_capacity(cap);
-            advise_hugepage(&slab);
             self.slabs.push(slab);
         }
         let slab_idx = (self.slabs.len() - 1) as u32;
@@ -266,16 +264,12 @@ impl Store {
         self.recs.reserve(add);
         let need_memos = self.recs.capacity().saturating_sub(self.memos.len());
         self.memos.reserve(need_memos);
-        advise_hugepage(&self.recs);
-        advise_hugepage(&self.memos);
     }
 
     pub fn reserve_vals(&mut self, add: usize) {
         self.recs.reserve(add);
         let need_memos = self.recs.capacity().saturating_sub(self.memos.len());
         self.memos.reserve(need_memos);
-        advise_hugepage(&self.recs);
-        advise_hugepage(&self.memos);
     }
 
     #[inline(always)]
@@ -296,7 +290,6 @@ impl Store {
     fn grow_envs(&mut self) {
         let add = self.envs.capacity().max(1024);
         self.envs.reserve(add);
-        advise_hugepage(&self.envs);
     }
 
     #[inline(always)]
@@ -377,13 +370,13 @@ impl Store {
 /// scratch `(Store, Tables)` pair for inductive/quotient validation.
 pub struct Tables {
     // Hash-consing tables
-    pub sorts: Memo64,    // level_id -> ValId
-    pub nats: Memo64,     // u64 -> ValId
-    pub consts: Memo64,   // (name << 32 | levels) -> ValId
-    pub projs: Memo96,    // ((src << 32 | name), idx) -> ValId
-    pub envs: Memo64,     // (head << 32 | tail) -> EnvId (75% load, 1-miss inline hit!)
+    pub sorts: Memo64,  // level_id -> ValId
+    pub nats: Memo64,   // u64 -> ValId
+    pub consts: Memo64, // (name << 32 | levels) -> ValId
+    pub projs: Memo96,  // ((src << 32 | name), idx) -> ValId
+    pub envs: Memo64,   // (head << 32 | tail) -> EnvId (75% load, 1-miss inline hit!)
     pub spines: SpineTable,
-    pub rules: Memo96,    // ((rec_name << 32 | ctor_name), levels) -> ValId
+    pub rules: Memo96, // ((rec_name << 32 | ctor_name), levels) -> ValId
 
     // Semantic memo tables
     pub evals: Memo96,    // ((node_id << 32 | sub), env) -> ValId
@@ -393,11 +386,11 @@ pub struct Tables {
     pub failures: Memo64, // (min(a,b) << 32 | max(a,b)) -> 1
 
     // Direct-mapped zero-probing hot windows
-    pub agrees: ScopeWindow,       // eval open App: (node_id << 32 | sub) -> (last_env << 32 | val)
+    pub agrees: ScopeWindow, // eval open App: (node_id << 32 | sub) -> (last_env << 32 | val)
     pub infer_agrees: ScopeWindow, // infer/check open App: (node_id << 32 | sub | check<<63) -> (last_env << 32 | ty)
     pub heads: ScopeWindow,        // (node_id << 32 | sub) -> const_val
-    pub insts: ScopeWindow,        // (binder_val << 32 | arg_val) -> (1 << 32) | val (or 1 << 32 for first-use!)
-    pub trims: TrimWindow,         // (mask, env) -> trimmed_env
+    pub insts: ScopeWindow, // (binder_val << 32 | arg_val) -> (1 << 32) | val (or 1 << 32 for first-use!)
+    pub trims: TrimWindow,  // (mask, env) -> trimmed_env
 
     // Binder/Delayed interning (exact 4-field open addressing, 8-byte slots)
     pub closures: SpineTable,
@@ -541,10 +534,13 @@ impl Tables {
         self.envs.reserve_empty(n.clamp(1 << 14, 1 << 24));
         self.spines.reserve_empty(n.clamp(1 << 14, 1 << 24));
         self.evals.reserve_empty((n >> 1).clamp(1 << 14, 1 << 23));
-        self.closures.reserve_empty((n >> 1).clamp(1 << 14, 1 << 23));
+        self.closures
+            .reserve_empty((n >> 1).clamp(1 << 14, 1 << 23));
         self.checked.reserve_empty((n >> 2).clamp(1 << 13, 1 << 21));
-        self.verdicts.reserve_empty((n >> 2).clamp(1 << 13, 1 << 22));
-        self.inferred.reserve_empty((n >> 3).clamp(1 << 12, 1 << 20));
+        self.verdicts
+            .reserve_empty((n >> 2).clamp(1 << 13, 1 << 22));
+        self.inferred
+            .reserve_empty((n >> 3).clamp(1 << 12, 1 << 20));
         self.consts.reserve_empty((n >> 4).clamp(1 << 12, 1 << 19));
         if size >= (64 << 20) {
             self.agrees.resize_clear(1 << 21);
@@ -569,10 +565,18 @@ impl Tables {
         }
         // `retained()` counts spines + evals + envs + checked + inferred + verdicts + closures.
         // At reset, envs is ~38% of retained, spines ~26%, evals/closures ~13% each, verdicts ~9%, checked ~4%.
-        let envs_cap = ((retention_limit * 2) / 3).next_power_of_two().clamp(1 << 14, 1 << 21);
-        let spines_cap = (retention_limit / 2).next_power_of_two().clamp(1 << 14, 1 << 21);
-        let mid_cap = (retention_limit / 4).next_power_of_two().clamp(1 << 13, 1 << 20);
-        let small_cap = (retention_limit / 8).next_power_of_two().clamp(1 << 12, 1 << 19);
+        let envs_cap = ((retention_limit * 2) / 3)
+            .next_power_of_two()
+            .clamp(1 << 14, 1 << 21);
+        let spines_cap = (retention_limit / 2)
+            .next_power_of_two()
+            .clamp(1 << 14, 1 << 21);
+        let mid_cap = (retention_limit / 4)
+            .next_power_of_two()
+            .clamp(1 << 13, 1 << 20);
+        let small_cap = (retention_limit / 8)
+            .next_power_of_two()
+            .clamp(1 << 12, 1 << 19);
         self.envs.reserve_empty(envs_cap);
         self.spines.reserve_empty(spines_cap);
         self.evals.reserve_empty(mid_cap);
@@ -580,7 +584,8 @@ impl Tables {
         self.verdicts.reserve_empty(mid_cap);
         self.checked.reserve_empty(small_cap);
         self.inferred.reserve_empty(small_cap >> 1);
-        self.consts.reserve_empty((small_cap >> 2).clamp(1 << 12, 1 << 17));
+        self.consts
+            .reserve_empty((small_cap >> 2).clamp(1 << 12, 1 << 17));
         self.agrees.resize_clear(1 << 17);
         self.infer_agrees.resize_clear(1 << 17);
         self.heads.resize_clear(1 << 16);

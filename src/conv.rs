@@ -424,10 +424,8 @@ impl Kernel {
                 return Ok(true);
             }
             // Check past unfolded heads for a shared head match
-            if past_len > 0 {
-                if self.check_past_match(&past[..past_len], a, b)? {
-                    return Ok(true);
-                }
+            if past_len > 0 && self.check_past_match(&past[..past_len], a, b)? {
+                return Ok(true);
             }
             let ha = self.delta_height(a);
             let hb = self.delta_height(b);
@@ -456,7 +454,11 @@ impl Kernel {
                         b = self.whnf_core(nb)?;
                         continue;
                     }
-                    if past_len < PAST_CAP && la > HINT_OPAQUE && la < HINT_ABBREV && self.val_kind(a) == ValKind::App {
+                    if past_len < PAST_CAP
+                        && la > HINT_OPAQUE
+                        && la < HINT_ABBREV
+                        && self.val_kind(a) == ValKind::App
+                    {
                         past[past_len] = (false, a);
                         past_len += 1;
                     }
@@ -475,7 +477,11 @@ impl Kernel {
                         a = self.whnf_core(na)?;
                         continue;
                     }
-                    if past_len < PAST_CAP && lb > HINT_OPAQUE && lb < HINT_ABBREV && self.val_kind(b) == ValKind::App {
+                    if past_len < PAST_CAP
+                        && lb > HINT_OPAQUE
+                        && lb < HINT_ABBREV
+                        && self.val_kind(b) == ValKind::App
+                    {
                         past[past_len] = (true, b);
                         past_len += 1;
                     }
@@ -532,7 +538,11 @@ impl Kernel {
                             a = self.whnf_core(na)?;
                             continue;
                         }
-                        if past_len < PAST_CAP && la > HINT_OPAQUE && la < HINT_ABBREV && self.val_kind(a) == ValKind::App {
+                        if past_len < PAST_CAP
+                            && la > HINT_OPAQUE
+                            && la < HINT_ABBREV
+                            && self.val_kind(a) == ValKind::App
+                        {
                             past[past_len] = (false, a);
                             past_len += 1;
                         }
@@ -551,7 +561,11 @@ impl Kernel {
                             b = self.whnf_core(nb)?;
                             continue;
                         }
-                        if past_len < PAST_CAP && lb > HINT_OPAQUE && lb < HINT_ABBREV && self.val_kind(b) == ValKind::App {
+                        if past_len < PAST_CAP
+                            && lb > HINT_OPAQUE
+                            && lb < HINT_ABBREV
+                            && self.val_kind(b) == ValKind::App
+                        {
                             past[past_len] = (true, b);
                             past_len += 1;
                         }
@@ -574,7 +588,11 @@ impl Kernel {
                             b = self.whnf_core(nb.unwrap_or(b))?;
                             continue;
                         }
-                        if past_len < PAST_CAP && la > HINT_OPAQUE && la < HINT_ABBREV && self.val_kind(a) == ValKind::App {
+                        if past_len < PAST_CAP
+                            && la > HINT_OPAQUE
+                            && la < HINT_ABBREV
+                            && self.val_kind(a) == ValKind::App
+                        {
                             past[past_len] = (false, a);
                             past_len += 1;
                         }
@@ -709,12 +727,21 @@ impl Kernel {
             }
             (ValKind::Sort, ValKind::Sort) => !self.levels.ueq(rx.a, ry.a),
             (ValKind::Const | ValKind::App, ValKind::Const | ValKind::App) => {
-                let hx = if kx == ValKind::App { self.rec(rx.a) } else { rx };
-                let hy = if ky == ValKind::App { self.rec(ry.a) } else { ry };
+                let hx = if kx == ValKind::App {
+                    self.rec(rx.a)
+                } else {
+                    rx
+                };
+                let hy = if ky == ValKind::App {
+                    self.rec(ry.a)
+                } else {
+                    ry
+                };
                 if hx.kind() != ValKind::Const || hy.kind() != ValKind::Const || hx.a == hy.a {
                     return false;
                 }
-                let (Some(c1), Some(c2)) = (self.constructors.get(hx.a), self.constructors.get(hy.a))
+                let (Some(c1), Some(c2)) =
+                    (self.constructors.get(hx.a), self.constructors.get(hy.a))
                 else {
                     return false;
                 };
@@ -838,23 +865,20 @@ impl Kernel {
                     return Ok(true);
                 }
             }
-            (ValKind::App, ValKind::App) => {
-                if ra.d() == rb.d() && self.def_eq_heads(ra.a, rb.a)? && self.args_eq(a, b)? {
-                    return Ok(true);
-                }
+            (ValKind::App, ValKind::App)
+                if ra.d() == rb.d() && self.def_eq_heads(ra.a, rb.a)? && self.args_eq(a, b)? =>
+            {
+                return Ok(true);
             }
             _ => {}
         }
 
         // Structure eta (when one side is a structure constructor application and the other isn't,
-        // or unit-like structure eta!)
-        if !(self.deriving && (self.val_is_open(a) || self.val_is_open(b))) {
-            if self.try_struct_eta_eq(a, b)? {
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
+        // or unit-like structure eta).
+        Ok(
+            !(self.deriving && (self.val_is_open(a) || self.val_is_open(b)))
+                && self.try_struct_eta_eq(a, b)?,
+        )
     }
 
     fn def_eq_heads(&mut self, ha: ValId, hb: ValId) -> KResult<bool> {
@@ -864,7 +888,9 @@ impl Kernel {
         let ra = self.rec(ha);
         let rb = self.rec(hb);
         match (ra.kind(), rb.kind()) {
-            (ValKind::Const, ValKind::Const) => Ok(ra.a == rb.a && self.levels.lists_eq(ra.b, rb.b)),
+            (ValKind::Const, ValKind::Const) => {
+                Ok(ra.a == rb.a && self.levels.lists_eq(ra.b, rb.b))
+            }
             (ValKind::Var, ValKind::Var) => Ok(ra.a == rb.a),
             (ValKind::Proj, ValKind::Proj) => {
                 Ok(ra.a == rb.a && ra.d() == rb.d() && self.def_eq(ra.b, rb.b)?)

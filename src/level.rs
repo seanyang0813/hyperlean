@@ -90,7 +90,10 @@ impl LevelStore {
     #[inline(always)]
     pub fn list_slice(&self, list_id: u32) -> &[u32] {
         let (start, len) = unsafe { *self.list_ranges.get_unchecked(list_id as usize) };
-        unsafe { self.list_data.get_unchecked(start as usize..start as usize + len as usize) }
+        unsafe {
+            self.list_data
+                .get_unchecked(start as usize..start as usize + len as usize)
+        }
     }
 
     #[inline(always)]
@@ -507,15 +510,6 @@ impl LevelStore {
         let r = self.ueq_with(a, b, &mut assumptions);
         self.eq_cache.put(key, h, if r { 2 } else { 1 });
         r
-    }
-
-    #[allow(dead_code)]
-    pub fn uleq(&mut self, a: u32, b: u32) -> bool {
-        if a == b || a == LEVEL_ZERO {
-            return true;
-        }
-        let m = self.mk_max(a, b);
-        self.ueq(m, b)
     }
 
     pub fn lists_eq(&mut self, a: u32, b: u32) -> bool {

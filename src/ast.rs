@@ -135,13 +135,8 @@ pub struct RecInfo {
 impl RecInfo {
     #[inline(always)]
     pub fn find_rule(&self, ctor_id: u32) -> Option<&ComputationRule> {
-        // Almost all inductives have 1..8 constructors; linear scan beats HashMap!
-        for r in &self.rules {
-            if r.ctor_id == ctor_id {
-                return Some(r);
-            }
-        }
-        None
+        // Almost all inductives have 1..8 constructors; linear scan beats HashMap.
+        self.rules.iter().find(|r| r.ctor_id == ctor_id)
     }
 }
 

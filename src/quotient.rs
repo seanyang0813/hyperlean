@@ -49,7 +49,9 @@ impl Kernel {
             return Err(Verdict::reject("Quot must be declared first"));
         }
         if matches!(kind, "lift" | "ind") && self.quot_mk == 0 {
-            return Err(Verdict::reject("Quot.mk must be declared before Quot.lift/ind"));
+            return Err(Verdict::reject(
+                "Quot.mk must be declared before Quot.lift/ind",
+            ));
         }
 
         let mut us = Vec::with_capacity(ps.len());
@@ -71,7 +73,7 @@ impl Kernel {
         fresh += 1;
         cur = self.peel_pi_expect(cur, a_var, sort_u)?;
 
-        let cur_pi = self.to_pi(cur)?;
+        let cur_pi = self.expect_pi(cur)?;
         let r_dom = self.rec(cur_pi).b;
         let r_var = self.mk_var(fresh, r_dom);
         fresh += 1;
@@ -115,7 +117,7 @@ impl Kernel {
                 fresh += 1;
                 cur = self.peel_pi_expect(cur, b_var, sort_v)?;
 
-                let cur_pi = self.to_pi(cur)?;
+                let cur_pi = self.expect_pi(cur)?;
                 let f_dom = self.rec(cur_pi).b;
                 let f_var = self.mk_var(fresh, f_dom);
                 fresh += 1;
@@ -127,7 +129,7 @@ impl Kernel {
                 }
                 cur = self.enter_binder(cur_pi, f_var)?;
 
-                let cur_pi = self.to_pi(cur)?;
+                let cur_pi = self.expect_pi(cur)?;
                 let h_dom = self.rec(cur_pi).b;
                 let h_var = self.mk_var(fresh, h_dom);
                 fresh += 1;
@@ -158,7 +160,7 @@ impl Kernel {
                 }
             }
             "ind" => {
-                let cur_pi = self.to_pi(cur)?;
+                let cur_pi = self.expect_pi(cur)?;
                 let p_dom = self.rec(cur_pi).b;
                 let p_var = self.mk_var(fresh, p_dom);
                 fresh += 1;
@@ -170,7 +172,7 @@ impl Kernel {
                 }
                 cur = self.enter_binder(cur_pi, p_var)?;
 
-                let cur_pi = self.to_pi(cur)?;
+                let cur_pi = self.expect_pi(cur)?;
                 let h_dom = self.rec(cur_pi).b;
                 let h_var = self.mk_var(fresh, h_dom);
                 fresh += 1;
@@ -221,7 +223,7 @@ impl Kernel {
     }
 
     fn peel_pi_expect(&mut self, t: ValId, var: ValId, expected_dom: ValId) -> KResult<ValId> {
-        let pi = self.to_pi(t)?;
+        let pi = self.expect_pi(t)?;
         let dom = self.rec(pi).b;
         if !self.rigid(dom, expected_dom)? {
             return Err(Verdict::reject("quotient binder domain mismatch"));
