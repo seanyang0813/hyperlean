@@ -593,6 +593,7 @@ impl Kernel {
                         family: id,
                         nparams: np as u32,
                         nfields: ci.fields.len() as u32,
+                        non_prop: nonzero,
                     },
                 );
             }
@@ -1131,6 +1132,7 @@ impl Kernel {
         }
 
         // Install outer families, constructors, and structures
+        let base_nonzero = self.levels.is_definitely_nonzero(base_sort);
         let _ind_seq = self.alloc_seq();
         {
             let sh = self.shared_mut();
@@ -1152,6 +1154,7 @@ impl Kernel {
                             family: fid,
                             nparams: np as u32,
                             nfields: spec.fields.len() as u32,
+                            non_prop: base_nonzero,
                         },
                     );
                 }

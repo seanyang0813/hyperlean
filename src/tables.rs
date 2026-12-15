@@ -12,7 +12,7 @@ extern "C" {
     fn madvise(addr: *mut u8, length: usize, advice: i32) -> i32;
 }
 
-static USE_HUGEPAGE: AtomicBool = AtomicBool::new(true);
+static USE_HUGEPAGE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_use_hugepage(enabled: bool) {
     USE_HUGEPAGE.store(enabled, Ordering::Relaxed);
@@ -276,7 +276,11 @@ impl Memo96 {
     #[cold]
     #[inline(never)]
     fn grow(&mut self) {
-        let new_cap = self.entries.len() * 2;
+        let new_cap = if self.entries.len() < (1 << 20) {
+            self.entries.len() * 4
+        } else {
+            self.entries.len() * 2
+        };
         let mask = new_cap - 1;
         let mut next: Vec<Entry96> = alloc_zeroed_vec(new_cap);
         for e in &self.entries {
@@ -439,7 +443,11 @@ impl Memo64 {
     #[cold]
     #[inline(never)]
     fn grow(&mut self) {
-        let new_cap = self.entries.len() * 2;
+        let new_cap = if self.entries.len() < (1 << 20) {
+            self.entries.len() * 4
+        } else {
+            self.entries.len() * 2
+        };
         let mask = new_cap - 1;
         let mut next: Vec<ScopeSlot> = alloc_zeroed_vec(new_cap);
         for e in &self.entries {
@@ -525,24 +533,29 @@ impl SpineTable {
         (self.count + 1) * 3 >= self.slots.len() * 2
     }
 
+    /// Stored-hash table growth (Filliâtre & Conchon, ML Workshop 2006 §2.1):
+    /// `SpineSlot.tag` holds the 32-bit mixed hash used for both indexing and tag filtering,
+    /// eliminating all `rehash` callbacks and random `store.recs`/`store.args` memory reads on resize!
     #[cold]
     #[inline(never)]
-    pub fn grow_with(&mut self, mut rehash: impl FnMut(u32) -> u64) {
-        let new_cap = self.slots.len() * 2;
+    pub fn grow(&mut self) {
+        let new_cap = if self.slots.len() < (1 << 20) {
+            self.slots.len() * 4
+        } else {
+            self.slots.len() * 2
+        };
         let mask = new_cap - 1;
         let mut next: Vec<SpineSlot> = alloc_zeroed_vec(new_cap);
-        for s in &self.slots {
+        for &s in &self.slots {
             if s.val == 0 {
                 continue;
             }
-            let h = rehash(s.val);
-            let tag = (h >> 32) as u32;
-            let mut idx = (h as usize) & mask;
+            let mut idx = (s.tag as usize) & mask;
             while unsafe { next.get_unchecked(idx).val } != 0 {
                 idx = (idx + 1) & mask;
             }
             unsafe {
-                *next.get_unchecked_mut(idx) = SpineSlot { tag, val: s.val };
+                *next.get_unchecked_mut(idx) = s;
             }
         }
         self.slots = next;

@@ -176,7 +176,9 @@ impl Kernel {
         }
         let sa = ra.b as usize;
         let sb = rb.b as usize;
-        for i in 0..n {
+        // Right-to-left argument order (Courant & Leroy POPL 2026 §2; Rocq conv_vec):
+        // discriminating payload arguments sit to the right of shared type/instance parameters.
+        for i in (0..n).rev() {
             let x = self.store.args[sa + i];
             let y = self.store.args[sb + i];
             if x == y {
@@ -630,6 +632,12 @@ impl Kernel {
         if !self.projection_retry && self.tables.failures.get(key, h) != 0 {
             return Ok(false);
         }
+        if self.has_distinct_canonical_arg(a, b) {
+            if !self.nomemo {
+                self.tables.failures.put(key, h, 1);
+            }
+            return Ok(false);
+        }
         if self.probe_fuel >= 0 {
             return self.args_eq(a, b);
         }
@@ -684,6 +692,80 @@ impl Kernel {
         }
     }
 
+    /// Sound O(1) zero-reduction check for provably non-convertible canonical non-`Prop` values
+    /// (Courant & Leroy POPL 2026 §2 early constructor-mismatch rejection).
+    #[inline]
+    fn definitely_distinct_canonical(&mut self, x: ValId, y: ValId) -> bool {
+        let rx = self.rec(x);
+        let ry = self.rec(y);
+        let kx = rx.kind();
+        let ky = ry.kind();
+        match (kx, ky) {
+            (ValKind::Nat | ValKind::BigNat, ValKind::Nat | ValKind::BigNat) => {
+                !self.same_nat(x, y)
+            }
+            (ValKind::Str, ValKind::Str) => {
+                self.literals[rx.a as usize] != self.literals[ry.a as usize]
+            }
+            (ValKind::Sort, ValKind::Sort) => !self.levels.ueq(rx.a, ry.a),
+            (ValKind::Const | ValKind::App, ValKind::Const | ValKind::App) => {
+                let hx = if kx == ValKind::App { self.rec(rx.a) } else { rx };
+                let hy = if ky == ValKind::App { self.rec(ry.a) } else { ry };
+                if hx.kind() != ValKind::Const || hy.kind() != ValKind::Const || hx.a == hy.a {
+                    return false;
+                }
+                let (Some(c1), Some(c2)) = (self.constructors.get(hx.a), self.constructors.get(hy.a))
+                else {
+                    return false;
+                };
+                if !c1.non_prop || !c2.non_prop {
+                    return false;
+                }
+                let nx = if kx == ValKind::App { rx.d() } else { 0 };
+                let ny = if ky == ValKind::App { ry.d() } else { 0 };
+                nx == c1.nparams + c1.nfields && ny == c2.nparams + c2.nfields
+            }
+            (ValKind::Nat | ValKind::BigNat, ValKind::Const)
+            | (ValKind::Const, ValKind::Nat | ValKind::BigNat) => {
+                let (nv, cr) = if matches!(kx, ValKind::Nat | ValKind::BigNat) {
+                    (x, ry)
+                } else {
+                    (y, rx)
+                };
+                if cr.a == self.nat_zero && self.nat_zero != 0 {
+                    let nr = self.rec(nv);
+                    if nr.kind() == ValKind::Nat {
+                        nr.nat_u64() != 0
+                    } else {
+                        !self.store.bignats.limbs(nr.a as usize).is_empty()
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn has_distinct_canonical_arg(&mut self, a: ValId, b: ValId) -> bool {
+        let ra = self.rec(a);
+        let rb = self.rec(b);
+        let n = ra.d() as usize;
+        if n < 2 {
+            return false;
+        }
+        let sa = ra.b as usize;
+        let sb = rb.b as usize;
+        for i in (0..n).rev() {
+            let x = self.store.args[sa + i];
+            let y = self.store.args[sb + i];
+            if x != y && self.definitely_distinct_canonical(x, y) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn args_eq(&mut self, a: ValId, b: ValId) -> KResult<bool> {
         let ra = self.rec(a);
         let rb = self.rec(b);
@@ -691,7 +773,9 @@ impl Kernel {
         debug_assert_eq!(n, rb.d() as usize);
         let sa = ra.b as usize;
         let sb = rb.b as usize;
-        // Compare arguments; check cheap non-equal literals/consts quickly
+        // Left-to-right dependent comparison preserves the typing regularity invariant
+        // (Carneiro, Lean4Lean TYPES 2025): earlier dependent parameters must be proved equal
+        // before def_eq_lam / value_type compares later arguments that depend on them.
         for i in 0..n {
             let x = self.store.args[sa + i];
             let y = self.store.args[sb + i];

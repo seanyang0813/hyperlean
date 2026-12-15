@@ -63,38 +63,123 @@ pub enum CachedNat {
     Big(BigNat),
 }
 
-#[derive(Clone, Debug)]
-pub struct AlphaShape {
+#[derive(Clone, Copy, Debug)]
+pub struct AlphaNodeEntry {
     pub shape: u32,
-    pub slots: Vec<u32>,
+    pub slot_start: u32,
+    pub slot_len: u16,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct AlphaResultSpan {
+    pub start: u32,
+    pub len: u16,
+    pub val: ValId,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AlphaShapeSpan {
+    pub start: u32,
+    pub len: u16,
+}
+
+/// Zero-allocation, SipHash-free alpha-equivalence memoization cache using flat arenas and
+/// open-addressing `SpineSlot` hash tables with multiply-xorshift hashing.
 pub struct AlphaCache {
-    pub nodes: HashMap<u32, AlphaShape>,
-    pub shapes: HashMap<Vec<u32>, u32>,
-    pub next_shape: u32,
-    pub results: HashMap<Vec<u32>, ValId>,
+    pub node_map: Memo64, // (node_id + 1) -> (entry_idx + 1)
+    pub node_entries: Vec<AlphaNodeEntry>,
+    pub slot_pool: Vec<u32>,
+
+    pub shape_slots: Vec<crate::tables::SpineSlot>,
+    pub shape_mask: usize,
+    pub shape_count: usize,
+    pub shape_spans: Vec<AlphaShapeSpan>, // 1-based (index 0 dummy)
+    pub shape_keys: Vec<u32>,
+
+    pub result_slots: Vec<crate::tables::SpineSlot>,
+    pub result_mask: usize,
+    pub result_count: usize,
+    pub result_spans: Vec<AlphaResultSpan>, // 1-based (index 0 dummy)
+    pub result_keys: Vec<u32>,
+
+    pub key_stack: Vec<u32>,
 }
 
 impl AlphaCache {
     pub fn new() -> Self {
+        let s_cap = 1 << 10;
+        let r_cap = 1 << 10;
         Self {
-            nodes: HashMap::new(),
-            shapes: HashMap::new(),
-            next_shape: 1,
-            results: HashMap::new(),
+            node_map: Memo64::new(1 << 10),
+            node_entries: Vec::new(),
+            slot_pool: Vec::new(),
+            shape_slots: vec![crate::tables::SpineSlot::default(); s_cap],
+            shape_mask: s_cap - 1,
+            shape_count: 0,
+            shape_spans: vec![AlphaShapeSpan { start: 0, len: 0 }],
+            shape_keys: Vec::new(),
+            result_slots: vec![crate::tables::SpineSlot::default(); r_cap],
+            result_mask: r_cap - 1,
+            result_count: 0,
+            result_spans: vec![AlphaResultSpan { start: 0, len: 0, val: 0 }],
+            result_keys: Vec::new(),
+            key_stack: Vec::with_capacity(256),
         }
     }
 
     pub fn clear_results(&mut self) {
-        self.results.clear();
+        if self.result_count == 0 {
+            return;
+        }
+        self.result_slots.fill(crate::tables::SpineSlot::default());
+        self.result_count = 0;
+        self.result_spans.truncate(1);
+        self.result_keys.clear();
+        self.key_stack.clear();
+    }
+
+    #[inline]
+    pub fn nodes_len(&self) -> usize {
+        self.node_entries.len()
+    }
+
+    #[inline]
+    pub fn results_len(&self) -> usize {
+        self.result_count
     }
 }
 
-/// Symbolic hot-rule derivation structures (sound partial evaluation, inspired by nano-lean/alien).
+/// Compiled post-order DAG instruction for fast non-recursive derived-rule instantiation
+/// (inspired by Grégoire & Leroy ICFP 2002 / Boespflug PADL 2010 compiled reduction).
+#[derive(Clone, Copy, Debug)]
+pub enum TemplateOp {
+    Const { dst: u16, val: ValId },
+    Slot { dst: u16, slot: u16 },
+    ConstApp { dst: u16, head: ValId, args_start: u32, args_len: u16 },
+    Apply { dst: u16, head_reg: u16, args_start: u32, args_len: u16 },
+    Proj { dst: u16, type_name: u32, field_idx: u32, src_reg: u16 },
+    Binder { dst: u16, flags: u8, body: u32, dom_reg: u16, env_reg: u16, sub: u32 },
+    Delayed { dst: u16, expr: u32, env_reg: u16, sub: u32 },
+    ConstEnv { dst: u16, env: crate::value::EnvId },
+    PushEnv { dst: u16, tail_reg: u16, head_reg: u16 },
+}
+
+/// Symbolic hot-rule derivation structures (sound partial evaluation + decision-tree compilation).
 #[derive(Clone, Copy, Debug)]
 pub enum DeriveNode {
-    Leaf(ValId), // 0 = no usable leaf
+    /// Compiled leaf:
+    /// - If `ops_len == 0 && direct != VAL_NONE`: closed constant value `direct`.
+    /// - If `ops_len == 0 && direct == VAL_NONE && (out_reg & 0x8000) != 0`: direct slot `out_reg & 0x7fff`.
+    /// - If `ops_len == 0 && direct == VAL_NONE && out_reg == 0`: unusable leaf.
+    /// - If `ops_len > 0`: execute `ops[ops_start..ops_start+ops_len]`, return `vregs[out_reg]`.
+    Leaf {
+        direct: ValId,
+        ops_start: u32,
+        ops_len: u16,
+        out_reg: u16,
+        nvregs: u16,
+        neregs: u16,
+    },
     Split {
         slot: u16,
         branch_start: u32,
@@ -113,7 +198,6 @@ pub struct DeriveBranch {
 #[derive(Clone, Copy, Debug)]
 pub struct DeriveRule {
     pub arity: u16,
-    pub base_depth: u32,
     pub root: u32,
 }
 
@@ -130,6 +214,8 @@ pub struct DeriveTable {
     pub rules: Vec<DeriveRule>,
     pub nodes: Vec<DeriveNode>,
     pub branches: Vec<DeriveBranch>,
+    pub ops: Vec<TemplateOp>,
+    pub op_args: Vec<u16>,
     pub num_derived: u32,
     pub fires: u64,
 }
@@ -141,6 +227,8 @@ impl DeriveTable {
             rules: Vec::new(),
             nodes: Vec::new(),
             branches: Vec::new(),
+            ops: Vec::new(),
+            op_args: Vec::new(),
             num_derived: 0,
             fires: 0,
         }
@@ -151,6 +239,8 @@ impl DeriveTable {
         self.rules.clear();
         self.nodes.clear();
         self.branches.clear();
+        self.ops.clear();
+        self.op_args.clear();
         self.num_derived = 0;
     }
 }

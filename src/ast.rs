@@ -161,6 +161,8 @@ pub struct CtorMeta {
     pub family: u32,
     pub nparams: u32,
     pub nfields: u32,
+    /// True when the inductive family's sort is provably nonzero (`Type u`, never `Prop`).
+    pub non_prop: bool,
 }
 
 #[derive(Clone, Debug)]

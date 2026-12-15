@@ -131,16 +131,12 @@ impl Kernel {
             return self.mk_nat(small);
         }
         let h = bn.content_hash();
-        let tag = (h >> 32) as u32;
+        let tag = h as u32;
         if self.tables.bignat_intern.needs_grow() {
-            let store = &self.store;
-            self.tables.bignat_intern.grow_with(|v| {
-                let bidx = store.rec(v).a as usize;
-                BigNat::hash_limbs(store.bignats.limbs(bidx))
-            });
+            self.tables.bignat_intern.grow();
         }
         let mask = self.tables.bignat_intern.mask;
-        let mut idx = (h as usize) & mask;
+        let mut idx = (tag as usize) & mask;
         loop {
             let slot = unsafe { *self.tables.bignat_intern.slots.get_unchecked(idx) };
             if slot.val == 0 {
@@ -273,13 +269,12 @@ impl Kernel {
     #[inline]
     fn intern_closure(&mut self, r: ValRec) -> ValId {
         let h = hash_closure(r);
-        let tag = (h >> 32) as u32;
+        let tag = h as u32;
         if self.tables.closures.needs_grow() {
-            let store = &self.store;
-            self.tables.closures.grow_with(|v| hash_closure(store.rec(v)));
+            self.tables.closures.grow();
         }
         let mask = self.tables.closures.mask;
-        let mut idx = (h as usize) & mask;
+        let mut idx = (tag as usize) & mask;
         loop {
             let slot = unsafe { *self.tables.closures.slots.get_unchecked(idx) };
             if slot.val == 0 {
@@ -332,19 +327,16 @@ impl Kernel {
         }
         let args = unsafe { self.val_stack.get_unchecked(vstart..vend) };
         let h = hash_spine(head, args);
-        let tag = (h >> 32) as u32;
+        let tag = h as u32;
         let store = &mut self.store;
         let spines = &mut self.tables.spines;
         if spines.needs_grow() {
-            spines.grow_with(|v| {
-                let r = store.rec(v);
-                hash_spine(r.a, store.app_args(v))
-            });
+            spines.grow();
         }
         let mask = spines.mask;
         let len32 = len as u32;
         let ap = args.as_ptr();
-        let mut idx = (h as usize) & mask;
+        let mut idx = (tag as usize) & mask;
         loop {
             let slot = unsafe { *spines.slots.get_unchecked(idx) };
             if slot.val == 0 {
@@ -429,17 +421,14 @@ impl Kernel {
             let existing = unsafe { store.args.get_unchecked(existing_start..existing_start + existing_len) };
             hash_spine_two(real_head, existing, extra)
         };
-        let tag = (h >> 32) as u32;
+        let tag = h as u32;
         if spines.needs_grow() {
-            spines.grow_with(|v| {
-                let r = store.rec(v);
-                hash_spine(r.a, store.app_args(v))
-            });
+            spines.grow();
         }
         let mask = spines.mask;
         let total32 = total as u32;
         let ep = extra.as_ptr();
-        let mut idx = (h as usize) & mask;
+        let mut idx = (tag as usize) & mask;
         loop {
             let slot = unsafe { *spines.slots.get_unchecked(idx) };
             if slot.val == 0 {
@@ -565,9 +554,15 @@ impl Kernel {
         id
     }
 
-    /// Look up de Bruijn index `idx` in `env` using skip-2 jumps.
+    /// Look up de Bruijn index `idx` in `env` using skip-2 jumps, with an O(1) `idx == 0` fast path.
     #[inline(always)]
     pub fn env_get(&self, mut env: EnvId, mut idx: u32) -> KResult<ValId> {
+        if idx == 0 {
+            if env == ENV_EMPTY {
+                return Err(Verdict::reject("free de Bruijn index"));
+            }
+            return Ok(self.store.env_rec(env).head);
+        }
         while idx >= 2 {
             if env == ENV_EMPTY {
                 return Err(Verdict::reject("free de Bruijn index"));

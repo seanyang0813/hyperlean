@@ -93,17 +93,25 @@ impl Kernel {
         if self.alpha_on && self.probe_fuel < 0 && !n.is_closed() {
             let mode = if check { ALPHA_CHECK } else { ALPHA_INFER };
             let s = self.infer_sub(n, sub, check);
-            if let Some((akey, known)) = self.alpha_lookup(id, env, s, mode)? {
+            if let Some((handle, known)) = self.alpha_lookup(id, env, s, mode)? {
                 if known != VAL_NONE {
                     return Ok(known);
                 }
-                let ty = self.infer_node(id, n, env, sub, check)?;
+                let ty = match self.infer_node(id, n, env, sub, check) {
+                    Ok(t) => {
+                        self.alpha_insert(handle, t);
+                        t
+                    }
+                    Err(e) => {
+                        self.alpha_abort(handle);
+                        return Err(e);
+                    }
+                };
                 if check {
                     self.tables.checked.put(k0, env, h, ty);
                 } else {
                     self.tables.inferred.put(k0, env, h, ty);
                 }
-                self.alpha.results.insert(akey, ty);
                 return Ok(ty);
             }
         }
@@ -164,13 +172,21 @@ impl Kernel {
     ) -> KResult<ValId> {
         if self.alpha_on && self.probe_fuel < 0 {
             let mode = if check { ALPHA_CHECK } else { ALPHA_INFER };
-            if let Some((akey, known)) = self.alpha_lookup(id, env, s, mode)? {
+            if let Some((handle, known)) = self.alpha_lookup(id, env, s, mode)? {
                 if known != VAL_NONE {
                     self.tables.infer_agrees.put(key, h, pack_u64(env, known));
                     return Ok(known);
                 }
-                let ty = self.infer_spine(id, env, sub, check)?;
-                self.alpha.results.insert(akey, ty);
+                let ty = match self.infer_spine(id, env, sub, check) {
+                    Ok(t) => {
+                        self.alpha_insert(handle, t);
+                        t
+                    }
+                    Err(e) => {
+                        self.alpha_abort(handle);
+                        return Err(e);
+                    }
+                };
                 self.tables.infer_agrees.put(key, h, pack_u64(env, ty));
                 return Ok(ty);
             }
@@ -356,8 +372,67 @@ impl Kernel {
             return Err(Verdict::reject("projection universe count mismatch"));
         }
         let sub = self.levels.intern_sub(ctor_decl.params_id, hr.b);
+        let src_is_prop = self.is_prop(ty_w)?;
+        // Fast uncurried Pi-telescope walk over `ctor_decl.ty` (Boespflug PADL 2010 §3.1):
+        // avoids allocating intermediate Pi closures for every parameter & preceding field.
+        let mut cur_n = self.node(ctor_decl.ty);
+        let mut env = ENV_EMPTY;
+        let mut fused_ok = true;
+        if np > 0 {
+            let pstart = self.rec(ty_w).b as usize;
+            for i in 0..np {
+                if cur_n.tag != TermTag::Pi {
+                    fused_ok = false;
+                    break;
+                }
+                let p = self.store.args[pstart + i];
+                let body_n = self.node(cur_n.b);
+                env = if body_n.is_closed() {
+                    ENV_EMPTY
+                } else {
+                    let a = if body_n.reads_zero() { p } else { VAL_UNUSED };
+                    self.push_env(env, a)
+                };
+                cur_n = body_n;
+            }
+        }
+        if fused_ok {
+            for i in 0..field_idx {
+                if cur_n.tag != TermTag::Pi {
+                    fused_ok = false;
+                    break;
+                }
+                let body_n = self.node(cur_n.b);
+                let reads = body_n.reads_zero();
+                if reads && src_is_prop {
+                    let dom = self.eval(cur_n.a, env, sub)?;
+                    if !self.is_prop(dom)? {
+                        return Err(Verdict::reject("dependent projection past data in Prop"));
+                    }
+                }
+                env = if body_n.is_closed() {
+                    ENV_EMPTY
+                } else {
+                    let arg = if reads {
+                        self.mk_proj(type_name, i, src_val)?
+                    } else {
+                        VAL_UNUSED
+                    };
+                    self.push_env(env, arg)
+                };
+                cur_n = body_n;
+            }
+        }
+        if fused_ok && cur_n.tag == TermTag::Pi {
+            let field_ty = self.eval(cur_n.a, env, sub)?;
+            if src_is_prop && !self.is_prop(field_ty)? {
+                return Err(Verdict::reject("projection of non-Prop field from Prop"));
+            }
+            return Ok(field_ty);
+        }
+
+        // General fallback (if constructor type reduces via delta/beta to expose Pi)
         let mut cursor = self.eval(ctor_decl.ty, ENV_EMPTY, sub)?;
-        // Apply parameters
         if np > 0 {
             let pstart = self.rec(ty_w).b as usize;
             for i in 0..np {
@@ -366,9 +441,6 @@ impl Kernel {
                 cursor = self.enter_binder(pi, p)?;
             }
         }
-        // Check Prop projection restriction:
-        // Earlier fields only block projection if the remaining type actually depends on them!
-        let src_is_prop = self.is_prop(ty_w)?;
         for i in 0..field_idx {
             let pi = self.to_pi(cursor)?;
             let r = self.rec(pi);
@@ -726,10 +798,53 @@ impl Kernel {
                 let mut t = self.value_type(r.a)?;
                 let start = r.b as usize;
                 let len = r.d() as usize;
-                for i in 0..len {
-                    let arg = self.store.args[start + i];
+                let mut i = 0usize;
+                while i < len {
                     let pi = self.to_pi(t)?;
-                    t = self.enter_binder(pi, arg)?;
+                    let pr = self.rec(pi);
+                    let mut body_id = pr.a;
+                    let mut bn = self.node(body_id);
+                    // Uncurried Pi-telescope fusion (Boespflug PADL 2010 §3.1):
+                    // consume consecutive AST Pi binders without building intermediate closures.
+                    if !pr.is_typed() && i + 1 < len && bn.tag == TermTag::Pi {
+                        let arg0 = self.store.args[start + i];
+                        i += 1;
+                        let mut cap = if bn.is_closed() {
+                            ENV_EMPTY
+                        } else {
+                            let a0 = if bn.reads_zero() { arg0 } else { VAL_UNUSED };
+                            self.push_env(pr.c, a0)
+                        };
+                        let pi_sub = pr.d();
+                        while i < len && bn.tag == TermTag::Pi {
+                            self.tick()?;
+                            let arg = self.store.args[start + i];
+                            i += 1;
+                            body_id = bn.b;
+                            bn = self.node(body_id);
+                            if bn.is_closed() {
+                                cap = ENV_EMPTY;
+                            } else {
+                                let a = if bn.reads_zero() { arg } else { VAL_UNUSED };
+                                cap = self.push_env(cap, a);
+                            }
+                        }
+                        t = if bn.tag == TermTag::Bound {
+                            self.env_get(cap, bn.a)?
+                        } else if bn.is_closed() {
+                            self.eval_with_node(body_id, bn, ENV_EMPTY, pi_sub)?
+                        } else {
+                            self.eval_with_node(body_id, bn, cap, pi_sub)?
+                        };
+                    } else {
+                        let arg = if !pr.is_typed() && !bn.reads_zero() {
+                            VAL_UNUSED
+                        } else {
+                            self.store.args[start + i]
+                        };
+                        i += 1;
+                        t = self.enter_binder(pi, arg)?;
+                    }
                 }
                 Ok(t)
             }

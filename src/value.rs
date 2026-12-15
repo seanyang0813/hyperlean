@@ -538,14 +538,14 @@ impl Tables {
             return false;
         }
         let n = (size / 48).next_power_of_two();
-        self.envs.reserve_empty(n.clamp(1 << 14, 1 << 23));
-        self.spines.reserve_empty(n.clamp(1 << 14, 1 << 23));
-        self.evals.reserve_empty((n >> 1).clamp(1 << 14, 1 << 22));
-        self.closures.reserve_empty((n >> 1).clamp(1 << 14, 1 << 22));
-        self.checked.reserve_empty((n >> 2).clamp(1 << 13, 1 << 20));
-        self.verdicts.reserve_empty((n >> 2).clamp(1 << 13, 1 << 21));
-        self.inferred.reserve_empty((n >> 3).clamp(1 << 12, 1 << 19));
-        self.consts.reserve_empty((n >> 4).clamp(1 << 12, 1 << 18));
+        self.envs.reserve_empty(n.clamp(1 << 14, 1 << 24));
+        self.spines.reserve_empty(n.clamp(1 << 14, 1 << 24));
+        self.evals.reserve_empty((n >> 1).clamp(1 << 14, 1 << 23));
+        self.closures.reserve_empty((n >> 1).clamp(1 << 14, 1 << 23));
+        self.checked.reserve_empty((n >> 2).clamp(1 << 13, 1 << 21));
+        self.verdicts.reserve_empty((n >> 2).clamp(1 << 13, 1 << 22));
+        self.inferred.reserve_empty((n >> 3).clamp(1 << 12, 1 << 20));
+        self.consts.reserve_empty((n >> 4).clamp(1 << 12, 1 << 19));
         if size >= (64 << 20) {
             self.agrees.resize_clear(1 << 21);
             self.infer_agrees.resize_clear(1 << 21);
