@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-LLVM_PROFDATA=$(find "$(rustc --print sysroot)" /usr/bin /usr/lib -name "llvm-profdata*" 2>/dev/null | head -n 1 || true)
+LLVM_PROFDATA=$(command -v llvm-profdata || find "$(rustc --print sysroot)" /usr/bin /usr/lib -name "llvm-profdata*" 2>/dev/null | head -n 1 || true)
 if [ -z "$LLVM_PROFDATA" ]; then
     echo "llvm-profdata not found; building standard native release binary" >&2
-    RUSTFLAGS="-C target-cpu=native" cargo build --release
+    RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
     exit 0
 fi
 
@@ -23,7 +23,7 @@ fi
 PROF_DIR="$TMP_DIR/prof"
 mkdir -p "$PROF_DIR"
 
-RUSTFLAGS="-C target-cpu=native -C profile-generate=$PROF_DIR" cargo build --release
+RUSTFLAGS="-C target-cpu=native -C profile-generate=$PROF_DIR" cargo build --release --locked
 ./target/release/hyperlean "$CORPUS"
 "$LLVM_PROFDATA" merge -o "$TMP_DIR/merged.profdata" "$PROF_DIR"
-RUSTFLAGS="-C target-cpu=native -C profile-use=$TMP_DIR/merged.profdata" cargo build --release
+RUSTFLAGS="-C target-cpu=native -C profile-use=$TMP_DIR/merged.profdata" cargo build --release --locked
