@@ -23,6 +23,8 @@ Exit codes follow the [Lean Kernel Arena](https://arena.lean-lang.org/) conventi
 - `1`: rejected (type error / soundness violation)
 - `2`: declined (unsupported feature or resource limit)
 
+For local stress-testing and benchmarking across diverse real-world Lean 4 proof corpora (without committing large `.ndjson` files), see [`benchmarks/README.md`](benchmarks/README.md) and [`benchmarks/workloads.json`](benchmarks/workloads.json).
+
 ## Architecture Overview
 
 `hyperlean` is written from scratch in Rust with zero external crates. Key engineering design choices include:

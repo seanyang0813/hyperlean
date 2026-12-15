@@ -1,0 +1,344 @@
+{
+  "schema_version": 1,
+  "description": "Curated catalog of diverse, representative real-world Lean 4 proof workloads for downloading/exporting locally (never committed to git). Designed to prevent overfitting to synthetic benchmarks or a single library.",
+  "default_export_format": "lean4export NDJSON 3.1.0",
+  "workloads": [
+    {
+      "id": "init",
+      "category": "stdlib",
+      "source": "leanprover/lean4",
+      "url": "https://github.com/leanprover/lean4",
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "module": "Init",
+      "kind": "lean_module",
+      "expected": "accept",
+      "stresses": [
+        "core inductive/recursor checking",
+        "universe level normalization",
+        "general NbE throughput",
+        "NDJSON reader throughput"
+      ],
+      "notes": "Baseline standard library prelude and core types; also used as the sole general PGO training corpus."
+    },
+    {
+      "id": "std",
+      "category": "stdlib",
+      "source": "leanprover/lean4",
+      "url": "https://github.com/leanprover/lean4",
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "module": "Std",
+      "kind": "lean_module",
+      "expected": "accept",
+      "stresses": [
+        "dependent typing regularity in conversion",
+        "hash-table scaling (~10M+ values)",
+        "data structures (HashMap, TreeMap, BitVec, Time, Sync)"
+      ],
+      "notes": "Exposed typing-regularity invariant in args_eq (PredTrans.instLawfulMonad) and mid-run table rehashing."
+    },
+    {
+      "id": "lake",
+      "category": "stdlib",
+      "source": "leanprover/lean4",
+      "url": "https://github.com/leanprover/lean4",
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "module": "Lake",
+      "kind": "lean_module",
+      "expected": "accept",
+      "stresses": [
+        "monadic do-notation elaborations",
+        "string/file-path manipulation proofs",
+        "multi-threaded chunk scaling"
+      ],
+      "notes": "Real-world Lean build system library exported directly from precompiled v4.36.0 .oleans."
+    },
+    {
+      "id": "kernel-reduce",
+      "category": "kernel-stress",
+      "source": "vjeux/lean-bench",
+      "url": "https://github.com/vjeux/lean-bench",
+      "ref": "main",
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "path": "benchmarks/kernel-reduce/KernelReduce.lean",
+      "kind": "lean_file",
+      "expected": "accept",
+      "stresses": [
+        "decide +kernel on primes, Fin quantifiers, sorting, Collatz",
+        "kernel-checked integer/dyadic interval arithmetic certificates",
+        "deep let-chain DAGs",
+        "nested structure-eta towers (try_eta_struct)"
+      ]
+    },
+    {
+      "id": "big-proof",
+      "category": "kernel-stress",
+      "source": "vjeux/lean-bench",
+      "url": "https://github.com/vjeux/lean-bench",
+      "ref": "main",
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "path": "benchmarks/big-proof/BigProof.lean",
+      "kind": "lean_file",
+      "expected": "accept",
+      "stresses": [
+        "multi-GB NDJSON parsing (~1.6 GB export)",
+        "3,200 depth-9 binary proof trees (~11M distinct Expr nodes)",
+        "peak memory retention and arena recycling under load"
+      ]
+    },
+    {
+      "id": "bv-lrat",
+      "category": "sat-bv",
+      "source": "vjeux/lean-bench",
+      "url": "https://github.com/vjeux/lean-bench",
+      "ref": "main",
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "path": "benchmarks/bv-lrat/BvLrat.lean",
+      "kind": "lean_file",
+      "expected": "accept",
+      "stresses": [
+        "80 64-bit BitVec bv_decide identities with 32-bit constants",
+        "large LRAT certificate checking (Std.Tactic.BVDecide.LRAT.check)",
+        "lazy delta-height ordering in def_eq_unfold"
+      ],
+      "notes": "Exposed the derived-rule HC_REC jump bug (BoolExpr.eval._f -> Bool.rec bypassing Bool.not and unrolling Nat.add._f)."
+    },
+    {
+      "id": "bv-sat",
+      "category": "sat-bv",
+      "source": "vjeux/lean-bench",
+      "url": "https://github.com/vjeux/lean-bench",
+      "ref": "main",
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "path": "benchmarks/bv-sat/BvSat.lean",
+      "kind": "lean_file",
+      "expected": "accept",
+      "stresses": [
+        "hard UNSAT bit-vector multiplication & wraparound bv_decide proofs",
+        "BitVec/Fin projection and reflection proof terms"
+      ]
+    },
+    {
+      "id": "structures",
+      "category": "algebra-structures",
+      "source": "vjeux/lean-bench",
+      "url": "https://github.com/vjeux/lean-bench",
+      "ref": "main",
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "path": "benchmarks/structures/Structures.lean",
+      "kind": "lean_file",
+      "expected": "accept",
+      "stresses": [
+        "deep algebraic structure inheritance diamonds",
+        "typeclass instance projections and structure eta",
+        "uncurried Pi-telescope checking"
+      ]
+    },
+    {
+      "id": "grind",
+      "category": "tactics-automation",
+      "source": "vjeux/lean-bench",
+      "url": "https://github.com/vjeux/lean-bench",
+      "ref": "main",
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "path": "benchmarks/grind/Grind.lean",
+      "kind": "lean_file",
+      "expected": "accept",
+      "stresses": [
+        "grind + omega proof terms (congruence closure, ring, linear arithmetic)",
+        "heavy equality-chain conversion checking"
+      ]
+    },
+    {
+      "id": "simp",
+      "category": "tactics-automation",
+      "source": "vjeux/lean-bench",
+      "url": "https://github.com/vjeux/lean-bench",
+      "ref": "main",
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "path": "benchmarks/simp/Simp.lean",
+      "kind": "lean_file",
+      "expected": "accept",
+      "stresses": [
+        "large equational rewrite chains from simp and AC normalization",
+        "congrArg / Eq.trans proof-term sharing"
+      ]
+    },
+    {
+      "id": "recursion-match",
+      "category": "kernel-stress",
+      "source": "vjeux/lean-bench",
+      "url": "https://github.com/vjeux/lean-bench",
+      "ref": "main",
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "path": "benchmarks/recursion-match/RecursionMatch.lean",
+      "kind": "lean_file",
+      "expected": "accept",
+      "stresses": [
+        "nested pattern-match splitters and equation lemmas",
+        "mutual structural and well-founded recursion (brecOn / Acc.rec)"
+      ]
+    },
+    {
+      "id": "reachability",
+      "category": "decide-kernel",
+      "source": "Arrow7000/reachability",
+      "url": "https://github.com/Arrow7000/reachability",
+      "ref": "main",
+      "toolchain": "leanprover/lean4:v4.34.1",
+      "module": "Bench.Arena",
+      "kind": "lake_project",
+      "pre_build": "lake exe cache get",
+      "expected": "accept",
+      "stresses": [
+        "heavy decide +kernel BFS graph reachability and shortest-walk proofs on Mathlib",
+        "compiled DAG-bytecode derived rules (TemplateOp)",
+        "flat AlphaCache and stored-hash SpineTable growth"
+      ],
+      "notes": "Exposed AlphaCache SipHash/malloc overhead, recursive template overhead, and SpineTable::grow rehashing."
+    },
+    {
+      "id": "con-leche",
+      "category": "verified-systems",
+      "source": "leanprover/con-leche",
+      "url": "https://github.com/leanprover/con-leche",
+      "ref": "main",
+      "module": "ConLeche",
+      "export_decls": [
+        "ConLeche.model_exists",
+        "ConLeche.scanLineSpec_eq_scanLineFwd"
+      ],
+      "kind": "lake_project",
+      "expected": "accept",
+      "stresses": [
+        "verified type-checker consistency proof (model_exists)",
+        "byte-level parser equivalence proof (scanLineSpec_eq_scanLineFwd)",
+        "large mixed reduction + proof-term corpus (~670 MB)"
+      ]
+    },
+    {
+      "id": "cedar",
+      "category": "verified-systems",
+      "source": "cedar-policy/cedar-spec",
+      "url": "https://github.com/cedar-policy/cedar-spec",
+      "ref": "main",
+      "subdir": "cedar-lean",
+      "module": "Cedar",
+      "kind": "lake_project",
+      "expected": "accept",
+      "stresses": [
+        "industrial policy-language semantics and authorization proofs",
+        "Batteries + rich record/inductive datatypes"
+      ]
+    },
+    {
+      "id": "cslib",
+      "category": "verified-systems",
+      "source": "leanprover/cslib",
+      "url": "https://github.com/leanprover/cslib",
+      "ref": "main",
+      "module": "Cslib",
+      "kind": "lake_project",
+      "pre_build": "lake exe cache get",
+      "expected": "accept",
+      "stresses": [
+        "computer science formalizations (automata, operational semantics, concurrency)",
+        "Mathlib-backed inductive relations and bisimulation proofs"
+      ]
+    },
+    {
+      "id": "navier-stokes-euler",
+      "category": "formal-math",
+      "source": "openai/NavierStokesAndEuler",
+      "url": "https://github.com/openai/NavierStokesAndEuler",
+      "ref": "main",
+      "module": "NavierStokes.Arena",
+      "export_decls": [
+        "NavierStokes.Comparator.navier_stokes_breakdown_R3",
+        "NavierStokes.Comparator.navier_stokes_breakdown_periodic",
+        "Euler.euler_breakdown_R3",
+        "Euler.exists_compact_smooth_euler_singularity"
+      ],
+      "kind": "lake_project",
+      "pre_build": "lake exe cache get",
+      "expected": "accept",
+      "stresses": [
+        "real/functional analysis and PDE blowup proofs on Mathlib",
+        "deep algebraic/analytic typeclass hierarchies"
+      ]
+    },
+    {
+      "id": "flt",
+      "category": "formal-math",
+      "source": "ImperialCollegeLondon/FLT",
+      "url": "https://github.com/ImperialCollegeLondon/FLT",
+      "ref": "main",
+      "module": "FLT",
+      "kind": "lake_project",
+      "pre_build": "lake exe cache get",
+      "expected": "accept",
+      "stresses": [
+        "number theory & algebraic geometry (Galois representations, modular forms)",
+        "heavy typeclass diamond & Mathlib algebraic hierarchy checking"
+      ]
+    },
+    {
+      "id": "prime-number-theorem",
+      "category": "formal-math",
+      "source": "AlexKontorovich/PrimeNumberTheoremAnd",
+      "url": "https://github.com/AlexKontorovich/PrimeNumberTheoremAnd",
+      "ref": "main",
+      "module": "PrimeNumberTheoremAnd",
+      "kind": "lake_project",
+      "pre_build": "lake exe cache get",
+      "expected": "accept",
+      "stresses": [
+        "analytic number theory and complex analysis proofs on Mathlib",
+        "large measure-theory and contour-integration proof terms"
+      ]
+    },
+    {
+      "id": "carleson",
+      "category": "formal-math",
+      "source": "fpvandoorn/carleson",
+      "url": "https://github.com/fpvandoorn/carleson",
+      "ref": "master",
+      "module": "Carleson",
+      "kind": "lake_project",
+      "pre_build": "lake exe cache get",
+      "expected": "accept",
+      "stresses": [
+        "harmonic analysis (Carleson's theorem) on Mathlib",
+        "metric/measure space typeclass cascades and large proof terms"
+      ]
+    },
+    {
+      "id": "lean-smt",
+      "category": "sat-bv",
+      "source": "ufmg-smite/lean-smt",
+      "url": "https://github.com/ufmg-smite/lean-smt",
+      "ref": "main",
+      "module": "Smt",
+      "kind": "lake_project",
+      "expected": "accept",
+      "stresses": [
+        "SMT proof reconstruction (cvc5 certificates in Lean 4)",
+        "congruence, arithmetic, and quantifier proof-checking workloads"
+      ]
+    },
+    {
+      "id": "mathlib-relation",
+      "category": "formal-math",
+      "source": "leanprover-community/mathlib4",
+      "url": "https://github.com/leanprover-community/mathlib4",
+      "ref": "v4.36.0",
+      "module": "Mathlib.Logic.Relation",
+      "kind": "lake_project",
+      "pre_build": "lake exe cache get",
+      "expected": "accept",
+      "stresses": [
+        "matches vjeux/lean-bench kernel-check target (Init + Batteries + Mathlib closure)",
+        "broad multi-package declaration replay"
+      ]
+    }
+  ]
+}

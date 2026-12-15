@@ -1,3 +1,9 @@
 target/
 *.profraw
 *.profdata
+benchmarks/data/
+*.ndjson
+*.ndjson.gz
+*.olean
+__pycache__/
+*.pyc
