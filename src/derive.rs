@@ -14,7 +14,7 @@ use crate::value::{EnvId, ValId, ValKind, VAL_NONE};
 use std::collections::HashMap;
 
 const HOT_THRESHOLD: u64 = 32;
-const MAX_DERIVATIONS: u32 = 1024;
+const MAX_DERIVATIONS: u32 = 8192;
 const DERIVE_BUDGET: i64 = 1 << 15;
 const MAX_ARITY: usize = 16;
 const MAX_SPLITS: u32 = 4;

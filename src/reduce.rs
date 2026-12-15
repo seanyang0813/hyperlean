@@ -591,7 +591,7 @@ impl Kernel {
                             self.val_stack.push(t);
                             match hc {
                                 HC_DEF => {
-                                    let unfolded = self.unfold_step(t)?;
+                                    let unfolded = self.unfold_step_whnf(t, hr.a, hr.b)?;
                                     if unfolded == VAL_NONE {
                                         return Ok(t);
                                     }
@@ -723,7 +723,27 @@ impl Kernel {
         }
     }
 
-    /// Perform a single delta unfolding step on `v` (using derived rules when available!).
+    /// Eager WHNF unfolding for applied `HC_DEF` heads: fires all compiled derived rules
+    /// (including those reducing directly to a `Rec` head) without polluting `store.unfold`.
+    #[inline]
+    fn unfold_step_whnf(&mut self, v: ValId, name: u32, levels: u32) -> KResult<ValId> {
+        if !self.deriving && !self.is_scratch {
+            if let Some(&decl) = self.decls.get(name) {
+                if decl.body != 0 {
+                    if let Some(fired) = self.try_fire_or_derive(name, levels, v, decl)? {
+                        return Ok(fired);
+                    }
+                }
+            }
+        }
+        self.unfold_step(v)
+    }
+
+    /// Perform a single delta unfolding step on `v` (used by `conv::def_eq_unfold` and as WHNF
+    /// fallback). Fires compiled derived rules EXCEPT when the derived result jumps past an
+    /// intermediate definition directly into a recursor (`HC_REC`), which would violate lazy
+    /// delta-height ordering and force eager WHNF on open major premises (e.g. `Bool.not` ->
+    /// `Bool.rec` in `bv_decide` proofs).
     pub fn unfold_step(&mut self, v: ValId) -> KResult<ValId> {
         let k = self.val_kind(v);
         if k != ValKind::Const && k != ValKind::App {
@@ -759,13 +779,16 @@ impl Kernel {
             }
             return Ok(VAL_NONE);
         }
-        // Try symbolic derived rule firing (only for applied definitions outside derivation!)
         if k == ValKind::App && !self.deriving && !self.is_scratch {
             if let Some(fired) = self.try_fire_or_derive(name, levels, v, decl)? {
-                if !self.nomemo {
-                    self.store.set_unfold(v, fired);
+                let fh = self.rec(self.head_val(fired));
+                let is_rec_jump = fh.kind() == ValKind::Const && self.head_class(fh.a) == HC_REC;
+                if !is_rec_jump {
+                    if !self.nomemo {
+                        self.store.set_unfold(v, fired);
+                    }
+                    return Ok(fired);
                 }
-                return Ok(fired);
             }
         }
         let res = self.unfold_plain(v, decl, levels)?;

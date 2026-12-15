@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 pub const DECLARATION_FUEL: i64 = 400_000_000;
 pub const ALPHA_ADAPTIVE_STEPS: i64 = 2_000_000;
-pub const VALUE_RETENTION: usize = 65_000_000;
+pub const VALUE_RETENTION: usize = 30_000_000;
 pub const PROBE_BUDGET: i64 = 16_384;
 pub const CHEAP_PROBE_BUDGET: i64 = 1_024;
 
