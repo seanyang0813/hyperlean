@@ -190,7 +190,7 @@ unsafe fn scan_simple_ascii_str<'a>(
 impl Kernel {
     /// Import and check an mmap'd NDJSON file, periodically evicting already-parsed pages
     /// via `MADV_DONTNEED` and unmapping the file before Phase-2 parallel verification.
-    pub fn check_mmap(&mut self, guard: crate::MmapGuard) -> KResult<()> {
+    pub fn check_mmap(&mut self, guard: crate::sys::MmapGuard) -> KResult<()> {
         let data = unsafe { std::slice::from_raw_parts(guard.ptr, guard.len) };
         self.parse_bytes_stream(data, true)?;
         drop(guard);
@@ -255,10 +255,10 @@ impl Kernel {
                         let aligned = cur_off & !4095usize;
                         if aligned > evicted_end {
                             unsafe {
-                                crate::madvise(
+                                crate::sys::madvise(
                                     base.add(evicted_end) as *mut u8,
                                     aligned - evicted_end,
-                                    crate::MADV_DONTNEED,
+                                    crate::sys::MADV_DONTNEED,
                                 );
                             }
                             evicted_end = aligned;
@@ -299,6 +299,159 @@ impl Kernel {
             )));
         }
         Ok(())
+    }
+
+    /// Parse an NDJSON stream (full export with header or incremental append chunk without header),
+    /// interning all `in`/`il`/`ie` items via the SWAR fast path and invoking `on_decl` for each
+    /// declaration record. Enforces identical linear backward-only ref order and duplicate-ID checks.
+    pub(crate) fn parse_stream_items(
+        &mut self,
+        data: &[u8],
+        expect_header: bool,
+        mut on_decl: impl FnMut(&mut Self, &str, &JsonVal, usize) -> KResult<()>,
+    ) -> KResult<()> {
+        if data.is_empty() {
+            if expect_header {
+                return Err(Verdict::reject("empty export"));
+            }
+            return Ok(());
+        }
+        let mut pos = 0usize;
+        let mut line_no: usize = 0;
+        if expect_header {
+            let first_nl = memchr_nl(data, 0).unwrap_or(data.len());
+            let header_line = strip_cr(&data[..first_nl]);
+            self.check_header(header_line)?;
+            pos = if first_nl < data.len() {
+                first_nl + 1
+            } else {
+                data.len()
+            };
+            line_no = 1;
+        }
+
+        let safe_end = data.len().saturating_sub(64);
+        let base = data.as_ptr();
+        let end_ptr = unsafe { base.add(data.len()) };
+        let safe_ptr = unsafe { base.add(safe_end) };
+        let mut p = unsafe { base.add(pos) };
+
+        while p < end_ptr {
+            while p < safe_ptr {
+                line_no += 1;
+                if let Some(next_p) = unsafe { self.try_fast_item(p, end_ptr)? } {
+                    p = next_p;
+                } else {
+                    line_no -= 1;
+                    break;
+                }
+            }
+            if p >= end_ptr {
+                break;
+            }
+            line_no += 1;
+            let cur_pos = unsafe { p.offset_from(base) as usize };
+            let nl = memchr_nl(data, cur_pos).unwrap_or(data.len());
+            let line = strip_cr(&data[cur_pos..nl]);
+            if !line.is_empty() {
+                self.process_slow_item_or_decl(line, line_no, &mut on_decl)
+                    .map_err(|e| attach_line(e, line_no))?;
+            }
+            let next_pos = if nl < data.len() { nl + 1 } else { data.len() };
+            p = unsafe { base.add(next_pos) };
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    unsafe fn try_fast_item(&mut self, p: *const u8, end: *const u8) -> KResult<Option<*const u8>> {
+        let w = load64(p);
+        if w == u64::from_le_bytes(*b"{\"app\":{") {
+            return self.fast_app(p);
+        }
+        let b2 = ((w >> 16) & 0xff) as u8;
+        match b2 {
+            b'i' => {
+                let b3 = ((w >> 24) & 0xff) as u8;
+                match b3 {
+                    b'e' => self.fast_ie_first(p),
+                    b'n' => self.fast_in(p, end),
+                    b'l' => self.fast_il(p),
+                    _ => Ok(None),
+                }
+            }
+            b'f' => self.fast_forall(p),
+            b'c' => self.fast_const(p, end),
+            b'b' => self.fast_bvar(p),
+            _ => Ok(None),
+        }
+    }
+
+    fn process_slow_item_or_decl(
+        &mut self,
+        line: &[u8],
+        line_no: usize,
+        on_decl: &mut impl FnMut(&mut Self, &str, &JsonVal, usize) -> KResult<()>,
+    ) -> KResult<()> {
+        let obj = parse_json(line)?;
+        if let Some(ie) = obj.get("ie") {
+            let id_raw = ie.as_u32()?;
+            let node = self.decode_json_expr(&obj)?;
+            return self.add_node(id_raw, node);
+        }
+        if let Some(in_id) = obj.get("in") {
+            let id_raw = in_id.as_u32()?;
+            if let Some(s) = obj.get("str") {
+                let pre = self.lookup_exp_name(s.req("pre")?.as_u32()?)?;
+                let txt = s.req("str")?.as_str()?;
+                let nid = self.shared_mut().names.intern_str(pre, txt.as_bytes());
+                return self.register_exp_name(id_raw, nid);
+            } else if let Some(n) = obj.get("num") {
+                let pre = self.lookup_exp_name(n.req("pre")?.as_u32()?)?;
+                let nid = match n.req("i")?.as_u64_or_big()? {
+                    Ok(small) => self.shared_mut().names.intern_num(pre, small),
+                    Err(big) => self.shared_mut().names.intern_bignum(pre, big),
+                };
+                return self.register_exp_name(id_raw, nid);
+            } else {
+                return Err(Verdict::reject("unknown name record"));
+            }
+        }
+        if let Some(il) = obj.get("il") {
+            let id_raw = il.as_u32()?;
+            let lid = if let Some(s) = obj.get("succ") {
+                let a = self.lookup_exp_level(s.as_u32()?)?;
+                self.levels.mk_succ(a)
+            } else if let Some(p) = obj.get("param") {
+                let n = self.lookup_exp_name(p.as_u32()?)?;
+                self.levels.mk_param(n)
+            } else if let Some(m) = obj.get("max") {
+                let arr = m.as_arr()?;
+                if arr.len() != 2 {
+                    return Err(Verdict::reject("max expects 2 levels"));
+                }
+                let a = self.lookup_exp_level(arr[0].as_u32()?)?;
+                let b = self.lookup_exp_level(arr[1].as_u32()?)?;
+                self.levels.mk_max(a, b)
+            } else if let Some(im) = obj.get("imax") {
+                let arr = im.as_arr()?;
+                if arr.len() != 2 {
+                    return Err(Verdict::reject("imax expects 2 levels"));
+                }
+                let a = self.lookup_exp_level(arr[0].as_u32()?)?;
+                let b = self.lookup_exp_level(arr[1].as_u32()?)?;
+                self.levels.mk_imax(a, b)
+            } else {
+                return Err(Verdict::reject("unknown level record"));
+            };
+            return self.register_exp_level(id_raw, lid);
+        }
+        let fields = obj.as_obj()?;
+        if fields.len() != 1 {
+            return Err(Verdict::reject("ambiguous declaration record"));
+        }
+        let (kind, data) = &fields[0];
+        on_decl(self, kind.as_str(), data, line_no)
     }
 
     /// Ultra-fast SWAR record dispatcher.
@@ -983,17 +1136,11 @@ impl Kernel {
             return Ok(Node::new(TermTag::Proj, tn, idx, s));
         }
         if let Some(v) = obj.get("natVal") {
-            let s = v.as_str()?.to_owned();
-            let idx = self.literals.len() as u32;
-            self.shared_mut().literals.push(s);
-            self.nat_lit_cache.push(None);
+            let idx = self.intern_literal(v.as_str()?.to_owned());
             return Ok(Node::new(TermTag::NatLit, idx, 0, 0));
         }
         if let Some(v) = obj.get("strVal") {
-            let s = v.as_str()?.to_owned();
-            let idx = self.literals.len() as u32;
-            self.shared_mut().literals.push(s);
-            self.nat_lit_cache.push(None);
+            let idx = self.intern_literal(v.as_str()?.to_owned());
             return Ok(Node::new(TermTag::StrLit, idx, 0, 0));
         }
         if let Some(d) = obj.get("mdata") {

@@ -286,16 +286,16 @@ impl Kernel {
         let dom = self.eval(n.a, env, sub)?;
         if check {
             let reads = self.node(n.b).reads_zero();
+            let saved_depth = self.depth;
             let x = if reads {
-                self.binder_local(dom)
+                self.enter_binder_local(dom)
             } else {
+                self.enter_unused_binder();
                 VAL_UNUSED
             };
-            let saved_depth = self.depth;
-            self.depth = saved_depth + 1;
             let next_env = self.push_env(env, x);
             let res = self.infer(n.b, next_env, sub, true);
-            self.depth = saved_depth;
+            self.restore_depth(saved_depth);
             res?;
         }
         let body_env = if self.node(n.b).support_sat <= 1 {
@@ -309,17 +309,17 @@ impl Kernel {
     fn infer_pi(&mut self, n: Node, env: EnvId, sub: u32, check: bool) -> KResult<ValId> {
         let u1 = self.sort_of(n.a, env, sub, check)?;
         let reads = self.node(n.b).reads_zero();
+        let saved_depth = self.depth;
         let x = if reads {
             let dom = self.eval(n.a, env, sub)?;
-            self.binder_local(dom)
+            self.enter_binder_local(dom)
         } else {
+            self.enter_unused_binder();
             VAL_UNUSED
         };
-        let saved_depth = self.depth;
-        self.depth = saved_depth + 1;
         let next_env = self.push_env(env, x);
         let u2_res = self.sort_of(n.b, next_env, sub, check);
-        self.depth = saved_depth;
+        self.restore_depth(saved_depth);
         let u2 = u2_res?;
         let imax = self.levels.mk_imax(u1, u2);
         Ok(self.mk_sort(imax))
@@ -572,16 +572,16 @@ impl Kernel {
         self.sort_of(n.a, env, sub, true)?;
         let dom = self.eval(n.a, env, sub)?;
         let reads = self.node(n.b).reads_zero();
+        let saved_depth = self.depth;
         let local_var = if reads {
-            self.binder_local(dom)
+            self.enter_binder_local(dom)
         } else {
+            self.enter_unused_binder();
             VAL_UNUSED
         };
-        let saved_depth = self.depth;
-        self.depth = saved_depth + 1;
         let next_env = self.push_env(env, local_var);
         let body_ty_res = self.infer(n.b, next_env, sub, true);
-        self.depth = saved_depth;
+        self.restore_depth(saved_depth);
         let body_ty = body_ty_res?;
         self.check_arg_type(self.node(arg_id), arg_id, env, sub, dom)?;
         if !self.val_is_open(body_ty) {
@@ -656,11 +656,11 @@ impl Kernel {
                 let lam_reads = self.node(n.b).reads_zero();
                 let pi_reads = self.node(wr.a).reads_zero();
                 let x = if lam_reads || pi_reads {
-                    self.binder_local(dom)
+                    self.enter_binder_local(dom)
                 } else {
+                    self.enter_unused_binder();
                     VAL_UNUSED
                 };
-                self.depth += 1;
                 env = self.push_env(env, if lam_reads { x } else { VAL_UNUSED });
                 want = self.enter_binder(want, if pi_reads { x } else { VAL_UNUSED })?;
                 id = n.b;
@@ -669,7 +669,7 @@ impl Kernel {
             let actual = self.infer(id, env, sub, true)?;
             self.def_eq(actual, want)
         })();
-        self.depth = saved_depth;
+        self.restore_depth(saved_depth);
         res
     }
 
@@ -880,11 +880,10 @@ impl Kernel {
                 if r.is_pi() {
                     let u1 = self.value_sort_level(dom)?;
                     let saved_depth = self.depth;
-                    let x = self.binder_local(dom);
-                    self.depth = saved_depth + 1;
-                    let body_val = self.enter_binder(v, x)?;
-                    let u2_res = self.value_sort_level(body_val);
-                    self.depth = saved_depth;
+                    let x = self.enter_binder_local(dom);
+                    let body_val = self.enter_binder(v, x);
+                    let u2_res = body_val.and_then(|bv| self.value_sort_level(bv));
+                    self.restore_depth(saved_depth);
                     let u2 = u2_res?;
                     let imax = self.levels.mk_imax(u1, u2);
                     Ok(self.mk_sort(imax))

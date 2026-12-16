@@ -262,11 +262,11 @@ impl Kernel {
                 }
                 let saved_depth = self.depth;
                 let x = self.mk_var(1 << 27 | saved_depth, dom);
-                self.depth = saved_depth + 1;
+                self.enter_unused_binder();
                 let body_res = self.enter_binder(v, x);
                 let res =
                     body_res.and_then(|b| self.mentions_rec(b, target, cache, visits, overflow));
-                self.depth = saved_depth;
+                self.restore_depth(saved_depth);
                 res
             }
             ValKind::Var => {

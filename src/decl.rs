@@ -4,7 +4,7 @@ use crate::error::{KResult, Verdict};
 use crate::json::JsonVal;
 use crate::level::LEVEL_ZERO;
 use crate::value::ENV_EMPTY;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,7 @@ impl Kernel {
             self.tables.widen_windows();
             self.widened = true;
         }
+        self.advance_decl_epoch();
         self.fuel = ALPHA_ADAPTIVE_STEPS;
         self.alpha_on = false;
         self.ite_active = 0;
@@ -38,6 +39,7 @@ impl Kernel {
         self.probe_exhausted = false;
         self.projection_retry = false;
         self.depth = 0;
+        self.binder_keys.clear();
         self.val_stack.clear();
         self.expr_stack.clear();
         self.succ_stack.clear();
@@ -250,20 +252,20 @@ impl Kernel {
         let per_worker_hint = (self.file_size / nthreads).max(64 << 10);
 
         let cursor = AtomicUsize::new(0);
-        let stop_reject = AtomicBool::new(false);
+        let earliest_reject_seq = AtomicUsize::new(usize::MAX);
 
         let run_worker_loop = |worker: &mut Kernel| -> WorkerVerdicts {
             let mut best_reject: Option<(u32, Verdict)> = None;
             let mut best_decline: Option<(u32, Verdict)> = None;
             loop {
-                if stop_reject.load(Ordering::Relaxed) {
-                    break;
-                }
                 // Factoring with fine-grained tail (Hummel, Schonberg & Flynn, CACM 1992):
                 // contiguous module-scale chunks early for cache reuse, dropping to single-decl
                 // granularity near the tail where top-level heavy target theorems live.
                 let cur = cursor.load(Ordering::Relaxed);
                 if cur >= total {
+                    break;
+                }
+                if (pending[cur].seq as usize) >= earliest_reject_seq.load(Ordering::Relaxed) {
                     break;
                 }
                 let rem = total - cur;
@@ -278,7 +280,7 @@ impl Kernel {
                 }
                 let end = (start + chunk).min(total);
                 for &pd in &pending[start..end] {
-                    if stop_reject.load(Ordering::Relaxed) {
+                    if (pd.seq as usize) >= earliest_reject_seq.load(Ordering::Relaxed) {
                         break;
                     }
                     let ps = &pparams
@@ -286,7 +288,7 @@ impl Kernel {
                     match worker.check_pending_decl(pd, ps) {
                         Ok(()) => {}
                         Err(e @ Verdict::Reject(_)) => {
-                            stop_reject.store(true, Ordering::Relaxed);
+                            earliest_reject_seq.fetch_min(pd.seq as usize, Ordering::Relaxed);
                             if best_reject.as_ref().is_none_or(|(s, _)| pd.seq < *s) {
                                 best_reject = Some((pd.seq, e));
                             }
@@ -369,6 +371,169 @@ impl Kernel {
         Ok(())
     }
 
+    /// Schedule ready declarations in parallel grouped by namespace while preserving exact
+    /// deterministic file-order first-error reporting and exit codes.
+    pub fn check_decls_parallel_by_namespace(
+        &mut self,
+        pending: Vec<PendingDecl>,
+        pparams: Vec<u32>,
+        preserve_main_cache: bool,
+    ) -> KResult<()> {
+        let total = pending.len();
+        if total == 0 {
+            return Ok(());
+        }
+        let nthreads = self.threads.min(total);
+        if nthreads <= 1 {
+            let mut sorted = pending;
+            sorted.sort_unstable_by_key(|pd| pd.seq);
+            let mut first_decline: Option<Verdict> = None;
+            for pd in sorted {
+                let ps =
+                    &pparams[pd.params_start as usize..(pd.params_start + pd.params_len) as usize];
+                match self.check_pending_decl(pd, ps) {
+                    Ok(()) => {}
+                    Err(e @ Verdict::Reject(_)) => {
+                        self.cur_seq = u32::MAX;
+                        return Err(e);
+                    }
+                    Err(e @ Verdict::Decline(_)) => {
+                        if first_decline.is_none() {
+                            first_decline = Some(e);
+                        }
+                    }
+                }
+            }
+            self.cur_seq = u32::MAX;
+            return match first_decline {
+                Some(e) => Err(e),
+                None => Ok(()),
+            };
+        }
+
+        // Group ready declarations by namespace key so workers maximize intra-namespace cache reuse.
+        let mut by_ns: std::collections::HashMap<u32, Vec<PendingDecl>> =
+            std::collections::HashMap::new();
+        for pd in pending {
+            let ns = self.names.namespace_key(pd.name_id);
+            by_ns.entry(ns).or_default().push(pd);
+        }
+        const MAX_BUCKET: usize = 256;
+        let mut buckets: Vec<Vec<PendingDecl>> = Vec::with_capacity(by_ns.len());
+        for (_, mut group) in by_ns {
+            group.sort_unstable_by_key(|pd| pd.seq);
+            if group.len() <= MAX_BUCKET {
+                buckets.push(group);
+            } else {
+                for chunk in group.chunks(MAX_BUCKET) {
+                    buckets.push(chunk.to_vec());
+                }
+            }
+        }
+        // Order buckets by their earliest file-order `seq` so early errors surface immediately
+        // and workers mostly traverse increasing `seq`.
+        buckets.sort_unstable_by_key(|b| b[0].seq);
+
+        type WorkerVerdicts = (Option<(u32, Verdict)>, Option<(u32, Verdict)>);
+        let next_bucket = AtomicUsize::new(0);
+        let earliest_reject_seq = AtomicUsize::new(usize::MAX);
+        let nbuckets = buckets.len();
+        let per_worker_hint = (self.file_size / nthreads).max(64 << 10);
+
+        let run_worker = |worker: &mut Kernel, is_main_hot: bool| -> WorkerVerdicts {
+            let mut best_reject: Option<(u32, Verdict)> = None;
+            let mut best_decline: Option<(u32, Verdict)> = None;
+            let mut last_seq: u32 = 0;
+            loop {
+                let bi = next_bucket.fetch_add(1, Ordering::Relaxed);
+                if bi >= nbuckets {
+                    break;
+                }
+                let bucket = &buckets[bi];
+                if (bucket[0].seq as usize) >= earliest_reject_seq.load(Ordering::Relaxed) {
+                    break;
+                }
+                // If moving to an earlier `seq` than previously checked on this worker, flush
+                // ephemeral caches so declarations with `seq >= cur_seq` can never leak via cache.
+                if !is_main_hot && bucket[0].seq <= last_seq {
+                    worker.reset_durable_values();
+                }
+                for &pd in bucket {
+                    if (pd.seq as usize) >= earliest_reject_seq.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let ps = &pparams
+                        [pd.params_start as usize..(pd.params_start + pd.params_len) as usize];
+                    match worker.check_pending_decl(pd, ps) {
+                        Ok(()) => {}
+                        Err(e @ Verdict::Reject(_)) => {
+                            earliest_reject_seq.fetch_min(pd.seq as usize, Ordering::Relaxed);
+                            if best_reject.as_ref().is_none_or(|(s, _)| pd.seq < *s) {
+                                best_reject = Some((pd.seq, e));
+                            }
+                            break;
+                        }
+                        Err(e @ Verdict::Decline(_)) => {
+                            if best_decline.as_ref().is_none_or(|(s, _)| pd.seq < *s) {
+                                best_decline = Some((pd.seq, e));
+                            }
+                        }
+                    }
+                    last_seq = pd.seq;
+                }
+            }
+            (best_reject, best_decline)
+        };
+
+        let shared = Arc::clone(&self.shared);
+        let base_levels = self.levels.clone();
+        let (best_reject, best_decline) = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(nthreads - 1);
+            for _ in 1..nthreads {
+                let sh = Arc::clone(&shared);
+                let lv = base_levels.clone();
+                let f = &run_worker;
+                handles.push(
+                    std::thread::Builder::new()
+                        .stack_size(256 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let mut worker = Kernel::spawn_worker(sh, lv, per_worker_hint);
+                            f(&mut worker, false)
+                        })
+                        .expect("failed to spawn worker thread"),
+                );
+            }
+
+            if !preserve_main_cache {
+                self.reserve_worker_tables(per_worker_hint, true);
+            }
+            let (mut best_rej, mut best_dec) = run_worker(self, preserve_main_cache);
+            for h in handles {
+                let (rj, dc) = h.join().expect("worker thread panicked");
+                if let Some((s, v)) = rj {
+                    if best_rej.as_ref().is_none_or(|(bs, _)| s < *bs) {
+                        best_rej = Some((s, v));
+                    }
+                }
+                if let Some((s, v)) = dc {
+                    if best_dec.as_ref().is_none_or(|(bs, _)| s < *bs) {
+                        best_dec = Some((s, v));
+                    }
+                }
+            }
+            (best_rej, best_dec)
+        });
+
+        self.cur_seq = u32::MAX;
+        if let Some((_, v)) = best_reject {
+            return Err(v);
+        }
+        if let Some((_, v)) = best_decline {
+            return Err(v);
+        }
+        Ok(())
+    }
+
     /// Check `body` against already-verified `ty`.
     /// When leading lambdas of `body` have the exact same domain AST node ID as leading Pis of `ty`,
     /// skip re-checking the domain (already verified when `ty` was checked!) and bind the canonical local!
@@ -386,11 +551,11 @@ impl Kernel {
             let t_reads = self.node(t.b).reads_zero();
             let x = if b_reads || t_reads {
                 let dom = self.eval(b.a, env, 0)?;
-                self.binder_local(dom)
+                self.enter_binder_local(dom)
             } else {
+                self.enter_unused_binder();
                 crate::value::VAL_UNUSED
             };
-            self.depth += 1;
             env = self.push_env(env, x);
             body = b.b;
             ty = t.b;
@@ -404,7 +569,7 @@ impl Kernel {
                 self.def_eq(actual, expected)
             })
         };
-        self.depth = saved_depth;
+        self.restore_depth(saved_depth);
         if !ok? {
             return Err(Verdict::reject("declaration value type mismatch"));
         }
@@ -500,7 +665,7 @@ impl Kernel {
     }
 }
 
-fn parse_hint(val: Option<&JsonVal>) -> KResult<u32> {
+pub(crate) fn parse_hint(val: Option<&JsonVal>) -> KResult<u32> {
     let Some(v) = val else {
         return Ok(HINT_OPAQUE);
     };

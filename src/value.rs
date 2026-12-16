@@ -396,9 +396,9 @@ pub struct Tables {
     pub closures: SpineTable,
     // BigNat content hash-consing (8-byte slots)
     pub bignat_intern: SpineTable,
-    // Exact interning of canonical binder locals: (depth << 32 | dom) -> ValId
-    pub binder_locals: Memo64,
-    // Fast last-domain history per depth (0..256): (dom << 32 | val)
+    // Exact interning of canonical binder locals: ((dom << 32 | let_val_opt), same_key_local_depth) -> ValId
+    pub binder_locals: Memo96,
+    // Fast last-domain history per same_key_local_depth (0..256): (dom << 32 | val)
     pub local_history: [u64; 256],
 }
 
@@ -425,7 +425,7 @@ impl Tables {
                 trims: TrimWindow::new(1 << 10),
                 closures: SpineTable::new(1 << 11),
                 bignat_intern: SpineTable::new(1 << 6),
-                binder_locals: Memo64::new(1 << 10),
+                binder_locals: Memo96::new(1 << 10),
                 local_history: [0; 256],
             }
         } else {
@@ -450,7 +450,7 @@ impl Tables {
                 trims: TrimWindow::new(32),
                 closures: SpineTable::new(32),
                 bignat_intern: SpineTable::new(16),
-                binder_locals: Memo64::new(32),
+                binder_locals: Memo96::new(32),
                 local_history: [0; 256],
             }
         }

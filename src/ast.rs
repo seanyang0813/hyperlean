@@ -1,5 +1,11 @@
 use std::collections::HashMap;
 
+/// Content-addressed canonical slab IDs (never raw `lean4export` integers).
+pub type NameId = u32;
+pub type LevelId = u32;
+pub type ExprId = u32;
+pub type LitId = u32;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TermTag {
@@ -209,10 +215,15 @@ impl<T> NameTable<T> {
             *self.slots.get_unchecked_mut(i) = Some(val);
         }
     }
+
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
 }
 
 /// Dense-first ID mapping for export IDs (`in`, `il`, `ie`).
 /// Sequential IDs `0, 1, 2, ...` hit the `key < first_gap` fast path with ZERO HashMap lookups!
+#[derive(Clone)]
 pub struct DenseIdMap {
     pub dense_len: u32,
     pub sparse: HashMap<u32, u32>,

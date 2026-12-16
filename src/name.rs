@@ -300,4 +300,45 @@ impl NamePool {
         parts.reverse();
         parts.join(".")
     }
+
+    /// Immediate parent namespace ID (or `id` itself if top-level), used to group
+    /// ready declarations by module/type namespace for cache-local parallel checking.
+    #[inline]
+    pub fn namespace_key(&self, id: u32) -> u32 {
+        if id == 0 {
+            return 0;
+        }
+        let p = self.parents[id as usize];
+        if p == 0 {
+            id
+        } else {
+            p
+        }
+    }
+
+    /// Inspect a `NameId` component for canonical cryptographic hashing.
+    pub fn component(&self, id: u32) -> NameComponent<'_> {
+        if id == 0 {
+            return NameComponent::Anonymous;
+        }
+        let parent = self.parents[id as usize];
+        let len = self.lengths[id as usize];
+        if len == KIND_NUM {
+            NameComponent::Num(parent, self.labels[id as usize])
+        } else if len == KIND_BIGNUM {
+            NameComponent::BigNum(
+                parent,
+                &self.big_nums[self.labels[id as usize] as usize].limbs,
+            )
+        } else {
+            NameComponent::Str(parent, self.str_bytes(id))
+        }
+    }
+}
+
+pub enum NameComponent<'a> {
+    Anonymous,
+    Str(u32, &'a [u8]),
+    Num(u32, u64),
+    BigNum(u32, &'a [u64]),
 }

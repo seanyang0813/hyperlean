@@ -477,7 +477,7 @@ impl Kernel {
         let spent = budget - self.fuel;
         self.fuel = outer_fuel - spent;
         self.probe_fuel = saved_probe;
-        self.depth = saved_depth;
+        self.restore_depth(saved_depth);
         let exhausted = self.probe_exhausted;
         self.probe_exhausted = saved_exhausted;
         match res {

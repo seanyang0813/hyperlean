@@ -188,34 +188,92 @@ impl Kernel {
             .push_val(ValRec::pack(ValKind::Var, META_OPEN, depth, ty, 0, 0))
     }
 
-    /// Canonical binder local at `(self.depth, dom)`, exact-interned with a 256-slot fast history!
+    #[inline(always)]
+    pub fn mk_let_var(&mut self, depth: u32, ty: ValId, let_val: ValId) -> ValId {
+        let flags = if let_val != 0 {
+            META_OPEN | crate::value::META_LET_VAR
+        } else {
+            META_OPEN
+        };
+        self.store
+            .push_val(ValRec::pack(ValKind::Var, flags, depth, ty, let_val, 0))
+    }
+
+    /// Count how many active enclosing binders share canonical key `pack_u64(dom, let_val_opt)`.
+    #[inline(always)]
+    fn same_key_local_depth(&self, target: u64) -> u32 {
+        let mut c = 0u32;
+        for &k in &self.binder_keys {
+            c += (k == target) as u32;
+        }
+        c
+    }
+
+    /// Canonical binder local at `(dom, 0, same_key_local_depth)` — does NOT push onto `binder_keys`.
     #[inline(always)]
     pub fn binder_local(&mut self, dom: ValId) -> ValId {
-        let depth = self.depth;
-        if (depth as usize) < 256 {
-            let last = unsafe { *self.tables.local_history.get_unchecked(depth as usize) };
+        self.binder_local_with_let(dom, 0)
+    }
+
+    /// Canonical binder local at `(dom, let_val_opt, same_key_local_depth)`, exact-interned so
+    /// `infer_type`, `whnf`, and `is_def_eq` hit across declarations regardless of outer depth.
+    #[inline(always)]
+    pub fn binder_local_with_let(&mut self, dom: ValId, let_val: ValId) -> ValId {
+        let key = pack_u64(dom, let_val);
+        let same_depth = if self.binder_keys.is_empty() {
+            0
+        } else {
+            self.same_key_local_depth(key)
+        };
+        if let_val == 0 && same_depth == 0 {
+            let slot = (dom as usize) & 255;
+            let last = unsafe { *self.tables.local_history.get_unchecked(slot) };
             if (last >> 32) as ValId == dom {
                 return last as ValId;
             }
         }
-        self.binder_local_slow(depth, dom)
+        self.binder_local_slow(dom, let_val, same_depth)
+    }
+
+    /// Enter a binder scope with canonical local `(dom, 0, same_key_local_depth)` and advance depth.
+    #[inline(always)]
+    pub fn enter_binder_local(&mut self, dom: ValId) -> ValId {
+        let x = self.binder_local_with_let(dom, 0);
+        self.binder_keys.push(pack_u64(dom, 0));
+        self.depth += 1;
+        x
+    }
+
+    /// Enter an unused binder scope (`VAL_UNUSED`) keeping `binder_keys.len() == self.depth`.
+    #[inline(always)]
+    pub fn enter_unused_binder(&mut self) {
+        self.binder_keys.push(0);
+        self.depth += 1;
+    }
+
+    /// Restore binder depth and truncate `binder_keys` in lockstep.
+    #[inline(always)]
+    pub fn restore_depth(&mut self, saved_depth: u32) {
+        self.depth = saved_depth;
+        self.binder_keys.truncate(saved_depth as usize);
     }
 
     #[inline(never)]
-    fn binder_local_slow(&mut self, depth: u32, dom: ValId) -> ValId {
-        let key = pack_u64(depth, dom);
-        let h = mix_key(key);
-        let v = match self.tables.binder_locals.get_or_slot(key, h) {
-            Ok(known) => known as ValId,
-            Err(slot) => {
-                let v = self.mk_var(depth, dom);
-                self.tables.binder_locals.put_at(slot, key, h, v as u64);
-                v
-            }
+    fn binder_local_slow(&mut self, dom: ValId, let_val: ValId, same_depth: u32) -> ValId {
+        let k0 = pack_u64(dom, let_val);
+        let h = mix_key96(k0, same_depth);
+        let known = self.tables.binder_locals.get(k0, same_depth, h);
+        let v = if known != VAL_NONE {
+            known
+        } else {
+            let v = self.mk_let_var(same_depth, dom, let_val);
+            self.tables.binder_locals.put(k0, same_depth, h, v);
+            v
         };
-        if (depth as usize) < 256 {
+        if let_val == 0 && same_depth == 0 {
+            let slot = (dom as usize) & 255;
             unsafe {
-                *self.tables.local_history.get_unchecked_mut(depth as usize) = pack_u64(dom, v);
+                *self.tables.local_history.get_unchecked_mut(slot) = pack_u64(dom, v);
             }
         }
         v

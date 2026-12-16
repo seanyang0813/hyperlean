@@ -6,6 +6,10 @@ use crate::value::{EnvId, ValId, ValKind, ValRec, ENV_EMPTY, VAL_NONE};
 
 const SAME_FUEL: u32 = 512;
 const PAST_CAP: usize = 4;
+/// Positive `def_eq` verdict sentinel (monotonically valid across declarations within `env_epoch`).
+/// Negative `def_eq` verdicts store `self.decl_epoch as u64` (`1..=u32::MAX`) so they expire in
+/// O(1) at every declaration boundary without zeroing the hash table.
+const VERDICT_POS: u64 = u64::MAX;
 
 impl Kernel {
     /// Full definitional equality check (`def_eq`), memoized in `tables.verdicts`.
@@ -18,7 +22,12 @@ impl Kernel {
         let h = mix_key(key);
         let known = self.tables.verdicts.get(key, h);
         if known != 0 {
-            return Ok(known == 2);
+            if known == VERDICT_POS {
+                return Ok(true);
+            }
+            if known == self.decl_epoch as u64 {
+                return Ok(false);
+            }
         }
         self.def_eq_slow(t, s, key, h)
     }
@@ -41,13 +50,13 @@ impl Kernel {
         self.same_fuel = SAME_FUEL;
         if self.same_conv(t, s) {
             if !self.nomemo {
-                self.tables.verdicts.put(key, h, 2);
+                self.tables.verdicts.put(key, h, VERDICT_POS);
             }
             return Ok(true);
         }
         if self.cached_whnf_equal(t, s) {
             if !self.nomemo {
-                self.tables.verdicts.put(key, h, 2);
+                self.tables.verdicts.put(key, h, VERDICT_POS);
             }
             return Ok(true);
         }
@@ -59,8 +68,10 @@ impl Kernel {
                 || (sk == ValKind::Binder && !self.rec(s).is_pi());
             // Do not cache negative verdicts on lambdas (their domains might not have been checked)
             // and never cache negative verdicts while deriving.
-            if r || (!self.deriving && !is_lam) {
-                self.tables.verdicts.put(key, h, if r { 2 } else { 1 });
+            if r {
+                self.tables.verdicts.put(key, h, VERDICT_POS);
+            } else if !self.deriving && !is_lam {
+                self.tables.verdicts.put(key, h, self.decl_epoch as u64);
             }
         }
         Ok(r)
@@ -123,7 +134,7 @@ impl Kernel {
         }
         let key = ordered_pair(a, b);
         let h = mix_key(key);
-        if self.tables.verdicts.get(key, h) == 2 {
+        if self.tables.verdicts.get(key, h) == VERDICT_POS {
             self.same_fuel -= 1;
             return true;
         }
@@ -161,7 +172,9 @@ impl Kernel {
                     && self.same_env(ra.c, rb.c)
             }
             ValKind::Delayed => ra.a == rb.a && ra.d() == rb.d() && self.same_env(ra.c, rb.c),
-            ValKind::Var => ra.a == rb.a && ra.has_let_val() == rb.has_let_val() && ra.c == rb.c,
+            ValKind::Var => {
+                ra.a == rb.a && ra.b == rb.b && ra.has_let_val() == rb.has_let_val() && ra.c == rb.c
+            }
             ValKind::Unused => true,
         }
     }
@@ -276,12 +289,11 @@ impl Kernel {
             return Ok(true);
         }
         let saved_depth = self.depth;
-        let x = self.binder_local(rt.b);
-        self.depth = saved_depth + 1;
+        let x = self.enter_binder_local(rt.b);
         let bt = self.enter_binder(t, x);
         let bs = bt.and_then(|tv| Ok((tv, self.enter_binder(s, x)?)));
         let res = bs.and_then(|(tv, sv)| self.def_eq(tv, sv));
-        self.depth = saved_depth;
+        self.restore_depth(saved_depth);
         res
     }
 
@@ -293,14 +305,13 @@ impl Kernel {
         }
         let dom = self.binder_dom(t)?;
         let saved_depth = self.depth;
-        let x = self.binder_local(dom);
-        self.depth = saved_depth + 1;
+        let x = self.enter_binder_local(dom);
         let res = (|| {
             let tv = self.enter_binder(t, x)?;
             let sv = self.enter_binder(s, x)?;
             self.def_eq(tv, sv)
         })();
-        self.depth = saved_depth;
+        self.restore_depth(saved_depth);
         res
     }
 
@@ -647,12 +658,12 @@ impl Kernel {
     fn probe_same_head(&mut self, a: ValId, b: ValId, height: u32) -> KResult<bool> {
         let key = ordered_pair(a, b);
         let h = mix_key(key);
-        if !self.projection_retry && self.tables.failures.get(key, h) != 0 {
+        if !self.projection_retry && self.tables.failures.get(key, h) == self.decl_epoch as u64 {
             return Ok(false);
         }
         if self.has_distinct_canonical_arg(a, b) {
             if !self.nomemo {
-                self.tables.failures.put(key, h, 1);
+                self.tables.failures.put(key, h, self.decl_epoch as u64);
             }
             return Ok(false);
         }
@@ -669,7 +680,7 @@ impl Kernel {
         };
         let r = self.bounded_args_probe(a, b, budget)?;
         if r == 0 && !self.nomemo {
-            self.tables.failures.put(key, h, 1);
+            self.tables.failures.put(key, h, self.decl_epoch as u64);
         }
         Ok(r == 1)
     }
@@ -694,7 +705,7 @@ impl Kernel {
         let spent = budget - self.fuel;
         self.fuel = outer_fuel - spent;
         self.probe_fuel = saved_probe;
-        self.depth = saved_depth;
+        self.restore_depth(saved_depth);
         let exh = self.probe_exhausted;
         self.probe_exhausted = saved_exh;
         match res {
@@ -856,7 +867,7 @@ impl Kernel {
                 }
             }
             (ValKind::Var, ValKind::Var) => {
-                if ra.a == rb.a && !ra.has_let_val() && !rb.has_let_val() {
+                if ra.a == rb.a && ra.b == rb.b && !ra.has_let_val() && !rb.has_let_val() {
                     return Ok(true);
                 }
             }
@@ -891,7 +902,10 @@ impl Kernel {
             (ValKind::Const, ValKind::Const) => {
                 Ok(ra.a == rb.a && self.levels.lists_eq(ra.b, rb.b))
             }
-            (ValKind::Var, ValKind::Var) => Ok(ra.a == rb.a),
+            (ValKind::Var, ValKind::Var) => Ok(ra.a == rb.a
+                && ra.b == rb.b
+                && ra.has_let_val() == rb.has_let_val()
+                && ra.c == rb.c),
             (ValKind::Proj, ValKind::Proj) => {
                 Ok(ra.a == rb.a && ra.d() == rb.d() && self.def_eq(ra.b, rb.b)?)
             }
@@ -902,14 +916,13 @@ impl Kernel {
     fn def_eq_eta_lam(&mut self, lam: ValId, other: ValId) -> KResult<bool> {
         let dom = self.binder_dom(lam)?;
         let saved_depth = self.depth;
-        let x = self.binder_local(dom);
-        self.depth = saved_depth + 1;
+        let x = self.enter_binder_local(dom);
         let res = (|| {
             let lv = self.enter_binder(lam, x)?;
             let ov = self.apply1(other, x)?;
             self.def_eq(lv, ov)
         })();
-        self.depth = saved_depth;
+        self.restore_depth(saved_depth);
         res
     }
 

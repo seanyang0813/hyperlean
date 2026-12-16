@@ -295,6 +295,90 @@ impl DeriveTable {
     }
 }
 
+/// Compact stored-hash open-addressing content interner for canonical `ExprId` slabs
+/// (used only in Incremental mode; `None` in Cold Batch mode for zero Arena overhead).
+pub struct ExprInterner {
+    slots: Vec<crate::tables::SpineSlot>,
+    mask: usize,
+    count: usize,
+}
+
+impl ExprInterner {
+    pub fn new(cap: usize) -> Self {
+        let cap = cap.next_power_of_two().max(1 << 12);
+        Self {
+            slots: crate::tables::alloc_zeroed_vec(cap),
+            mask: cap - 1,
+            count: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn hash_node(n: &Node) -> u32 {
+        let mut h = ((n.tag as u64) << 32) ^ (n.a as u64);
+        h = (h ^ ((n.b as u64).wrapping_mul(0x9e3779b97f4a7c15))).wrapping_mul(0x517cc1b727220a95);
+        h = (h ^ ((n.c as u64).wrapping_mul(0xbf58476d1ce4e5b9))).wrapping_mul(0x94d049bb133111eb);
+        (h ^ (h >> 32)) as u32
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = self.slots.len() * 2;
+        let mask = new_cap - 1;
+        let mut next: Vec<crate::tables::SpineSlot> = crate::tables::alloc_zeroed_vec(new_cap);
+        for &s in &self.slots {
+            if s.val == 0 {
+                continue;
+            }
+            let mut idx = (s.tag as usize) & mask;
+            while next[idx].val != 0 {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = s;
+        }
+        self.slots = next;
+        self.mask = mask;
+    }
+
+    /// Look up `(tag, a, b, c)` in `nodes`; returns `Ok(existing_id)` on hit or
+    /// `Err((slot_idx, tag_hash))` on miss so caller inserts without a second probe.
+    #[inline]
+    pub fn find(&mut self, nodes: &[Node], n: &Node) -> Result<u32, (usize, u32)> {
+        if (self.count + 1) * 3 >= self.slots.len() * 2 {
+            self.grow();
+        }
+        let tag = Self::hash_node(n);
+        let mask = self.mask;
+        let mut idx = (tag as usize) & mask;
+        loop {
+            let s = unsafe { *self.slots.get_unchecked(idx) };
+            if s.val == 0 {
+                return Err((idx, tag));
+            }
+            if s.tag == tag {
+                let existing = unsafe { *nodes.get_unchecked(s.val as usize) };
+                if existing.tag == n.tag
+                    && existing.a == n.a
+                    && existing.b == n.b
+                    && existing.c == n.c
+                {
+                    return Ok(s.val);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    pub fn insert_at(&mut self, idx: usize, tag: u32, id: u32) {
+        unsafe {
+            *self.slots.get_unchecked_mut(idx) = crate::tables::SpineSlot { tag, val: id };
+        }
+        self.count += 1;
+    }
+}
+
 /// Immutable-after-parse AST & declaration environment shared read-only across parallel workers.
 pub struct SharedEnv {
     pub names: NamePool,
@@ -304,6 +388,10 @@ pub struct SharedEnv {
     pub fact_masks: Vec<u64>,
     pub deep_supports: HashMap<u32, u32>, // only populated for rare nodes with support >= 255
     pub literals: Vec<String>,            // 1-based (index 0 dummy)
+
+    // Optional content-addressed interners (`None` in Cold Batch Core -> zero Arena overhead!)
+    pub expr_intern: Option<ExprInterner>,
+    pub lit_intern: Option<HashMap<String, u32>>,
 
     // Environment declarations (flat NameTable indexed by NamePool ID)
     pub decls: NameTable<Declaration>,
@@ -347,6 +435,8 @@ impl SharedEnv {
             fact_masks,
             deep_supports: HashMap::new(),
             literals,
+            expr_intern: None,
+            lit_intern: None,
             decls: NameTable::new(),
             head_class: Vec::with_capacity(4096),
             recursors: NameTable::new(),
@@ -372,6 +462,47 @@ impl SharedEnv {
             dec_is_false: 0,
         }
     }
+
+    pub fn new_content_addressed() -> Self {
+        let mut sh = Self::new();
+        sh.expr_intern = Some(ExprInterner::new(1 << 14));
+        sh.lit_intern = Some(HashMap::with_capacity(256));
+        sh
+    }
+
+    /// Clear all declaration registrations and certified primitive handles while preserving
+    /// immutable content-addressed `NamePool`, `Expr` slab, `LitPool`, and interners.
+    pub fn clear_declarations(&mut self) {
+        self.decls.clear();
+        self.head_class.clear();
+        self.recursors.clear();
+        self.structures.clear();
+        self.constructors.clear();
+        self.families.clear();
+        self.unsafe_names.clear();
+        self.nat_ty = 0;
+        self.nat_seq = u32::MAX;
+        self.nat_zero = 0;
+        self.nat_succ = 0;
+        self.bool_ty = 0;
+        self.bool_false = 0;
+        self.bool_true = 0;
+        self.quot_ty = 0;
+        self.quot_mk = 0;
+        self.quot_lift = 0;
+        self.quot_ind = 0;
+        self.native_nat_ops.clear();
+        self.ite_const = 0;
+        self.ite_seq = u32::MAX;
+        self.dec_is_true = 0;
+        self.dec_is_false = 0;
+    }
+}
+
+impl Default for SharedEnv {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Central Lean 4 kernel state (also serves as an isolated worker when checking in parallel).
@@ -385,6 +516,7 @@ pub struct Kernel {
     pub level_ids: DenseIdMap,
     pub exp_levels: Vec<u32>, // export index -> LevelStore ID (index 0 = LEVEL_ZERO = 0)
     pub term_ids: DenseIdMap,
+    pub exp_terms: Vec<u32>, // populated only in content-addressed Incremental mode (empty in Cold Batch!)
 
     pub nat_lit_cache: Vec<Option<CachedNat>>,
     pub string_ops: Option<[u32; 6]>, // [String, Char, List.nil, List.cons, Char.ofNat, String.ofList]
@@ -402,6 +534,9 @@ pub struct Kernel {
     pub val_stack: Vec<ValId>,
     pub expr_stack: Vec<u32>,
     pub succ_stack: Vec<ValId>,
+    /// Canonical binder key stack `pack_u64(dom, let_val_opt)` in lockstep with `self.depth`.
+    /// Enables canonical `(type_id, let_val_opt_id, same_key_local_depth)` local identity.
+    pub binder_keys: Vec<u64>,
 
     // Current declaration parameters & state
     pub cur_params_id: u32,
@@ -414,6 +549,8 @@ pub struct Kernel {
     pub pending_params: Vec<u32>,
 
     pub depth: u32,
+    pub env_epoch: u32,
+    pub decl_epoch: u32,
     pub fuel: i64,
     pub probe_fuel: i64, // < 0 when not inside a bounded probe
     pub probe_exhausted: bool,
@@ -449,6 +586,16 @@ impl Deref for Kernel {
 
 impl Kernel {
     pub fn new(threads: usize) -> Self {
+        Self::with_shared(Arc::new(SharedEnv::new()), threads)
+    }
+
+    /// Create a kernel with content-addressed `Expr` & literal interning enabled
+    /// (used by the Persistent Incremental Layer outside the TCB).
+    pub fn new_content_addressed(threads: usize) -> Self {
+        Self::with_shared(Arc::new(SharedEnv::new_content_addressed()), threads)
+    }
+
+    fn with_shared(shared: Arc<SharedEnv>, threads: usize) -> Self {
         let mut name_ids = DenseIdMap::new();
         name_ids.register(0, 0);
         let mut level_ids = DenseIdMap::new();
@@ -457,13 +604,14 @@ impl Kernel {
         nat_lit_cache.push(None);
 
         Self {
-            shared: Arc::new(SharedEnv::new()),
+            shared,
             levels: LevelStore::new(),
             name_ids,
             exp_names: vec![0],
             level_ids,
             exp_levels: vec![LEVEL_ZERO],
             term_ids: DenseIdMap::new(),
+            exp_terms: Vec::new(),
             nat_lit_cache,
             string_ops: None,
             deferred_decline: None,
@@ -474,6 +622,7 @@ impl Kernel {
             val_stack: Vec::with_capacity(1024),
             expr_stack: Vec::with_capacity(1024),
             succ_stack: Vec::with_capacity(256),
+            binder_keys: Vec::with_capacity(64),
             cur_params_id: 0,
             cur_params: Vec::new(),
             cur_seq: u32::MAX,
@@ -483,6 +632,8 @@ impl Kernel {
             pending_decls: Vec::new(),
             pending_params: Vec::new(),
             depth: 0,
+            env_epoch: 1,
+            decl_epoch: 1,
             fuel: ALPHA_ADAPTIVE_STEPS,
             probe_fuel: -1,
             probe_exhausted: false,
@@ -505,6 +656,21 @@ impl Kernel {
         }
     }
 
+    /// Reset per-export integer ID maps for a fresh `ReloadDiff` stream while preserving
+    /// immutable content-addressed `NamePool`, `LevelStore`, `ExprInterner`, and `LitPool` slabs.
+    pub fn reset_export_maps(&mut self) {
+        self.name_ids = DenseIdMap::new();
+        self.name_ids.register(0, 0);
+        self.exp_names.clear();
+        self.exp_names.push(0);
+        self.level_ids = DenseIdMap::new();
+        self.level_ids.register(0, 0);
+        self.exp_levels.clear();
+        self.exp_levels.push(LEVEL_ZERO);
+        self.term_ids = DenseIdMap::new();
+        self.exp_terms.clear();
+    }
+
     /// Create an isolated Phase-2 verification worker sharing the read-only `SharedEnv`.
     pub fn spawn_worker(shared: Arc<SharedEnv>, levels: LevelStore, size_hint: usize) -> Self {
         let lit_len = shared.literals.len();
@@ -516,6 +682,7 @@ impl Kernel {
             level_ids: DenseIdMap::new(),
             exp_levels: Vec::new(),
             term_ids: DenseIdMap::new(),
+            exp_terms: Vec::new(),
             nat_lit_cache: vec![None; lit_len],
             string_ops: None,
             deferred_decline: None,
@@ -526,6 +693,7 @@ impl Kernel {
             val_stack: Vec::with_capacity(1024),
             expr_stack: Vec::with_capacity(1024),
             succ_stack: Vec::with_capacity(256),
+            binder_keys: Vec::with_capacity(64),
             cur_params_id: 0,
             cur_params: Vec::new(),
             cur_seq: u32::MAX,
@@ -535,6 +703,8 @@ impl Kernel {
             pending_decls: Vec::new(),
             pending_params: Vec::new(),
             depth: 0,
+            env_epoch: 1,
+            decl_epoch: 1,
             fuel: ALPHA_ADAPTIVE_STEPS,
             probe_fuel: -1,
             probe_exhausted: false,
@@ -700,8 +870,47 @@ impl Kernel {
     #[inline(always)]
     pub fn lookup_exp_term(&self, raw: u32) -> KResult<u32> {
         match self.term_ids.lookup(raw) {
-            Some(idx) => Ok(idx + 1), // 1-based NodeId
+            Some(idx) => {
+                if self.exp_terms.is_empty() {
+                    Ok(idx + 1) // 1-based NodeId (Cold Batch zero-overhead path)
+                } else {
+                    Ok(unsafe { *self.exp_terms.get_unchecked(idx as usize) })
+                }
+            }
             None => Err(Verdict::reject(format!("unknown expr export ID {raw}"))),
+        }
+    }
+
+    /// Intern a `NatLit` or `StrLit` payload (deduplicated when `lit_intern` is enabled).
+    #[inline]
+    pub fn intern_literal(&mut self, s: String) -> u32 {
+        if self.lit_intern.is_some() {
+            return self.intern_literal_dedup(s);
+        }
+        let idx = self.literals.len() as u32;
+        self.shared_mut().literals.push(s);
+        self.nat_lit_cache.push(None);
+        idx
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn intern_literal_dedup(&mut self, s: String) -> u32 {
+        let sh = self.shared_mut();
+        if let Some(map) = sh.lit_intern.as_mut() {
+            if let Some(&id) = map.get(&s) {
+                return id;
+            }
+            let idx = sh.literals.len() as u32;
+            map.insert(s.clone(), idx);
+            sh.literals.push(s);
+            self.nat_lit_cache.push(None);
+            idx
+        } else {
+            let idx = sh.literals.len() as u32;
+            sh.literals.push(s);
+            self.nat_lit_cache.push(None);
+            idx
         }
     }
 
@@ -776,6 +985,49 @@ impl Kernel {
         sh.fact_masks.reserve(new_cap - len);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn register_interned_node(
+        &mut self,
+        raw: u32,
+        node: Node,
+        mask: u64,
+        deep_sup: u32,
+    ) -> KResult<()> {
+        let exp_idx = self.exp_terms.len() as u32;
+        if !self.term_ids.register(raw, exp_idx) {
+            return Err(Verdict::reject(format!("duplicate expr export ID {raw}")));
+        }
+        let sh = self.shared_mut();
+        let interner = sh.expr_intern.as_mut().expect("expr_intern active");
+        let canon_id = match interner.find(&sh.nodes, &node) {
+            Ok(existing) => existing,
+            Err((slot, tag)) => {
+                let len = sh.nodes.len();
+                if len == sh.nodes.capacity() || len == sh.fact_masks.capacity() {
+                    Self::grow_node_pair(sh);
+                }
+                unsafe {
+                    *sh.nodes.as_mut_ptr().add(len) = node;
+                    sh.nodes.set_len(len + 1);
+                    *sh.fact_masks.as_mut_ptr().add(len) = mask;
+                    sh.fact_masks.set_len(len + 1);
+                }
+                let id = len as u32;
+                sh.expr_intern
+                    .as_mut()
+                    .expect("expr_intern active")
+                    .insert_at(slot, tag, id);
+                if node.support_sat == u8::MAX {
+                    sh.deep_supports.insert(id, deep_sup);
+                }
+                id
+            }
+        };
+        self.exp_terms.push(canon_id);
+        Ok(())
+    }
+
     /// Add an App node directly (hottest path during NDJSON import!).
     #[inline(always)]
     pub fn add_app_node(&mut self, raw: u32, fn_id: u32, arg_id: u32) -> KResult<()> {
@@ -820,6 +1072,14 @@ impl Kernel {
             b: arg_id,
             c: bound,
         };
+        if self.expr_intern.is_some() {
+            let deep = if support_sat == u8::MAX {
+                self.fact_support(fn_id).max(self.fact_support(arg_id))
+            } else {
+                0
+            };
+            return self.register_interned_node(raw, node, mask, deep);
+        }
         let idx = (self.nodes.len() - 1) as u32;
         if !self.term_ids.register(raw, idx) {
             return Err(Verdict::reject(format!("duplicate expr export ID {raw}")));
@@ -879,6 +1139,9 @@ impl Kernel {
         };
         node.flags |= facts.to_flags();
         node.support_sat = facts.support.min(u8::MAX as u32) as u8;
+        if self.expr_intern.is_some() {
+            return self.register_interned_node(raw, node, facts.mask, facts.support);
+        }
         let idx = (self.nodes.len() - 1) as u32;
         if !self.term_ids.register(raw, idx) {
             return Err(Verdict::reject(format!("duplicate expr export ID {raw}")));
@@ -930,6 +1193,30 @@ impl Kernel {
         self.derive.clear();
     }
 
+    /// Advance per-declaration negative `is_def_eq` epoch in O(1) without zeroing hash tables.
+    #[inline(always)]
+    pub fn advance_decl_epoch(&mut self) {
+        let next = self.decl_epoch.wrapping_add(1);
+        if next == 0 {
+            self.tables.verdicts.clear();
+            self.tables.failures.clear();
+            self.decl_epoch = 1;
+        } else {
+            self.decl_epoch = next;
+        }
+    }
+
+    /// Bump `env_epoch` and completely flush all ephemeral `Whnf`/`DefEq`/`Type`/`Derive` caches
+    /// (called by the Incremental Layer whenever any `Def`, `Inductive`, `Quot`, or signature changes).
+    pub fn flush_ephemeral_caches(&mut self) {
+        self.env_epoch = self.env_epoch.wrapping_add(1).max(1);
+        self.decl_epoch = 1;
+        self.reset_durable_values();
+        self.string_ops = None;
+        self.typeformers.clear();
+        self.dep_windows.clear();
+    }
+
     /// Execute closure inside isolated scratch store & tables (for inductive/quotient checking).
     pub fn with_scratch<R>(&mut self, f: impl FnOnce(&mut Self) -> KResult<R>) -> KResult<R> {
         std::mem::swap(&mut self.store, &mut self.scratch_store);
@@ -946,6 +1233,34 @@ impl Kernel {
         std::mem::swap(&mut self.store, &mut self.scratch_store);
         std::mem::swap(&mut self.tables, &mut self.scratch_tables);
         res
+    }
+
+    pub fn format_stats(&self) -> String {
+        format!(
+            "stats: decls={} threads={} nodes={} vals={} envs={} args={} bignats={} spines={}/{} evals={}/{} checked={}/{} verdicts={}/{} closures={}/{} alpha_n={} alpha_r={} derived={} fires={} vstack_cap={}",
+            self.decl_count,
+            self.threads,
+            self.nodes.len(),
+            self.store.recs.len(),
+            self.store.envs.len(),
+            self.store.args.len(),
+            self.store.bignats.len(),
+            self.tables.spines.count,
+            self.tables.spines.slots.len(),
+            self.tables.evals.count,
+            self.tables.evals.entries.len(),
+            self.tables.checked.count,
+            self.tables.checked.entries.len(),
+            self.tables.verdicts.count,
+            self.tables.verdicts.entries.len(),
+            self.tables.closures.count,
+            self.tables.closures.slots.len(),
+            self.alpha.nodes_len(),
+            self.alpha.results_len(),
+            self.derive.num_derived,
+            self.derive.fires,
+            self.val_stack.capacity(),
+        )
     }
 }
 
