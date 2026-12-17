@@ -32,7 +32,6 @@ pub fn mix_key96(a: u64, b: u32) -> u64 {
 }
 
 /// Direct-mapped 16-byte cache slot (`u64 -> u64`, `val == 0` means empty).
-/// Zero probing: 1 single memory load on hit or miss!
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct ScopeSlot {
@@ -187,10 +186,25 @@ impl Memo96 {
         }
         let want = (self.count * 4).next_power_of_two().max(self.base_cap);
         if want < self.entries.len() {
+            self.entries = Vec::new();
             self.entries = alloc_zeroed_vec(want);
             self.mask = want - 1;
             self.count = 0;
         } else {
+            self.entries.fill(Entry96::default());
+            self.count = 0;
+        }
+    }
+
+    #[inline]
+    pub fn recycle_capped(&mut self, max_cap: usize) {
+        let cap = max_cap.max(self.base_cap);
+        if self.entries.len() > cap {
+            self.entries = Vec::new();
+            self.entries = alloc_zeroed_vec(cap);
+            self.mask = cap - 1;
+            self.count = 0;
+        } else if self.count > 0 {
             self.entries.fill(Entry96::default());
             self.count = 0;
         }
@@ -317,10 +331,25 @@ impl Memo64 {
         }
         let want = (self.count * 4).next_power_of_two().max(self.base_cap);
         if want < self.entries.len() {
+            self.entries = Vec::new();
             self.entries = alloc_zeroed_vec(want);
             self.mask = want - 1;
             self.count = 0;
         } else {
+            self.entries.fill(ScopeSlot::default());
+            self.count = 0;
+        }
+    }
+
+    #[inline]
+    pub fn recycle_capped(&mut self, max_cap: usize) {
+        let cap = max_cap.max(self.base_cap);
+        if self.entries.len() > cap {
+            self.entries = Vec::new();
+            self.entries = alloc_zeroed_vec(cap);
+            self.mask = cap - 1;
+            self.count = 0;
+        } else if self.count > 0 {
             self.entries.fill(ScopeSlot::default());
             self.count = 0;
         }
@@ -490,10 +519,25 @@ impl SpineTable {
         }
         let want = (self.count * 4).next_power_of_two().max(self.base_cap);
         if want < self.slots.len() {
+            self.slots = Vec::new();
             self.slots = alloc_zeroed_vec(want);
             self.mask = want - 1;
             self.count = 0;
         } else {
+            self.slots.fill(SpineSlot::default());
+            self.count = 0;
+        }
+    }
+
+    #[inline]
+    pub fn recycle_capped(&mut self, max_cap: usize) {
+        let cap = max_cap.max(self.base_cap);
+        if self.slots.len() > cap {
+            self.slots = Vec::new();
+            self.slots = alloc_zeroed_vec(cap);
+            self.mask = cap - 1;
+            self.count = 0;
+        } else if self.count > 0 {
             self.slots.fill(SpineSlot::default());
             self.count = 0;
         }

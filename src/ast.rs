@@ -126,9 +126,9 @@ pub struct ComputationRule {
     pub rhs: u32, // NodeId
     pub ctor_params: u32,
     pub minor: u32,
-    /// When each recursive call simply recurses on a direct field at same params & motive,
-    /// store the 0-based field indices for direct minor application (fast path).
-    pub direct_rec_fields: Option<Vec<u32>>,
+    /// When each recursive call simply recurses on a direct field at same params & motives,
+    /// store `(0-based field_idx, target_rec_name)` pairs for direct minor application (fast path).
+    pub direct_rec_fields: Option<Vec<(u32, u32)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -221,6 +221,65 @@ impl<T> NameTable<T> {
     }
 }
 
+/// Compact sparse lookup table indexed by dense NameId (`u32`), storing only 4 bytes (`u32`) per
+/// NameId (`0` = empty, `idx + 1` into dense `items: Vec<T>`). Eliminates ~100 MiB of sparse `None`
+/// padding for `RecInfo`/`StructInfo`/`CtorMeta`/`FamilyMeta` on large files like `big-proof`.
+pub struct IndexedNameTable<T> {
+    indices: Vec<u32>,
+    items: Vec<T>,
+}
+
+impl<T> IndexedNameTable<T> {
+    pub fn new() -> Self {
+        Self {
+            indices: Vec::with_capacity(4096),
+            items: Vec::with_capacity(256),
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, id: u32) -> Option<&T> {
+        let i = id as usize;
+        if i < self.indices.len() {
+            let slot = unsafe { *self.indices.get_unchecked(i) };
+            if slot != 0 {
+                return Some(unsafe { self.items.get_unchecked((slot - 1) as usize) });
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub fn contains(&self, id: u32) -> bool {
+        let i = id as usize;
+        i < self.indices.len() && unsafe { *self.indices.get_unchecked(i) } != 0
+    }
+
+    #[inline]
+    pub fn insert(&mut self, id: u32, val: T) {
+        let i = id as usize;
+        if i >= self.indices.len() {
+            let new_len = (i + 1).max(self.indices.len() * 2).max(64);
+            self.indices.resize(new_len, 0);
+        }
+        let cur = unsafe { *self.indices.get_unchecked(i) };
+        if cur != 0 {
+            self.items[(cur - 1) as usize] = val;
+        } else {
+            let idx = self.items.len() as u32 + 1;
+            self.items.push(val);
+            unsafe {
+                *self.indices.get_unchecked_mut(i) = idx;
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.indices.clear();
+        self.items.clear();
+    }
+}
+
 /// Dense-first ID mapping for export IDs (`in`, `il`, `ie`).
 /// Sequential IDs `0, 1, 2, ...` hit the `key < first_gap` fast path with ZERO HashMap lookups!
 #[derive(Clone)]
@@ -242,10 +301,17 @@ impl DenseIdMap {
         if raw < self.dense_len {
             return Some(raw);
         }
+        self.lookup_sparse(raw)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_sparse(&self, raw: u32) -> Option<u32> {
         if self.sparse.is_empty() {
-            return None;
+            None
+        } else {
+            self.sparse.get(&raw).copied()
         }
-        self.sparse.get(&raw).copied()
     }
 
     /// Register `raw` mapping to `internal_idx` (which equals `dense_len` when sequential).

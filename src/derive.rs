@@ -8,7 +8,7 @@ use crate::ast::{Declaration, TermTag};
 use crate::env::{
     pack_u64, DeriveBranch, DeriveNode, DeriveRule, Kernel, TemplateOp, HOT_NEVER, HOT_RULE_BASE,
 };
-use crate::error::KResult;
+use crate::error::FResult;
 use crate::tables::mix_key;
 use crate::value::{EnvId, ValId, ValKind, VAL_NONE};
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ const MAX_SPLITS: u32 = 4;
 const MAX_NODES: usize = 64;
 const TEMPLATE_NODES: usize = 256;
 const MAX_CTORS: usize = 8;
-const MAX_VREGS: usize = 256;
+const MAX_VREGS: usize = 255;
 const MAX_EREGS: usize = 128;
 
 #[derive(Clone, Copy)]
@@ -41,8 +41,8 @@ struct DSlot {
 struct CompileCtx {
     base_depth: u32,
     nslots: usize,
-    val_map: HashMap<ValId, u16>,
-    env_map: HashMap<EnvId, u16>,
+    val_map: HashMap<ValId, u8>,
+    env_map: HashMap<EnvId, u8>,
     nvregs: u16,
     neregs: u16,
 }
@@ -57,7 +57,7 @@ impl Kernel {
         levels: u32,
         v: ValId,
         decl: Declaration,
-    ) -> KResult<Option<ValId>> {
+    ) -> FResult<Option<ValId>> {
         let key = pack_u64(name, levels);
         let h = mix_key(key);
         let st = self.derive.hot.get(key, h);
@@ -81,7 +81,7 @@ impl Kernel {
         key: u64,
         h: u64,
         st: u64,
-    ) -> KResult<Option<ValId>> {
+    ) -> FResult<Option<ValId>> {
         if st == 0 {
             if self.native_nat_ops.contains(name) || self.node(decl.body).tag != TermTag::Lam {
                 self.derive.hot.put(key, h, HOT_NEVER);
@@ -108,7 +108,7 @@ impl Kernel {
         }
     }
 
-    fn fire_rule(&mut self, rule_idx: u32, v: ValId) -> KResult<Option<ValId>> {
+    fn fire_rule(&mut self, rule_idx: u32, v: ValId) -> FResult<Option<ValId>> {
         let rule = unsafe { *self.derive.rules.get_unchecked(rule_idx as usize) };
         let arity = rule.arity as usize;
         let nargs = self.app_nargs(v);
@@ -120,150 +120,248 @@ impl Kernel {
         let arg_start = self.rec(v).b as usize;
         env_slots[..arity].copy_from_slice(&self.store.args[arg_start..arg_start + arity]);
         let mut node_idx = rule.root;
-        let (direct, ops_start, ops_len, out_reg, nvregs, neregs) = loop {
-            match unsafe { *self.derive.nodes.get_unchecked(node_idx as usize) } {
-                DeriveNode::Leaf {
-                    direct,
-                    ops_start,
-                    ops_len,
-                    out_reg,
-                    nvregs,
-                    neregs,
-                } => break (direct, ops_start, ops_len, out_reg, nvregs, neregs),
-                DeriveNode::Split {
-                    slot,
-                    branch_start,
-                    branch_len,
-                } => {
-                    let raw_val = env_slots[slot as usize];
-                    let w = self.whnf(raw_val)?;
-                    let mut matched = None;
-                    let wk = self.val_kind(w);
-                    let b_start = branch_start as usize;
-                    let b_end = b_start + branch_len as usize;
-                    if wk == ValKind::Nat || wk == ValKind::BigNat {
-                        let is_zero = if wk == ValKind::Nat {
-                            self.rec(w).nat_u64() == 0
-                        } else {
-                            self.store.bignats.limbs(self.rec(w).a as usize).is_empty()
-                        };
-                        let want_ctor = if is_zero {
-                            self.nat_zero
-                        } else {
-                            self.nat_succ
-                        };
-                        for bi in b_start..b_end {
-                            let br = unsafe { *self.derive.branches.get_unchecked(bi) };
-                            if br.ctor == want_ctor {
-                                if !is_zero {
-                                    if slot_len >= env_slots.len() {
-                                        return Ok(None);
-                                    }
-                                    let pred = if wk == ValKind::Nat {
-                                        self.mk_nat(self.rec(w).nat_u64() - 1)
-                                    } else {
-                                        let bn = crate::bignat::BigNat::sub_u64_limbs(
-                                            self.store.bignats.limbs(self.rec(w).a as usize),
-                                            1,
-                                        );
-                                        self.mk_bignat(bn)
-                                    };
-                                    env_slots[slot_len] = pred;
-                                    slot_len += 1;
-                                }
-                                matched = Some(br.node);
-                                break;
-                            }
-                        }
-                    } else {
-                        let head = self.head_val(w);
-                        let hr = self.rec(head);
-                        if hr.kind() == ValKind::Const {
-                            let wn = self.app_nargs(w);
+        let mut did_tco = false;
+        let inst = 'tco: loop {
+            let (direct, ops_start, ops_len, out_reg, nvregs, neregs) = loop {
+                match unsafe { *self.derive.nodes.get_unchecked(node_idx as usize) } {
+                    DeriveNode::Leaf {
+                        direct,
+                        ops_start,
+                        ops_len,
+                        out_reg,
+                        nvregs,
+                        neregs,
+                    } => break (direct, ops_start, ops_len, out_reg, nvregs, neregs),
+                    DeriveNode::Split {
+                        slot,
+                        branch_start,
+                        branch_len,
+                    } => {
+                        let raw_val = env_slots[slot as usize];
+                        let w = self.whnf(raw_val)?;
+                        let mut matched = None;
+                        let wk = self.val_kind(w);
+                        let b_start = branch_start as usize;
+                        let b_end = b_start + branch_len as usize;
+                        if wk == ValKind::Nat || wk == ValKind::BigNat {
+                            let is_zero = if wk == ValKind::Nat {
+                                self.rec(w).nat_u64() == 0
+                            } else {
+                                self.store.bignats.limbs(self.rec(w).a as usize).is_empty()
+                            };
+                            let want_ctor = if is_zero {
+                                self.nat_zero
+                            } else {
+                                self.nat_succ
+                            };
                             for bi in b_start..b_end {
                                 let br = unsafe { *self.derive.branches.get_unchecked(bi) };
-                                if br.ctor == hr.a
-                                    && br.nargs as usize == wn
-                                    && self.levels.lists_eq(br.levels, hr.b)
-                                {
-                                    if slot_len + wn > env_slots.len() {
-                                        return Ok(None);
-                                    }
-                                    if wn > 0 {
-                                        let ws = self.rec(w).b as usize;
-                                        env_slots[slot_len..slot_len + wn]
-                                            .copy_from_slice(&self.store.args[ws..ws + wn]);
-                                        slot_len += wn;
+                                if br.ctor == want_ctor {
+                                    if !is_zero {
+                                        if slot_len >= env_slots.len() {
+                                            if !did_tco {
+                                                return Ok(None);
+                                            }
+                                            let vbase = self.val_stack.len();
+                                            self.val_stack.extend_from_slice(&env_slots[..arity]);
+                                            let cur = self.mk_app_from_stack(
+                                                rule.self_head,
+                                                vbase,
+                                                vbase + arity,
+                                            );
+                                            self.val_stack.truncate(vbase);
+                                            break 'tco cur?;
+                                        }
+                                        let pred = if wk == ValKind::Nat {
+                                            self.mk_nat(self.rec(w).nat_u64() - 1)
+                                        } else {
+                                            let bn = crate::bignat::BigNat::sub_u64_limbs(
+                                                self.store.bignats.limbs(self.rec(w).a as usize),
+                                                1,
+                                            );
+                                            self.mk_bignat(bn)
+                                        };
+                                        env_slots[slot_len] = pred;
+                                        slot_len += 1;
                                     }
                                     matched = Some(br.node);
                                     break;
                                 }
                             }
+                        } else {
+                            let head = self.head_val(w);
+                            let hr = self.rec(head);
+                            if hr.kind() == ValKind::Const {
+                                let wn = self.app_nargs(w);
+                                for bi in b_start..b_end {
+                                    let br = unsafe { *self.derive.branches.get_unchecked(bi) };
+                                    if br.ctor == hr.a
+                                        && br.nargs as usize == wn
+                                        && self.levels.lists_eq(br.levels, hr.b)
+                                    {
+                                        if slot_len + wn > env_slots.len() {
+                                            if !did_tco {
+                                                return Ok(None);
+                                            }
+                                            let vbase = self.val_stack.len();
+                                            self.val_stack.extend_from_slice(&env_slots[..arity]);
+                                            let cur = self.mk_app_from_stack(
+                                                rule.self_head,
+                                                vbase,
+                                                vbase + arity,
+                                            );
+                                            self.val_stack.truncate(vbase);
+                                            break 'tco cur?;
+                                        }
+                                        if wn > 0 {
+                                            let ws = self.rec(w).b as usize;
+                                            env_slots[slot_len..slot_len + wn]
+                                                .copy_from_slice(&self.store.args[ws..ws + wn]);
+                                            slot_len += wn;
+                                        }
+                                        matched = Some(br.node);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        match matched {
+                            Some(next) => node_idx = next,
+                            None => {
+                                if !did_tco {
+                                    return Ok(None);
+                                }
+                                let vbase = self.val_stack.len();
+                                self.val_stack.extend_from_slice(&env_slots[..arity]);
+                                let cur =
+                                    self.mk_app_from_stack(rule.self_head, vbase, vbase + arity);
+                                self.val_stack.truncate(vbase);
+                                break 'tco cur?;
+                            }
                         }
                     }
-                    match matched {
-                        Some(next) => node_idx = next,
-                        None => return Ok(None),
-                    }
+                }
+            };
+            if ops_len == 0 {
+                if direct != VAL_NONE {
+                    break 'tco direct;
+                } else if (out_reg & 0x8000) != 0 {
+                    break 'tco env_slots[(out_reg & 0x7fff) as usize];
+                } else if !did_tco {
+                    return Ok(None);
+                } else {
+                    let vbase = self.val_stack.len();
+                    self.val_stack.extend_from_slice(&env_slots[..arity]);
+                    let cur = self.mk_app_from_stack(rule.self_head, vbase, vbase + arity);
+                    self.val_stack.truncate(vbase);
+                    break 'tco cur?;
                 }
             }
-        };
-        let inst = if ops_len == 0 {
-            if direct != VAL_NONE {
-                direct
-            } else if (out_reg & 0x8000) != 0 {
-                env_slots[(out_reg & 0x7fff) as usize]
-            } else {
-                return Ok(None);
+            let ops_s = ops_start as usize;
+            let ops_l = ops_len as usize;
+            if let TemplateOp::ConstApp {
+                dst,
+                head,
+                args_start,
+                args_len,
+            } = unsafe { *self.derive.ops.get_unchecked(ops_s + ops_l - 1) }
+            {
+                if (dst as usize) == (out_reg as usize)
+                    && head == rule.self_head
+                    && (args_len as usize) == arity
+                {
+                    let mut next_slots = [0u32; MAX_ARITY];
+                    if nvregs <= 64 && neregs <= 32 {
+                        let mut vregs = [0u32; 64];
+                        let mut eregs = [0u32; 32];
+                        self.exec_template_prefix(
+                            ops_s,
+                            ops_l - 1,
+                            &env_slots[..slot_len],
+                            &mut vregs,
+                            &mut eregs,
+                        )?;
+                        let astart = args_start as usize;
+                        for (j, slot_dst) in next_slots[..arity].iter_mut().enumerate() {
+                            let r =
+                                unsafe { *self.derive.op_args.get_unchecked(astart + j) } as usize;
+                            *slot_dst = unsafe { *vregs.get_unchecked(r) };
+                        }
+                    } else {
+                        let mut vregs = [0u32; MAX_VREGS];
+                        let mut eregs = [0u32; MAX_EREGS];
+                        self.exec_template_prefix(
+                            ops_s,
+                            ops_l - 1,
+                            &env_slots[..slot_len],
+                            &mut vregs,
+                            &mut eregs,
+                        )?;
+                        let astart = args_start as usize;
+                        for (j, slot_dst) in next_slots[..arity].iter_mut().enumerate() {
+                            let r =
+                                unsafe { *self.derive.op_args.get_unchecked(astart + j) } as usize;
+                            *slot_dst = unsafe { *vregs.get_unchecked(r) };
+                        }
+                    }
+                    env_slots[..arity].copy_from_slice(&next_slots[..arity]);
+                    slot_len = arity;
+                    node_idx = rule.root;
+                    did_tco = true;
+                    self.derive.fires += 1;
+                    self.tick()?;
+                    continue 'tco;
+                }
             }
-        } else if nvregs <= 64 && neregs <= 32 {
-            let mut vregs = [0u32; 64];
-            let mut eregs = [0u32; 32];
-            self.exec_template(
-                ops_start as usize,
-                ops_len as usize,
-                out_reg as usize,
-                &env_slots[..slot_len],
-                &mut vregs,
-                &mut eregs,
-            )?
-        } else {
-            let mut vregs = [0u32; MAX_VREGS];
-            let mut eregs = [0u32; MAX_EREGS];
-            self.exec_template(
-                ops_start as usize,
-                ops_len as usize,
-                out_reg as usize,
-                &env_slots[..slot_len],
-                &mut vregs,
-                &mut eregs,
-            )?
+            if nvregs <= 64 && neregs <= 32 {
+                let mut vregs = [0u32; 64];
+                let mut eregs = [0u32; 32];
+                self.exec_template_prefix(
+                    ops_s,
+                    ops_l,
+                    &env_slots[..slot_len],
+                    &mut vregs,
+                    &mut eregs,
+                )?;
+                break 'tco unsafe { *vregs.get_unchecked(out_reg as usize) };
+            } else {
+                let mut vregs = [0u32; MAX_VREGS];
+                let mut eregs = [0u32; MAX_EREGS];
+                self.exec_template_prefix(
+                    ops_s,
+                    ops_l,
+                    &env_slots[..slot_len],
+                    &mut vregs,
+                    &mut eregs,
+                )?;
+                break 'tco unsafe { *vregs.get_unchecked(out_reg as usize) };
+            }
         };
         self.derive.fires += 1;
         if nargs == arity {
             Ok(Some(inst))
         } else {
             let vbase = self.val_stack.len();
+            let v_arg_start = self.rec(v).b as usize;
             self.val_stack
-                .extend_from_slice(&self.store.args[arg_start + arity..arg_start + nargs]);
+                .extend_from_slice(&self.store.args[v_arg_start + arity..v_arg_start + nargs]);
             let out = self.apply_from_stack(inst, vbase);
             self.val_stack.truncate(vbase);
             Ok(Some(out?))
         }
     }
 
-    /// Execute a compiled post-order DAG template sequentially with zero recursion,
+    /// Execute a compiled post-order DAG template prefix sequentially with zero recursion,
     /// zero memo hashing, and zero redundant environment traversals.
     #[inline(always)]
-    fn exec_template(
+    fn exec_template_prefix(
         &mut self,
         ops_start: usize,
         ops_len: usize,
-        out_reg: usize,
         slots: &[ValId],
         vregs: &mut [ValId],
         eregs: &mut [EnvId],
-    ) -> KResult<ValId> {
+    ) -> FResult<()> {
         let ops_end = ops_start + ops_len;
         for oi in ops_start..ops_end {
             let op = unsafe { *self.derive.ops.get_unchecked(oi) };
@@ -276,9 +374,9 @@ impl Kernel {
                 },
                 TemplateOp::ConstApp {
                     dst,
+                    args_len,
                     head,
                     args_start,
-                    args_len,
                 } => {
                     let vbase = self.val_stack.len();
                     let len = args_len as usize;
@@ -304,8 +402,8 @@ impl Kernel {
                 TemplateOp::Apply {
                     dst,
                     head_reg,
-                    args_start,
                     args_len,
+                    args_start,
                 } => {
                     let vbase = self.val_stack.len();
                     let len = args_len as usize;
@@ -331,9 +429,9 @@ impl Kernel {
                 }
                 TemplateOp::Proj {
                     dst,
+                    src_reg,
                     type_name,
                     field_idx,
-                    src_reg,
                 } => {
                     let src = unsafe { *vregs.get_unchecked(src_reg as usize) };
                     let res = self.mk_proj(type_name, field_idx, src)?;
@@ -344,9 +442,9 @@ impl Kernel {
                 TemplateOp::Binder {
                     dst,
                     flags,
-                    body,
                     dom_reg,
                     env_reg,
+                    body,
                     sub,
                 } => {
                     let dom = unsafe { *vregs.get_unchecked(dom_reg as usize) };
@@ -359,8 +457,8 @@ impl Kernel {
                 }
                 TemplateOp::Delayed {
                     dst,
-                    expr,
                     env_reg,
+                    expr,
                     sub,
                 } => {
                     let env = unsafe { *eregs.get_unchecked(env_reg as usize) };
@@ -386,7 +484,7 @@ impl Kernel {
                 }
             }
         }
-        Ok(unsafe { *vregs.get_unchecked(out_reg) })
+        Ok(())
     }
 
     fn compile_leaf(&mut self, root: ValId, base_depth: u32, nslots: usize) -> DeriveNode {
@@ -444,7 +542,7 @@ impl Kernel {
                     direct: VAL_NONE,
                     ops_start: ops_start as u32,
                     ops_len: ops_len as u16,
-                    out_reg,
+                    out_reg: out_reg as u16,
                     nvregs: ctx.nvregs,
                     neregs: ctx.neregs,
                 }
@@ -457,15 +555,15 @@ impl Kernel {
         }
     }
 
-    fn compile_val(&mut self, v: ValId, ctx: &mut CompileCtx) -> Option<u16> {
+    fn compile_val(&mut self, v: ValId, ctx: &mut CompileCtx) -> Option<u8> {
         if let Some(&reg) = ctx.val_map.get(&v) {
             return Some(reg);
         }
         if !self.val_is_open(v) {
-            let dst = ctx.nvregs;
-            if (dst as usize) >= MAX_VREGS {
+            if (ctx.nvregs as usize) >= MAX_VREGS {
                 return None;
             }
+            let dst = ctx.nvregs as u8;
             ctx.nvregs += 1;
             self.derive.ops.push(TemplateOp::Const { dst, val: v });
             ctx.val_map.insert(v, dst);
@@ -477,24 +575,24 @@ impl Kernel {
                 if !r.has_let_val() && r.a >= ctx.base_depth {
                     let idx = (r.a - ctx.base_depth) as usize;
                     if idx < ctx.nslots {
-                        let dst = ctx.nvregs;
-                        if (dst as usize) >= MAX_VREGS {
+                        if (ctx.nvregs as usize) >= MAX_VREGS {
                             return None;
                         }
+                        let dst = ctx.nvregs as u8;
                         ctx.nvregs += 1;
                         let op = TemplateOp::Slot {
                             dst,
-                            slot: idx as u16,
+                            slot: idx as u8,
                         };
                         self.derive.ops.push(op);
                         ctx.val_map.insert(v, dst);
                         return Some(dst);
                     }
                 }
-                let dst = ctx.nvregs;
-                if (dst as usize) >= MAX_VREGS {
+                if (ctx.nvregs as usize) >= MAX_VREGS {
                     return None;
                 }
+                let dst = ctx.nvregs as u8;
                 ctx.nvregs += 1;
                 self.derive.ops.push(TemplateOp::Const { dst, val: v });
                 ctx.val_map.insert(v, dst);
@@ -520,80 +618,80 @@ impl Kernel {
                     let a = self.store.args[start + i];
                     arg_regs.push(self.compile_val(a, ctx)?);
                 }
-                let dst = ctx.nvregs;
-                if (dst as usize) >= MAX_VREGS {
+                if (ctx.nvregs as usize) >= MAX_VREGS {
                     return None;
                 }
+                let dst = ctx.nvregs as u8;
                 ctx.nvregs += 1;
                 let args_start = self.derive.op_args.len() as u32;
                 self.derive.op_args.extend_from_slice(&arg_regs);
                 if is_const_head {
                     TemplateOp::ConstApp {
                         dst,
+                        args_len: len as u16,
                         head: r.a,
                         args_start,
-                        args_len: len as u16,
                     }
                 } else {
                     TemplateOp::Apply {
                         dst,
                         head_reg,
-                        args_start,
                         args_len: len as u16,
+                        args_start,
                     }
                 }
             }
             ValKind::Proj => {
                 let src_reg = self.compile_val(r.b, ctx)?;
-                let dst = ctx.nvregs;
-                if (dst as usize) >= MAX_VREGS {
+                if (ctx.nvregs as usize) >= MAX_VREGS {
                     return None;
                 }
+                let dst = ctx.nvregs as u8;
                 ctx.nvregs += 1;
                 TemplateOp::Proj {
                     dst,
+                    src_reg,
                     type_name: r.a,
                     field_idx: r.d(),
-                    src_reg,
                 }
             }
             ValKind::Binder => {
                 let dom_reg = self.compile_val(r.b, ctx)?;
                 let env_reg = self.compile_env(r.c, ctx)?;
-                let dst = ctx.nvregs;
-                if (dst as usize) >= MAX_VREGS {
+                if (ctx.nvregs as usize) >= MAX_VREGS {
                     return None;
                 }
+                let dst = ctx.nvregs as u8;
                 ctx.nvregs += 1;
                 let flags = (r.is_pi() as u8) | ((r.is_typed() as u8) << 1);
                 TemplateOp::Binder {
                     dst,
                     flags,
-                    body: r.a,
                     dom_reg,
                     env_reg,
+                    body: r.a,
                     sub: r.d(),
                 }
             }
             ValKind::Delayed => {
                 let env_reg = self.compile_env(r.c, ctx)?;
-                let dst = ctx.nvregs;
-                if (dst as usize) >= MAX_VREGS {
+                if (ctx.nvregs as usize) >= MAX_VREGS {
                     return None;
                 }
+                let dst = ctx.nvregs as u8;
                 ctx.nvregs += 1;
                 TemplateOp::Delayed {
                     dst,
-                    expr: r.a,
                     env_reg,
+                    expr: r.a,
                     sub: r.d(),
                 }
             }
             _ => {
-                let dst = ctx.nvregs;
-                if (dst as usize) >= MAX_VREGS {
+                if (ctx.nvregs as usize) >= MAX_VREGS {
                     return None;
                 }
+                let dst = ctx.nvregs as u8;
                 ctx.nvregs += 1;
                 TemplateOp::Const { dst, val: v }
             }
@@ -613,15 +711,15 @@ impl Kernel {
         Some(dst)
     }
 
-    fn compile_env(&mut self, env: EnvId, ctx: &mut CompileCtx) -> Option<u16> {
+    fn compile_env(&mut self, env: EnvId, ctx: &mut CompileCtx) -> Option<u8> {
         if let Some(&reg) = ctx.env_map.get(&env) {
             return Some(reg);
         }
         if !self.env_is_open(env) {
-            let dst = ctx.neregs;
-            if (dst as usize) >= MAX_EREGS {
+            if (ctx.neregs as usize) >= MAX_EREGS {
                 return None;
             }
+            let dst = ctx.neregs as u8;
             ctx.neregs += 1;
             self.derive.ops.push(TemplateOp::ConstEnv { dst, env });
             ctx.env_map.insert(env, dst);
@@ -630,10 +728,10 @@ impl Kernel {
         let er = self.store.env_rec(env);
         let tail_reg = self.compile_env(er.tail, ctx)?;
         let head_reg = self.compile_val(er.head, ctx)?;
-        let dst = ctx.neregs;
-        if (dst as usize) >= MAX_EREGS {
+        if (ctx.neregs as usize) >= MAX_EREGS {
             return None;
         }
+        let dst = ctx.neregs as u8;
         ctx.neregs += 1;
         self.derive.ops.push(TemplateOp::PushEnv {
             dst,
@@ -644,7 +742,7 @@ impl Kernel {
         Some(dst)
     }
 
-    fn derive_rule(&mut self, name: u32, levels: u32, decl: Declaration) -> KResult<u64> {
+    fn derive_rule(&mut self, name: u32, levels: u32, decl: Declaration) -> FResult<u64> {
         let mut arity = 0usize;
         let mut cur = decl.body;
         while arity < MAX_ARITY && self.node(cur).tag == TermTag::Lam {
@@ -728,6 +826,7 @@ impl Kernel {
                 }
                 let rule_idx = self.derive.rules.len() as u32;
                 self.derive.rules.push(DeriveRule {
+                    self_head: f_val,
                     arity: arity as u16,
                     root,
                 });
@@ -744,7 +843,7 @@ impl Kernel {
         }
     }
 
-    fn resolve_slot(&mut self, slots: &[DSlot], idx: usize) -> KResult<ValId> {
+    fn resolve_slot(&mut self, slots: &[DSlot], idx: usize) -> FResult<ValId> {
         let s = &slots[idx];
         if s.head == 0 {
             return Ok(s.local);
@@ -818,6 +917,10 @@ impl Kernel {
                 ValKind::App => {
                     let head = r.a;
                     let hr = self.rec(head);
+                    if hr.kind() == ValKind::Proj {
+                        v = head;
+                        continue;
+                    }
                     if hr.kind() == ValKind::Const {
                         if let Some(ri) = self.recursors.get(hr.a) {
                             let major_idx =
@@ -863,7 +966,7 @@ impl Kernel {
         slots: &mut Vec<DSlot>,
         depth: u32,
         nodes_base: usize,
-    ) -> KResult<Option<u32>> {
+    ) -> FResult<Option<u32>> {
         if self.derive.nodes.len() - nodes_base >= MAX_NODES {
             return Ok(None);
         }

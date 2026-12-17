@@ -112,6 +112,13 @@ impl EnvRec {
     }
 }
 
+const _: () = assert!(std::mem::size_of::<ValRec>() == 16);
+const _: () = assert!(std::mem::size_of::<EnvRec>() == 16);
+const _: () = assert!(std::mem::offset_of!(EnvRec, head) == 0);
+const _: () = assert!(std::mem::offset_of!(EnvRec, tail) == 4);
+const _: () = assert!(std::mem::offset_of!(EnvRec, skip) == 8);
+const _: () = assert!(std::mem::offset_of!(EnvRec, size_open) == 12);
+
 pub const UNFOLD_NONE: u32 = 0;
 pub const UNFOLD_NO: u32 = u32::MAX;
 
@@ -238,6 +245,32 @@ impl Store {
         self.memos.clear();
         self.args.clear();
         self.envs.clear();
+        self.bignats.clear();
+        self.init_sentinels();
+    }
+
+    pub fn clear_and_cap(&mut self, max_vals: usize, keep_vals: usize) {
+        if self.recs.capacity() > max_vals {
+            self.recs = Vec::new();
+            self.memos = Vec::new();
+            self.recs = Vec::with_capacity(keep_vals);
+            self.memos = Vec::with_capacity(keep_vals);
+        } else {
+            self.recs.clear();
+            self.memos.clear();
+        }
+        if self.args.capacity() > max_vals.saturating_mul(4) {
+            self.args = Vec::new();
+            self.args = Vec::with_capacity(keep_vals.saturating_mul(2));
+        } else {
+            self.args.clear();
+        }
+        if self.envs.capacity() > max_vals {
+            self.envs = Vec::new();
+            self.envs = Vec::with_capacity(keep_vals);
+        } else {
+            self.envs.clear();
+        }
         self.bignats.clear();
         self.init_sentinels();
     }
@@ -511,6 +544,43 @@ impl Tables {
         self.closures.recycle();
         self.bignat_intern.recycle();
         self.binder_locals.recycle();
+        self.local_history.fill(0);
+    }
+
+    pub fn clear_and_cap(&mut self, retention_limit: usize) {
+        let envs_cap = ((retention_limit * 2) / 3)
+            .next_power_of_two()
+            .clamp(1 << 14, 1 << 21);
+        let spines_cap = (retention_limit / 2)
+            .next_power_of_two()
+            .clamp(1 << 14, 1 << 21);
+        let mid_cap = (retention_limit / 4)
+            .next_power_of_two()
+            .clamp(1 << 13, 1 << 20);
+        let small_cap = (retention_limit / 8)
+            .next_power_of_two()
+            .clamp(1 << 12, 1 << 19);
+        self.sorts.recycle_capped(1 << 12);
+        self.nats.recycle_capped(1 << 14);
+        self.consts
+            .recycle_capped((small_cap >> 2).clamp(1 << 12, 1 << 17));
+        self.projs.recycle_capped(1 << 14);
+        self.envs.recycle_capped(envs_cap);
+        self.spines.recycle_capped(spines_cap);
+        self.rules.recycle_capped(1 << 14);
+        self.evals.recycle_capped(mid_cap);
+        self.checked.recycle_capped(small_cap);
+        self.inferred.recycle_capped(small_cap >> 1);
+        self.verdicts.recycle_capped(mid_cap);
+        self.failures.recycle_capped(1 << 14);
+        self.agrees.clear();
+        self.infer_agrees.clear();
+        self.heads.clear();
+        self.insts.clear();
+        self.trims.clear();
+        self.closures.recycle_capped(mid_cap);
+        self.bignat_intern.recycle_capped(1 << 12);
+        self.binder_locals.recycle_capped(small_cap);
         self.local_history.fill(0);
     }
 

@@ -1,5 +1,5 @@
 use crate::env::{Kernel, NatOp};
-use crate::error::{KResult, Verdict};
+use crate::error::{FResult, KResult, Verdict};
 use crate::level::LEVEL_ZERO;
 use crate::value::{ValId, ENV_EMPTY};
 
@@ -33,7 +33,8 @@ impl Kernel {
 
         let saved_nomemo = self.nomemo;
         self.nomemo = true;
-        let res = self.check_string_types(string, chars, list, nil, cons, ofnat, oflist);
+        let r = self.check_string_types(string, chars, list, nil, cons, ofnat, oflist);
+        let res = self.finish_fast(r);
         self.nomemo = saved_nomemo;
         res?;
 
@@ -42,13 +43,12 @@ impl Kernel {
         Ok(ops)
     }
 
-    fn prim_type(&mut self, id: u32, us: &[u32]) -> KResult<ValId> {
-        let d = *self
-            .decls
-            .get(id)
-            .ok_or_else(|| Verdict::reject("missing primitive declaration"))?;
+    fn prim_type(&mut self, id: u32, us: &[u32]) -> FResult<ValId> {
+        let Some(&d) = self.decls.get(id) else {
+            return Err(self.reject("missing primitive declaration"));
+        };
         if self.levels.list_slice(d.params_id).len() != us.len() {
-            return Err(Verdict::reject("incorrect primitive universe arity"));
+            return Err(self.reject("incorrect primitive universe arity"));
         }
         let ls = self.levels.intern_list(us);
         let sub = self.levels.intern_sub(d.params_id, ls);
@@ -60,11 +60,11 @@ impl Kernel {
         pi: ValId,
         arg: ValId,
         expected_dom: ValId,
-    ) -> KResult<ValId> {
+    ) -> FResult<ValId> {
         let pi = self.expect_pi(pi)?;
         let dom = self.rec(pi).b;
         if !self.rigid(dom, expected_dom)? {
-            return Err(Verdict::reject("incorrect primitive domain type"));
+            return Err(self.reject("incorrect primitive domain type"));
         }
         self.enter_binder(pi, arg)
     }
@@ -79,16 +79,16 @@ impl Kernel {
         cons: u32,
         ofnat: u32,
         oflist: u32,
-    ) -> KResult<()> {
+    ) -> FResult<()> {
         let one = self.levels.mk_succ(LEVEL_ZERO);
         let star = self.mk_sort(one);
         let st = self.prim_type(string, &[])?;
         if !self.rigid(st, star)? {
-            return Err(Verdict::reject("incorrect String type"));
+            return Err(self.reject("incorrect String type"));
         }
         let ct = self.prim_type(chars, &[])?;
         if !self.rigid(ct, star)? {
-            return Err(Verdict::reject("incorrect Char type"));
+            return Err(self.reject("incorrect Char type"));
         }
         let char_v = self.mk_const(chars, 0);
         let u0 = self.levels.intern_list(&[LEVEL_ZERO]);
@@ -98,12 +98,12 @@ impl Kernel {
         let lt = self.prim_type(list, &[LEVEL_ZERO])?;
         let lt_res = self.check_pi_dom_and_enter(lt, char_v, star)?;
         if !self.rigid(lt_res, star)? {
-            return Err(Verdict::reject("incorrect List type"));
+            return Err(self.reject("incorrect List type"));
         }
         let nt = self.prim_type(nil, &[LEVEL_ZERO])?;
         let nt_res = self.check_pi_dom_and_enter(nt, char_v, star)?;
         if !self.rigid(nt_res, list_char)? {
-            return Err(Verdict::reject("incorrect List.nil type"));
+            return Err(self.reject("incorrect List.nil type"));
         }
         let const_t = self.prim_type(cons, &[LEVEL_ZERO])?;
         let const_c = self.check_pi_dom_and_enter(const_t, char_v, star)?;
@@ -112,7 +112,7 @@ impl Kernel {
         let x_list = self.mk_var(1, list_char);
         let const_res = self.check_pi_dom_and_enter(const_c2, x_list, list_char)?;
         if !self.rigid(const_res, list_char)? {
-            return Err(Verdict::reject("incorrect List.cons type"));
+            return Err(self.reject("incorrect List.cons type"));
         }
 
         let nat_v = self.mk_const(self.nat_ty, 0);
@@ -120,13 +120,13 @@ impl Kernel {
         let on_t = self.prim_type(ofnat, &[])?;
         let on_res = self.check_pi_dom_and_enter(on_t, x_nat, nat_v)?;
         if !self.rigid(on_res, char_v)? {
-            return Err(Verdict::reject("incorrect Char.ofNat type"));
+            return Err(self.reject("incorrect Char.ofNat type"));
         }
         let ol_t = self.prim_type(oflist, &[])?;
         let ol_res = self.check_pi_dom_and_enter(ol_t, x_list, list_char)?;
         let str_v = self.mk_const(string, 0);
         if !self.rigid(ol_res, str_v)? {
-            return Err(Verdict::reject("incorrect String.ofList type"));
+            return Err(self.reject("incorrect String.ofList type"));
         }
         Ok(())
     }
@@ -190,7 +190,8 @@ impl Kernel {
         self.fuel = 100_000;
         self.probe_fuel = 100_000;
         self.probe_exhausted = false;
-        let ok = self.verify_nat_op_inner(name, op).unwrap_or(false);
+        let r = self.verify_nat_op_inner(name, op);
+        let ok = self.finish_fast(r).unwrap_or(false);
         self.nomemo = saved_nomemo;
         self.fuel = saved_fuel;
         self.probe_fuel = saved_probe;
@@ -198,7 +199,7 @@ impl Kernel {
         ok
     }
 
-    fn verify_nat_op_inner(&mut self, name: u32, op: NatOp) -> KResult<bool> {
+    fn verify_nat_op_inner(&mut self, name: u32, op: NatOp) -> FResult<bool> {
         let nat = self.mk_const(self.nat_ty, 0);
         let bool_ty = if self.bool_ty != 0 {
             self.mk_const(self.bool_ty, 0)
@@ -357,7 +358,7 @@ impl Kernel {
         }
     }
 
-    fn verify_binary_samples(&mut self, f: ValId, samples: &[(u64, u64, u64)]) -> KResult<bool> {
+    fn verify_binary_samples(&mut self, f: ValId, samples: &[(u64, u64, u64)]) -> FResult<bool> {
         for &(x, y, expected) in samples {
             let vx = self.mk_nat(x);
             let vy = self.mk_nat(y);
@@ -392,9 +393,8 @@ impl Kernel {
         self.fuel = 50_000;
         self.probe_fuel = 50_000;
         self.probe_exhausted = false;
-        let ok = self
-            .verify_ite_inner(ite_id, is_true, is_false)
-            .unwrap_or(false);
+        let r = self.verify_ite_inner(ite_id, is_true, is_false);
+        let ok = self.finish_fast(r).unwrap_or(false);
         self.nomemo = saved_nomemo;
         self.fuel = saved_fuel;
         self.probe_fuel = saved_probe;
@@ -408,7 +408,7 @@ impl Kernel {
         }
     }
 
-    fn verify_ite_inner(&mut self, ite_id: u32, is_true: u32, is_false: u32) -> KResult<bool> {
+    fn verify_ite_inner(&mut self, ite_id: u32, is_true: u32, is_false: u32) -> FResult<bool> {
         let d = *self.decls.get(ite_id).unwrap();
         let ps = self.levels.list_slice(d.params_id);
         if ps.len() != 1 {

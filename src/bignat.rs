@@ -235,9 +235,47 @@ impl BigNat {
         r
     }
 
+    #[inline]
+    pub fn is_power_of_two_limbs(limbs: &[u64]) -> Option<usize> {
+        let n = limbs.len();
+        if n == 0 {
+            return None;
+        }
+        let top = limbs[n - 1];
+        if !top.is_power_of_two() || limbs[..n - 1].iter().any(|&w| w != 0) {
+            return None;
+        }
+        Some((n - 1) * 64 + top.trailing_zeros() as usize)
+    }
+
+    pub fn mask_low_bits_limbs(limbs: &[u64], bits: usize) -> Self {
+        if limbs.is_empty() || bits == 0 {
+            return Self::zero();
+        }
+        let full = bits / 64;
+        if full >= limbs.len() {
+            return Self {
+                limbs: limbs.to_vec(),
+            };
+        }
+        let rem_bits = bits % 64;
+        let out_len = full + usize::from(rem_bits > 0);
+        let mut out = Vec::with_capacity(out_len);
+        out.extend_from_slice(&limbs[..full]);
+        if rem_bits > 0 {
+            out.push(limbs[full] & ((1u64 << rem_bits) - 1));
+        }
+        let mut r = Self { limbs: out };
+        r.normalize();
+        r
+    }
+
     pub fn div_u64_limbs(limbs: &[u64], y: u64) -> Self {
         if y == 0 || limbs.is_empty() {
             return Self::zero();
+        }
+        if y.is_power_of_two() {
+            return Self::shr_limbs(limbs, y.trailing_zeros() as u64);
         }
         let dv = y as u128;
         let mut q = vec![0u64; limbs.len()];
@@ -423,6 +461,12 @@ impl BigNat {
             Ordering::Less => return (Self::zero(), Self { limbs: a.to_vec() }),
             Ordering::Equal => return (Self::from_u64(1), Self::zero()),
             Ordering::Greater => {}
+        }
+        if let Some(shift) = Self::is_power_of_two_limbs(d) {
+            return (
+                Self::shr_limbs(a, shift as u64),
+                Self::mask_low_bits_limbs(a, shift),
+            );
         }
         if d.len() == 1 {
             let dv = d[0] as u128;

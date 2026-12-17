@@ -3,9 +3,9 @@
 //! Invokes only the zero-overhead Cold Batch Core (`hyperlean::core`) with zero
 //! daemon or incremental bookkeeping overhead.
 
-use hyperlean::core::{KResult, Kernel, MmapGuard, Verdict};
+use hyperlean::core::{KResult, Kernel, MmapGuard, Verdict, VerdictKind};
 use hyperlean::sys::{
-    enable_thp, hint_hugepage, madvise, mmap, MADV_SEQUENTIAL, MAP_FAILED, MAP_PRIVATE, PROT_READ,
+    hint_hugepage, madvise, mmap, MADV_SEQUENTIAL, MAP_FAILED, MAP_PRIVATE, PROT_READ,
     THP_THRESHOLD,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -53,9 +53,6 @@ unsafe impl GlobalAlloc for ThpAlloc {
 static GLOBAL: ThpAlloc = ThpAlloc;
 
 fn run_checker(path: Option<String>, threads: usize) -> KResult<()> {
-    if threads > 1 {
-        enable_thp();
-    }
     let mut kernel = Kernel::new(threads);
     let res = match path {
         Some(p) => {
@@ -162,14 +159,16 @@ fn main() {
         .expect("failed to spawn checker thread");
     match handle.join() {
         Ok(Ok(())) => std::process::exit(0),
-        Ok(Err(Verdict::Reject(msg))) => {
-            eprintln!("REJECT: {msg}");
-            std::process::exit(1);
-        }
-        Ok(Err(Verdict::Decline(msg))) => {
-            eprintln!("DECLINE: {msg}");
-            std::process::exit(2);
-        }
+        Ok(Err(v)) => match v.kind() {
+            VerdictKind::Reject(msg) => {
+                eprintln!("REJECT: {msg}");
+                std::process::exit(1);
+            }
+            VerdictKind::Decline(msg) => {
+                eprintln!("DECLINE: {msg}");
+                std::process::exit(2);
+            }
+        },
         Err(_) => {
             eprintln!("DECLINE: internal panic");
             std::process::exit(2);

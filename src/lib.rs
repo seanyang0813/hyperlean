@@ -36,6 +36,6 @@ pub mod core {
     pub use crate::ast::{Declaration, ExprId, LevelId, LitId, NameId, Node, TermTag};
     pub use crate::decl::DeclKind;
     pub use crate::env::{Kernel, SharedEnv};
-    pub use crate::error::{KResult, Verdict};
+    pub use crate::error::{KResult, Verdict, VerdictKind};
     pub use crate::sys::MmapGuard;
 }

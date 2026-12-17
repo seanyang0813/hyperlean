@@ -6,8 +6,9 @@
 
 use crate::ast::{Node, TermTag};
 use crate::bignat::BigNat;
-use crate::env::{pack_u64, CachedNat, Kernel};
-use crate::error::{KResult, Verdict};
+use crate::env::{pack_u64, CachedNat, Kernel, NatOp, HC_NAT_OP};
+use crate::error::{unlikely, FResult};
+use crate::name::fast_hash_u64;
 use crate::tables::{mix_key, mix_key96, SpineSlot};
 use crate::value::{
     EnvId, EnvRec, ValId, ValKind, ValRec, D_MASK, ENV_EMPTY, META_OPEN, META_PI, META_TYPED,
@@ -26,6 +27,71 @@ fn hash_closure(r: ValRec) -> u64 {
     h ^ (h >> 32)
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+pub(crate) unsafe fn eq_val_slices(a: *const u32, b: *const u32, len: usize) -> bool {
+    use core::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let va = _mm256_loadu_si256(a.add(i) as *const __m256i);
+        let vb = _mm256_loadu_si256(b.add(i) as *const __m256i);
+        if _mm256_movemask_epi8(_mm256_cmpeq_epi32(va, vb)) != -1 {
+            return false;
+        }
+        i += 8;
+    }
+    if i + 4 <= len {
+        let va = _mm_loadu_si128(a.add(i) as *const __m128i);
+        let vb = _mm_loadu_si128(b.add(i) as *const __m128i);
+        if _mm_movemask_epi8(_mm_cmpeq_epi32(va, vb)) != 0xffff {
+            return false;
+        }
+        i += 4;
+    }
+    while i < len {
+        if *a.add(i) != *b.add(i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+#[inline(always)]
+pub(crate) unsafe fn eq_val_slices(a: *const u32, b: *const u32, len: usize) -> bool {
+    let mut i = 0usize;
+    while i < len {
+        if *a.add(i) != *b.add(i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+#[inline(always)]
+fn hash_spine(head: ValId, args: &[ValId]) -> u64 {
+    use core::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64};
+    let len = args.len();
+    let ptr = args.as_ptr();
+    unsafe {
+        let mut h = _mm_crc32_u64(0, (head as u64) | ((len as u64) << 32));
+        let mut i = 0usize;
+        while i + 2 <= len {
+            let pair = (ptr.add(i) as *const u64).read_unaligned();
+            h = _mm_crc32_u64(h, pair);
+            i += 2;
+        }
+        if i < len {
+            h = _mm_crc32_u32(h as u32, *ptr.add(i)) as u64;
+        }
+        fast_hash_u64(h)
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
 #[inline(always)]
 fn hash_spine(head: ValId, args: &[ValId]) -> u64 {
     let len = args.len();
@@ -37,9 +103,41 @@ fn hash_spine(head: ValId, args: &[ValId]) -> u64 {
         h = (h ^ (a as u64)).wrapping_mul(0x517cc1b727220a95);
         i += 1;
     }
+    let _ = fast_hash_u64(0);
     h ^ (h >> 32)
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+#[inline(always)]
+fn hash_spine_two(head: ValId, a1: &[ValId], a2: &[ValId]) -> u64 {
+    use core::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64};
+    let l1 = a1.len();
+    let l2 = a2.len();
+    let p1 = a1.as_ptr();
+    let p2 = a2.as_ptr();
+    unsafe {
+        let mut h = _mm_crc32_u64(0, (head as u64) | (((l1 + l2) as u64) << 32));
+        let mut i = 0usize;
+        while i + 2 <= l1 {
+            h = _mm_crc32_u64(h, (p1.add(i) as *const u64).read_unaligned());
+            i += 2;
+        }
+        if i < l1 {
+            h = _mm_crc32_u32(h as u32, *p1.add(i)) as u64;
+        }
+        let mut j = 0usize;
+        while j + 2 <= l2 {
+            h = _mm_crc32_u64(h, (p2.add(j) as *const u64).read_unaligned());
+            j += 2;
+        }
+        if j < l2 {
+            h = _mm_crc32_u32(h as u32, *p2.add(j)) as u64;
+        }
+        fast_hash_u64(h)
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
 #[inline(always)]
 fn hash_spine_two(head: ValId, a1: &[ValId], a2: &[ValId]) -> u64 {
     let l1 = a1.len();
@@ -294,9 +392,9 @@ impl Kernel {
         dom: ValId,
         env: EnvId,
         sub: u32,
-    ) -> KResult<ValId> {
-        if sub > D_MASK {
-            return Err(Verdict::decline("universe substitution overflow"));
+    ) -> FResult<ValId> {
+        if unlikely(sub > D_MASK) {
+            return Err(self.decline("universe substitution overflow"));
         }
         let mut flags = 0u32;
         if self.val_is_open(dom) || self.env_is_open(env) {
@@ -313,14 +411,14 @@ impl Kernel {
     }
 
     #[inline(always)]
-    pub fn mk_delayed(&mut self, expr: u32, env: EnvId, sub: u32) -> KResult<ValId> {
+    pub fn mk_delayed(&mut self, expr: u32, env: EnvId, sub: u32) -> FResult<ValId> {
         let n = self.node(expr);
         if matches!(n.tag, TermTag::Sort | TermTag::Const | TermTag::Bound) {
             return self.eval_with_node(expr, n, env, sub);
         }
         let s = if n.is_level_dep() { sub } else { 0 };
-        if s > D_MASK {
-            return Err(Verdict::decline("universe substitution overflow"));
+        if unlikely(s > D_MASK) {
+            return Err(self.decline("universe substitution overflow"));
         }
         if n.is_closed() {
             let r = ValRec::pack(ValKind::Delayed, 0, expr, 0, ENV_EMPTY, s);
@@ -335,10 +433,11 @@ impl Kernel {
     fn intern_closure(&mut self, r: ValRec) -> ValId {
         let h = hash_closure(r);
         let tag = h as u32;
-        if self.tables.closures.needs_grow() {
+        if unlikely(self.tables.closures.needs_grow()) {
             self.tables.closures.grow();
         }
         let mask = self.tables.closures.mask;
+        let r_bits: u128 = unsafe { core::mem::transmute(r) };
         let mut idx = (tag as usize) & mask;
         loop {
             let slot = unsafe { *self.tables.closures.slots.get_unchecked(idx) };
@@ -352,7 +451,8 @@ impl Kernel {
             }
             if slot.tag == tag {
                 let cur = self.store.rec(slot.val);
-                if cur.a == r.a && cur.b == r.b && cur.c == r.c && cur.d_meta == r.d_meta {
+                let cur_bits: u128 = unsafe { core::mem::transmute(cur) };
+                if cur_bits == r_bits {
                     return slot.val;
                 }
             }
@@ -361,12 +461,12 @@ impl Kernel {
     }
 
     #[inline]
-    pub fn mk_proj(&mut self, type_name: u32, field_idx: u32, src: ValId) -> KResult<ValId> {
+    pub fn mk_proj(&mut self, type_name: u32, field_idx: u32, src: ValId) -> FResult<ValId> {
         if let Some(field) = self.ctor_field(type_name, field_idx, src) {
             return Ok(field);
         }
-        if field_idx > D_MASK {
-            return Err(Verdict::reject("projection index too large"));
+        if unlikely(field_idx > D_MASK) {
+            return Err(self.reject("projection index too large"));
         }
         let k0 = pack_u64(src, type_name);
         let h = mix_key96(k0, field_idx);
@@ -389,18 +489,18 @@ impl Kernel {
 
     /// Zero-copy hash-consing of `App(head, self.val_stack[vstart..vend])`!
     /// Avoids copying arguments out of `self.val_stack` into temporary stack/heap buffers.
-    pub fn mk_app_from_stack(&mut self, head: ValId, vstart: usize, vend: usize) -> KResult<ValId> {
+    pub fn mk_app_from_stack(&mut self, head: ValId, vstart: usize, vend: usize) -> FResult<ValId> {
         let len = vend - vstart;
         debug_assert!(len > 0);
-        if len > D_MASK as usize {
-            return Err(Verdict::decline("application spine too long"));
+        if unlikely(len > D_MASK as usize) {
+            return Err(self.decline("application spine too long"));
         }
         let args = unsafe { self.val_stack.get_unchecked(vstart..vend) };
         let h = hash_spine(head, args);
         let tag = h as u32;
         let store = &mut self.store;
         let spines = &mut self.tables.spines;
-        if spines.needs_grow() {
+        if unlikely(spines.needs_grow()) {
             spines.grow();
         }
         let mask = spines.mask;
@@ -415,23 +515,18 @@ impl Kernel {
                 let mut open = store.rec(head).is_open();
                 unsafe {
                     let dst = store.args.as_mut_ptr().add(start);
-                    let mut i = 0usize;
+                    std::ptr::copy_nonoverlapping(ap, dst, len);
+                    store.args.set_len(start + len);
                     if !open {
-                        while i < len {
-                            let a = *ap.add(i);
-                            *dst.add(i) = a;
-                            i += 1;
-                            if store.rec(a).is_open() {
+                        let mut i = len;
+                        while i > 0 {
+                            i -= 1;
+                            if store.rec(*dst.add(i)).is_open() {
                                 open = true;
                                 break;
                             }
                         }
                     }
-                    while i < len {
-                        *dst.add(i) = *ap.add(i);
-                        i += 1;
-                    }
-                    store.args.set_len(start + len);
                 }
                 let flags = if open { META_OPEN } else { 0 };
                 let v = store.push_val(ValRec::pack(
@@ -452,16 +547,7 @@ impl Kernel {
                 let r = store.rec(slot.val);
                 if r.a == head && r.d() == len32 {
                     let sp = unsafe { store.args.as_ptr().add(r.b as usize) };
-                    let mut i = 0usize;
-                    let mut eq = true;
-                    while i < len {
-                        if unsafe { *sp.add(i) != *ap.add(i) } {
-                            eq = false;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    if eq {
+                    if unsafe { eq_val_slices(sp, ap, len) } {
                         return Ok(slot.val);
                     }
                 }
@@ -476,13 +562,14 @@ impl Kernel {
         real_head: ValId,
         existing_start: usize,
         existing_len: usize,
+        existing_open: bool,
         vstart: usize,
         vend: usize,
-    ) -> KResult<ValId> {
+    ) -> FResult<ValId> {
         let extra_len = vend - vstart;
         let total = existing_len + extra_len;
-        if total > D_MASK as usize {
-            return Err(Verdict::decline("application spine too long"));
+        if unlikely(total > D_MASK as usize) {
+            return Err(self.decline("application spine too long"));
         }
         let extra = unsafe { self.val_stack.get_unchecked(vstart..vend) };
         let store = &mut self.store;
@@ -496,7 +583,7 @@ impl Kernel {
             hash_spine_two(real_head, existing, extra)
         };
         let tag = h as u32;
-        if spines.needs_grow() {
+        if unlikely(spines.needs_grow()) {
             spines.grow();
         }
         let mask = spines.mask;
@@ -508,45 +595,25 @@ impl Kernel {
             if slot.val == 0 {
                 let start = store.args.len();
                 store.args.reserve(total);
-                let mut open = store.rec(real_head).is_open();
+                let mut open = existing_open || store.rec(real_head).is_open();
                 unsafe {
                     let base_ptr = store.args.as_mut_ptr();
                     let dst = base_ptr.add(start);
                     let src_ex = base_ptr.add(existing_start);
-                    let mut i = 0usize;
-                    if !open {
-                        while i < existing_len {
-                            let a = *src_ex.add(i);
-                            *dst.add(i) = a;
-                            i += 1;
-                            if store.rec(a).is_open() {
-                                open = true;
-                                break;
-                            }
-                        }
-                    }
-                    while i < existing_len {
-                        *dst.add(i) = *src_ex.add(i);
-                        i += 1;
-                    }
+                    std::ptr::copy_nonoverlapping(src_ex, dst, existing_len);
                     let dst2 = dst.add(existing_len);
-                    let mut j = 0usize;
+                    std::ptr::copy_nonoverlapping(ep, dst2, extra_len);
+                    store.args.set_len(start + total);
                     if !open {
-                        while j < extra_len {
-                            let a = *ep.add(j);
-                            *dst2.add(j) = a;
-                            j += 1;
-                            if store.rec(a).is_open() {
+                        let mut j = extra_len;
+                        while j > 0 {
+                            j -= 1;
+                            if store.rec(*dst2.add(j)).is_open() {
                                 open = true;
                                 break;
                             }
                         }
                     }
-                    while j < extra_len {
-                        *dst2.add(j) = *ep.add(j);
-                        j += 1;
-                    }
-                    store.args.set_len(start + total);
                 }
                 let flags = if open { META_OPEN } else { 0 };
                 let v = store.push_val(ValRec::pack(
@@ -568,28 +635,11 @@ impl Kernel {
                 if r.a == real_head && r.d() == total32 {
                     let sp = unsafe { store.args.as_ptr().add(r.b as usize) };
                     let src_ex = unsafe { store.args.as_ptr().add(existing_start) };
-                    let mut eq = true;
-                    let mut i = 0usize;
-                    while i < existing_len {
-                        if unsafe { *sp.add(i) != *src_ex.add(i) } {
-                            eq = false;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    if eq {
-                        let sp2 = unsafe { sp.add(existing_len) };
-                        let mut j = 0usize;
-                        while j < extra_len {
-                            if unsafe { *sp2.add(j) != *ep.add(j) } {
-                                eq = false;
-                                break;
-                            }
-                            j += 1;
-                        }
-                        if eq {
-                            return Ok(slot.val);
-                        }
+                    if unsafe {
+                        eq_val_slices(sp, src_ex, existing_len)
+                            && eq_val_slices(sp.add(existing_len), ep, extra_len)
+                    } {
+                        return Ok(slot.val);
                     }
                 }
             }
@@ -630,54 +680,66 @@ impl Kernel {
 
     /// Look up de Bruijn index `idx` in `env` using skip-2 jumps, with an O(1) `idx == 0` fast path.
     #[inline(always)]
-    pub fn env_get(&self, mut env: EnvId, mut idx: u32) -> KResult<ValId> {
+    pub fn env_get(&mut self, mut env: EnvId, mut idx: u32) -> FResult<ValId> {
+        let envs = self.store.envs.as_ptr();
         if idx == 0 {
-            if env == ENV_EMPTY {
-                return Err(Verdict::reject("free de Bruijn index"));
+            if unlikely(env == ENV_EMPTY) {
+                return Err(self.err_free_bvar());
             }
-            return Ok(self.store.env_rec(env).head);
+            return Ok(unsafe { *envs.add(env as usize) }.head);
         }
         while idx >= 2 {
-            if env == ENV_EMPTY {
-                return Err(Verdict::reject("free de Bruijn index"));
+            if unlikely(env == ENV_EMPTY) {
+                return Err(self.err_free_bvar());
             }
-            let r = self.store.env_rec(env);
-            if r.tail == ENV_EMPTY {
-                return Err(Verdict::reject("free de Bruijn index"));
+            env = unsafe { *envs.add(env as usize) }.skip;
+            if unlikely(env == ENV_EMPTY) {
+                return Err(self.err_free_bvar());
             }
-            env = r.skip;
             idx -= 2;
         }
         if idx == 1 {
-            if env == ENV_EMPTY {
-                return Err(Verdict::reject("free de Bruijn index"));
+            if unlikely(env == ENV_EMPTY) {
+                return Err(self.err_free_bvar());
             }
-            env = self.store.env_rec(env).tail;
+            env = unsafe { *envs.add(env as usize) }.tail;
+            if unlikely(env == ENV_EMPTY) {
+                return Err(self.err_free_bvar());
+            }
         }
-        if env == ENV_EMPTY {
-            return Err(Verdict::reject("free de Bruijn index"));
-        }
-        Ok(self.store.env_rec(env).head)
+        Ok(unsafe { *envs.add(env as usize) }.head)
     }
 
     /// Whether two environments agree on all de Bruijn indices named by `mask`.
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    #[inline(always)]
+    pub fn agree(&self, a: EnvId, b: EnvId, mask: u64) -> bool {
+        if mask == 0 {
+            return true;
+        }
+        unsafe { agree_asm(self.store.envs.as_ptr(), a, b, mask) }
+    }
+
+    /// Whether two environments agree on all de Bruijn indices named by `mask`.
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
     #[inline(always)]
     pub fn agree(&self, mut a: EnvId, mut b: EnvId, mut mask: u64) -> bool {
-        while mask != 0 && a != b {
+        while mask != 0 {
             if a == ENV_EMPTY || b == ENV_EMPTY {
                 return false;
             }
+            if a == b {
+                return true;
+            }
             let ra = self.store.env_rec(a);
             let rb = self.store.env_rec(b);
-            if (mask & 3) == 0 {
-                if (ra.tail == ENV_EMPTY) != (rb.tail == ENV_EMPTY) {
-                    return false;
-                }
+            if (mask & 1) != 0 && ra.head != rb.head {
+                return false;
+            }
+            if (mask & 2) == 0 {
                 a = ra.skip;
                 b = rb.skip;
                 mask >>= 2;
-            } else if (mask & 1) != 0 && ra.head != rb.head {
-                return false;
             } else {
                 a = ra.tail;
                 b = rb.tail;
@@ -779,13 +841,13 @@ impl Kernel {
 
     /// Trim `env` to keep only slots read by `id`, putting `VAL_UNUSED` in unread slots.
     #[inline]
-    pub fn trim_env(&mut self, env: EnvId, id: u32) -> KResult<EnvId> {
+    pub fn trim_env(&mut self, env: EnvId, id: u32) -> FResult<EnvId> {
         let sup = self.node(id).support_sat as u32;
         if sup == 0 {
             return Ok(ENV_EMPTY);
         }
-        if env == ENV_EMPTY {
-            return Err(Verdict::reject("free de Bruijn index"));
+        if unlikely(env == ENV_EMPTY) {
+            return Err(self.err_free_bvar());
         }
         if sup > 64 {
             return Ok(env);
@@ -798,7 +860,7 @@ impl Kernel {
         self.trimmed(env, mask)
     }
 
-    fn trimmed(&mut self, env: EnvId, mask: u64) -> KResult<EnvId> {
+    fn trimmed(&mut self, env: EnvId, mask: u64) -> FResult<EnvId> {
         let node = self.store.env_rec(env);
         if mask <= 1 {
             if (mask & 1) != 0 && node.tail == ENV_EMPTY {
@@ -821,8 +883,8 @@ impl Kernel {
         if known != ENV_EMPTY {
             return Ok(known);
         }
-        if node.tail == ENV_EMPTY {
-            return Err(Verdict::reject("free de Bruijn index"));
+        if unlikely(node.tail == ENV_EMPTY) {
+            return Err(self.err_free_bvar());
         }
         let inner = self.trimmed(node.tail, mask >> 1)?;
         let head = if (mask & 1) != 0 {
@@ -841,8 +903,8 @@ impl Kernel {
 
     /// Force a `Delayed` value (memoized in `store.core[v]`).
     #[inline(always)]
-    pub fn force(&mut self, v: ValId) -> KResult<ValId> {
-        if self.val_kind(v) == ValKind::Delayed {
+    pub fn force(&mut self, v: ValId) -> FResult<ValId> {
+        if unlikely(self.val_kind(v) == ValKind::Delayed) {
             self.force_delayed(v)
         } else {
             Ok(v)
@@ -850,7 +912,7 @@ impl Kernel {
     }
 
     #[inline(never)]
-    fn force_delayed(&mut self, v: ValId) -> KResult<ValId> {
+    fn force_delayed(&mut self, v: ValId) -> FResult<ValId> {
         let known = self.store.get_core(v);
         if known != VAL_NONE {
             return Ok(known);
@@ -863,19 +925,19 @@ impl Kernel {
 
     /// Force a binder's domain value (for Pi it's already evaluated; for Lam it's Delayed).
     #[inline(always)]
-    pub fn binder_dom(&mut self, binder: ValId) -> KResult<ValId> {
+    pub fn binder_dom(&mut self, binder: ValId) -> FResult<ValId> {
         self.force(self.rec(binder).b)
     }
 
     /// Evaluate expression `id` in environment `env` under universe substitution `sub`.
     #[inline(always)]
-    pub fn eval(&mut self, id: u32, env: EnvId, sub: u32) -> KResult<ValId> {
+    pub fn eval(&mut self, id: u32, env: EnvId, sub: u32) -> FResult<ValId> {
         let n = self.node(id);
         self.eval_with_node(id, n, env, sub)
     }
 
     #[inline(always)]
-    pub fn eval_with_node(&mut self, id: u32, n: Node, env: EnvId, sub: u32) -> KResult<ValId> {
+    pub fn eval_with_node(&mut self, id: u32, n: Node, env: EnvId, sub: u32) -> FResult<ValId> {
         if n.tag == TermTag::Bound {
             return self.env_get(env, n.a);
         }
@@ -885,10 +947,10 @@ impl Kernel {
         let s = if n.is_level_dep() { sub } else { 0 };
         if !n.is_closed() {
             if n.tag == TermTag::App {
-                return self.eval_open_app(id, env, s);
+                return self.eval_open_app(id, n, env, s);
             }
-            if env == ENV_EMPTY {
-                return Err(Verdict::reject("free de Bruijn index"));
+            if unlikely(env == ENV_EMPTY) {
+                return Err(self.err_free_bvar());
             }
             let k0 = pack_u64(id, s);
             let h = mix_key96(k0, env);
@@ -909,7 +971,7 @@ impl Kernel {
     }
 
     #[inline(always)]
-    fn eval_const_head(&mut self, id: u32, n: Node, sub: u32) -> KResult<ValId> {
+    fn eval_const_head(&mut self, id: u32, n: Node, sub: u32) -> FResult<ValId> {
         let s = if n.is_level_dep() { sub } else { 0 };
         let key = pack_u64(id, s);
         let h = mix_key(key);
@@ -921,7 +983,7 @@ impl Kernel {
     }
 
     #[inline(never)]
-    fn eval_const_head_miss(&mut self, n: Node, s: u32, key: u64, h: u64) -> KResult<ValId> {
+    fn eval_const_head_miss(&mut self, n: Node, s: u32, key: u64, h: u64) -> FResult<ValId> {
         self.tick()?;
         let ls = self.levels.inst_list(n.b, s);
         let v = self.mk_const(n.a, ls);
@@ -932,9 +994,9 @@ impl Kernel {
     /// Open App evaluation using the direct-mapped `agrees` ScopeWindow!
     /// Avoids hashing/trimming environments completely on the hot path!
     #[inline(always)]
-    fn eval_open_app(&mut self, id: u32, env: EnvId, sub: u32) -> KResult<ValId> {
-        if env == ENV_EMPTY {
-            return Err(Verdict::reject("free de Bruijn index"));
+    fn eval_open_app(&mut self, id: u32, n: Node, env: EnvId, sub: u32) -> FResult<ValId> {
+        if unlikely(env == ENV_EMPTY) {
+            return Err(self.err_free_bvar());
         }
         let key = pack_u64(id, sub);
         let h = mix_key(key);
@@ -944,7 +1006,7 @@ impl Kernel {
             if prev == env {
                 return Ok(last as ValId);
             }
-            let ok = if self.node(id).support_sat <= 64 {
+            let ok = if n.support_sat <= 64 {
                 self.agree(prev, env, self.fact_mask(id))
             } else {
                 self.deep_agree(prev, env, id)
@@ -966,8 +1028,8 @@ impl Kernel {
         sub: u32,
         key: u64,
         h: u64,
-    ) -> KResult<ValId> {
-        if self.alpha_on && self.probe_fuel < 0 {
+    ) -> FResult<ValId> {
+        if unlikely(self.alpha_on && self.probe_fuel < 0) {
             if let Some(v) = self.eval_open_alpha(id, env, sub)? {
                 self.tables.agrees.put(key, h, pack_u64(env, v));
                 return Ok(v);
@@ -988,9 +1050,9 @@ impl Kernel {
         sub: u32,
         k0: u64,
         h: u64,
-    ) -> KResult<ValId> {
+    ) -> FResult<ValId> {
         if !n.is_closed() && n.tag == TermTag::Lam {
-            if self.alpha_on && self.probe_fuel < 0 {
+            if unlikely(self.alpha_on && self.probe_fuel < 0) {
                 if let Some(v) = self.eval_lambda_alpha(id, n, env, sub)? {
                     return Ok(v);
                 }
@@ -1010,7 +1072,7 @@ impl Kernel {
         sub: u32,
         mut k0: u64,
         mut h: u64,
-    ) -> KResult<ValId> {
+    ) -> FResult<ValId> {
         let inner = self.trim_env(env, id)?;
         let cache_env = if inner != env {
             k0 = pack_u64(id, sub);
@@ -1030,7 +1092,7 @@ impl Kernel {
         Ok(v)
     }
 
-    fn eval_node(&mut self, id: u32, n: Node, env: EnvId, sub: u32) -> KResult<ValId> {
+    fn eval_node(&mut self, id: u32, n: Node, env: EnvId, sub: u32) -> FResult<ValId> {
         self.tick()?;
         match n.tag {
             TermTag::App => self.eval_spine(id, env, sub),
@@ -1076,7 +1138,7 @@ impl Kernel {
     }
 
     #[inline(never)]
-    fn eval_nat_lit(&mut self, lit_idx: u32) -> KResult<ValId> {
+    fn eval_nat_lit(&mut self, lit_idx: u32) -> FResult<ValId> {
         if let Some(cached) = &self.nat_lit_cache[lit_idx as usize] {
             return Ok(match cached {
                 CachedNat::Small(n) => self.mk_nat(*n),
@@ -1088,7 +1150,7 @@ impl Kernel {
         }
         let s = self.literals[lit_idx as usize].as_bytes();
         if s.is_empty() || !s.iter().all(|b| b.is_ascii_digit()) {
-            return Err(Verdict::reject("invalid natural number literal"));
+            return Err(self.reject("invalid natural number literal"));
         }
         if s.len() <= 20 {
             if let Ok(n) = unsafe { std::str::from_utf8_unchecked(s) }.parse::<u64>() {
@@ -1096,8 +1158,9 @@ impl Kernel {
                 return Ok(self.mk_nat(n));
             }
         }
-        let bn = BigNat::parse_decimal(s)
-            .ok_or_else(|| Verdict::reject("invalid natural number literal"))?;
+        let Some(bn) = BigNat::parse_decimal(s) else {
+            return Err(self.reject("invalid natural number literal"));
+        };
         self.nat_lit_cache[lit_idx as usize] = Some(CachedNat::Big(bn.clone()));
         Ok(self.mk_bignat(bn))
     }
@@ -1113,13 +1176,96 @@ impl Kernel {
         k
     }
 
+    #[inline(never)]
+    fn try_fold_u64_nat_op(&mut self, name: u32, va: ValId, vb: ValId) -> Option<ValId> {
+        let ra = self.rec(va);
+        let rb = self.rec(vb);
+        if ra.kind() != ValKind::Nat || rb.kind() != ValKind::Nat {
+            return None;
+        }
+        let op = *self.native_nat_ops.get(name)?;
+        let decl = *self.decls.get(name)?;
+        if decl.seq >= self.cur_seq {
+            return None;
+        }
+        let x = ra.nat_u64();
+        let y = rb.nat_u64();
+        match op {
+            NatOp::Add => x.checked_add(y).map(|s| self.mk_nat(s)),
+            NatOp::Sub => Some(self.mk_nat(x.saturating_sub(y))),
+            NatOp::Mul => x.checked_mul(y).map(|p| self.mk_nat(p)),
+            NatOp::Div => Some(self.mk_nat(x.checked_div(y).unwrap_or(0))),
+            NatOp::Mod => Some(self.mk_nat(if y == 0 { x } else { x % y })),
+            NatOp::Gcd => {
+                let mut a = x;
+                let mut b = y;
+                while b != 0 {
+                    let r = a % b;
+                    a = b;
+                    b = r;
+                }
+                Some(self.mk_nat(a))
+            }
+            NatOp::Beq => {
+                if self.bool_true == 0 || self.bool_false == 0 {
+                    return None;
+                }
+                Some(self.mk_const(
+                    if x == y {
+                        self.bool_true
+                    } else {
+                        self.bool_false
+                    },
+                    0,
+                ))
+            }
+            NatOp::Ble => {
+                if self.bool_true == 0 || self.bool_false == 0 {
+                    return None;
+                }
+                Some(self.mk_const(
+                    if x <= y {
+                        self.bool_true
+                    } else {
+                        self.bool_false
+                    },
+                    0,
+                ))
+            }
+            NatOp::Land => Some(self.mk_nat(x & y)),
+            NatOp::Lor => Some(self.mk_nat(x | y)),
+            NatOp::Xor => Some(self.mk_nat(x ^ y)),
+            NatOp::ShiftRight => Some(self.mk_nat(if y >= 64 { 0 } else { x >> y })),
+            NatOp::ShiftLeft => {
+                if x == 0 || y == 0 {
+                    Some(self.mk_nat(x))
+                } else if y <= x.leading_zeros() as u64 {
+                    Some(self.mk_nat(x << y))
+                } else {
+                    None
+                }
+            }
+            NatOp::Pow => {
+                if y == 0 {
+                    Some(self.mk_nat(1))
+                } else if x <= 1 {
+                    Some(self.mk_nat(x))
+                } else if y <= 63 {
+                    x.checked_pow(y as u32).map(|p| self.mk_nat(p))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     /// Evaluate an application spine `f a1 a2 ... ak` iteratively!
     /// Uses `short_spine_len` to fill `val_stack` backwards in-place (ZERO expr_stack traffic,
     /// ZERO memset, and ZERO temporary buffer copy when calling `mk_app_from_stack`!).
-    pub fn eval_spine(&mut self, mut id: u32, env: EnvId, sub: u32) -> KResult<ValId> {
+    pub fn eval_spine(&mut self, mut id: u32, env: EnvId, sub: u32) -> FResult<ValId> {
         let mut n = self.node(id);
         let slen = n.short_spine_len();
-        if self.ite_active != 0 && slen == 5 {
+        if unlikely(self.ite_active != 0 && slen == 5) {
             if let Some(v) = self.try_eval_ite(n, env, sub)? {
                 return Ok(v);
             }
@@ -1155,6 +1301,19 @@ impl Kernel {
             n = self.node(id);
         }
         let res = if n.tag == TermTag::Const {
+            if k == 2
+                && self.head_class(n.a) == HC_NAT_OP
+                && !self.is_scratch
+                && !self.deriving
+                && self.nat_seq < self.cur_seq
+            {
+                let va = unsafe { *self.val_stack.get_unchecked(vbase) };
+                let vb = unsafe { *self.val_stack.get_unchecked(vbase + 1) };
+                if let Some(folded) = self.try_fold_u64_nat_op(n.a, va, vb) {
+                    self.val_stack.truncate(vbase);
+                    return Ok(folded);
+                }
+            }
             match self.eval_const_head(id, n, sub) {
                 Ok(head) => self.mk_app_from_stack(head, vbase, vbase + k),
                 Err(e) => Err(e),
@@ -1171,7 +1330,7 @@ impl Kernel {
 
     /// Short-circuit `ite α c h t f` when `ite_active != 0` (expensive declarations).
     #[inline(never)]
-    fn try_eval_ite(&mut self, else_n: Node, env: EnvId, sub: u32) -> KResult<Option<ValId>> {
+    fn try_eval_ite(&mut self, else_n: Node, env: EnvId, sub: u32) -> FResult<Option<ValId>> {
         let then_n = self.node(else_n.a);
         let inst_n = self.node(then_n.a);
         let cond_n = self.node(inst_n.a);
@@ -1229,7 +1388,7 @@ impl Kernel {
 
     /// Instantiate a Binder closure (Lam or Pi) at `arg`.
     #[inline(always)]
-    pub fn enter_binder(&mut self, binder: ValId, arg: ValId) -> KResult<ValId> {
+    pub fn enter_binder(&mut self, binder: ValId, arg: ValId) -> FResult<ValId> {
         let key = pack_u64(binder, arg);
         let h = mix_key(key);
         let raw = self.tables.insts.get(key, h);
@@ -1247,11 +1406,11 @@ impl Kernel {
         arg: ValId,
         key: u64,
         h: u64,
-    ) -> KResult<ValId> {
+    ) -> FResult<ValId> {
         self.rec_depth += 1;
-        if self.rec_depth > MAX_REC_DEPTH {
+        if unlikely(self.rec_depth > MAX_REC_DEPTH) {
             self.rec_depth -= 1;
-            return Err(Verdict::decline("recursion depth limit"));
+            return Err(self.decline("recursion depth limit"));
         }
         let r = self.rec(binder);
         let body = r.a;
@@ -1283,28 +1442,28 @@ impl Kernel {
 
     /// Apply `head` to a single argument `arg`.
     #[inline(always)]
-    pub fn apply1(&mut self, head: ValId, arg: ValId) -> KResult<ValId> {
+    pub fn apply1(&mut self, head: ValId, arg: ValId) -> FResult<ValId> {
         let base = self.val_stack.len();
         self.val_stack.push(arg);
-        let res = self.apply_from_stack(head, base)?;
+        let res = self.apply_from_stack(head, base);
         self.val_stack.truncate(base);
-        Ok(res)
+        res
     }
 
     /// Apply `head` to a slice of arguments.
-    pub fn apply_slice(&mut self, head: ValId, args: &[ValId]) -> KResult<ValId> {
+    pub fn apply_slice(&mut self, head: ValId, args: &[ValId]) -> FResult<ValId> {
         if args.is_empty() {
             return Ok(head);
         }
         let base = self.val_stack.len();
         self.val_stack.extend_from_slice(args);
-        let res = self.apply_from_stack(head, base)?;
+        let res = self.apply_from_stack(head, base);
         self.val_stack.truncate(base);
-        Ok(res)
+        res
     }
 
     /// Apply `head` to `self.val_stack[base..]` (beta-reducing lambdas, flattening App spines).
-    pub fn apply_from_stack(&mut self, mut head: ValId, mut start: usize) -> KResult<ValId> {
+    pub fn apply_from_stack(&mut self, mut head: ValId, mut start: usize) -> FResult<ValId> {
         let end = self.val_stack.len();
         if start >= end {
             return Ok(head);
@@ -1316,7 +1475,7 @@ impl Kernel {
                 ValKind::Binder if !r.is_pi() => {
                     // Beta-reduce chains of lambdas without building intermediate closures
                     // when possible!
-                    let arg = self.val_stack[start];
+                    let arg = unsafe { *self.val_stack.get_unchecked(start) };
                     start += 1;
                     // Fast beta-chain fusion if body is a non-typed Lam and more args remain
                     let mut body = r.a;
@@ -1328,7 +1487,7 @@ impl Kernel {
                         capture = self.push_env(capture, a0);
                         while start < end && bn.tag == TermTag::Lam {
                             self.tick()?;
-                            let next_arg = self.val_stack[start];
+                            let next_arg = unsafe { *self.val_stack.get_unchecked(start) };
                             start += 1;
                             body = bn.b;
                             bn = self.node(body);
@@ -1360,9 +1519,25 @@ impl Kernel {
                         real_head,
                         existing_start,
                         existing_len,
+                        r.is_open(),
                         start,
                         end,
                     );
+                }
+                ValKind::Const => {
+                    if end - start == 2
+                        && self.head_class(r.a) == HC_NAT_OP
+                        && !self.is_scratch
+                        && !self.deriving
+                        && self.nat_seq < self.cur_seq
+                    {
+                        let va = unsafe { *self.val_stack.get_unchecked(start) };
+                        let vb = unsafe { *self.val_stack.get_unchecked(start + 1) };
+                        if let Some(folded) = self.try_fold_u64_nat_op(r.a, va, vb) {
+                            return Ok(folded);
+                        }
+                    }
+                    return self.mk_app_from_stack(head, start, end);
                 }
                 _ => {
                     return self.mk_app_from_stack(head, start, end);
@@ -1409,4 +1584,60 @@ impl Kernel {
             _ => false,
         }
     }
+}
+
+/// Branchless skip-2 environment agreement kernel using `cmove` + BMI2 `shrx`.
+/// Eliminates branch mispredictions across mixed `00` / `01` / `10` / `11` de Bruijn masks.
+#[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+#[inline(always)]
+unsafe fn agree_asm(ptr: *const EnvRec, a: u32, b: u32, mask: u64) -> bool {
+    let res: u32;
+    core::arch::asm!(
+        "2:",
+        "test {a:e}, {a:e}",
+        "jz 4f",
+        "test {b:e}, {b:e}",
+        "jz 4f",
+        "cmp {a:e}, {b:e}",
+        "je 5f",
+        "mov {ra:e}, {a:e}",
+        "shl {ra:r}, 4",
+        "mov {rb:e}, {b:e}",
+        "shl {rb:r}, 4",
+        "test {m:e}, 1",
+        "jz 3f",
+        "mov {t0:e}, dword ptr [{ptr} + {ra}]",
+        "cmp {t0:e}, dword ptr [{ptr} + {rb}]",
+        "jne 4f",
+        "3:",
+        "mov {a:e}, dword ptr [{ptr} + {ra} + 4]",
+        "mov {b:e}, dword ptr [{ptr} + {rb} + 4]",
+        "mov {ra:e}, dword ptr [{ptr} + {ra} + 8]",
+        "mov {rb:e}, dword ptr [{ptr} + {rb} + 8]",
+        "test {m:e}, 2",
+        "cmove {a:e}, {ra:e}",
+        "cmove {b:e}, {rb:e}",
+        "mov {t0:e}, 1",
+        "mov {ra:e}, 2",
+        "cmove {t0:e}, {ra:e}",
+        "shrx {m:r}, {m:r}, {t0:r}",
+        "test {m:r}, {m:r}",
+        "jnz 2b",
+        "5:",
+        "mov {res:e}, 1",
+        "jmp 6f",
+        "4:",
+        "xor {res:e}, {res:e}",
+        "6:",
+        ptr = in(reg) ptr,
+        a = inout(reg) a => _,
+        b = inout(reg) b => _,
+        m = inout(reg) mask => _,
+        ra = out(reg) _,
+        rb = out(reg) _,
+        t0 = out(reg) _,
+        res = lateout(reg) res,
+        options(pure, readonly, nostack),
+    );
+    res != 0
 }

@@ -173,6 +173,33 @@ unsafe fn scan_simple_ascii_str<'a>(
 ) -> Option<(&'a [u8], *const u8)> {
     let start = p;
     let mut q = p;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::{
+            __m256i, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_loadu_si256,
+            _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
+        };
+        let space = _mm256_set1_epi8(0x20i8);
+        let quote = _mm256_set1_epi8(b'"' as i8);
+        let slash = _mm256_set1_epi8(b'\\' as i8);
+        while limit.offset_from(q) >= 32 {
+            let v = _mm256_loadu_si256(q as *const __m256i);
+            let bad = _mm256_cmpgt_epi8(space, v);
+            let is_q = _mm256_cmpeq_epi8(v, quote);
+            let is_s = _mm256_cmpeq_epi8(v, slash);
+            let mask =
+                _mm256_movemask_epi8(_mm256_or_si256(bad, _mm256_or_si256(is_q, is_s))) as u32;
+            if mask != 0 {
+                let hit = q.add(mask.trailing_zeros() as usize);
+                if *hit == b'"' {
+                    let slice = std::slice::from_raw_parts(start, hit.offset_from(start) as usize);
+                    return Some((slice, hit.add(1)));
+                }
+                return None;
+            }
+            q = q.add(32);
+        }
+    }
     while q < limit {
         let c = *q;
         if c == b'"' {
@@ -189,25 +216,33 @@ unsafe fn scan_simple_ascii_str<'a>(
 
 impl Kernel {
     /// Import and check an mmap'd NDJSON file, periodically evicting already-parsed pages
-    /// via `MADV_DONTNEED` and unmapping the file before Phase-2 parallel verification.
+    /// via `MADV_DONTNEED` and unmapping the file before Phase-2 verification.
     pub fn check_mmap(&mut self, guard: crate::sys::MmapGuard) -> KResult<()> {
+        self.defer_decls = true;
         let data = unsafe { std::slice::from_raw_parts(guard.ptr, guard.len) };
-        self.parse_bytes_stream(data, true)?;
+        let parse_res = self.parse_bytes_stream(data, true);
         drop(guard);
-        self.finalize_checks()
+        let res = parse_res.and_then(|()| self.finalize_checks());
+        self.defer_decls = false;
+        res
     }
 
     /// Import and check an in-memory NDJSON byte buffer (e.g. from stdin or fallback read).
     pub fn check_bytes(&mut self, data: &[u8]) -> KResult<()> {
-        self.parse_bytes_stream(data, false)?;
-        self.finalize_checks()
+        self.defer_decls = true;
+        let res = self
+            .parse_bytes_stream(data, false)
+            .and_then(|()| self.finalize_checks());
+        self.defer_decls = false;
+        res
     }
 
     fn finalize_checks(&mut self) -> KResult<()> {
-        if self.threads > 1 && !self.pending_decls.is_empty() {
+        if (self.defer_decls || self.threads > 1) && !self.pending_decls.is_empty() {
             self.finish_parallel_checks()?;
         }
         if let Some(reason) = self.deferred_decline.take() {
+            self.deferred_decline_seq = u32::MAX;
             return Err(Verdict::decline(reason));
         }
         Ok(())
@@ -247,6 +282,38 @@ impl Kernel {
         let mut p = unsafe { base.add(pos) };
         while p < end_ptr {
             while p < safe_ptr {
+                if unsafe { load64(p) } == u64::from_le_bytes(*b"{\"app\":{") {
+                    let run_limit = if is_mmap && next_evict_ptr < safe_ptr {
+                        next_evict_ptr
+                    } else {
+                        safe_ptr
+                    };
+                    let (next_p, apps) = unsafe { self.fast_app_run(p, run_limit)? };
+                    p = next_p;
+                    line_no += apps;
+                    if is_mmap && p >= next_evict_ptr {
+                        let cur_off = unsafe { p.offset_from(base) as usize };
+                        let aligned = cur_off & !4095usize;
+                        if aligned > evicted_end {
+                            unsafe {
+                                crate::sys::madvise(
+                                    base.add(evicted_end) as *mut u8,
+                                    aligned - evicted_end,
+                                    crate::sys::MADV_DONTNEED,
+                                );
+                            }
+                            evicted_end = aligned;
+                        }
+                        next_evict_ptr =
+                            unsafe { base.add((cur_off + EVICT_STRIDE).min(data.len())) };
+                    }
+                    if p >= safe_ptr {
+                        break;
+                    }
+                    if apps > 0 {
+                        continue;
+                    }
+                }
                 line_no += 1;
                 if let Some(next_p) = unsafe { self.try_fast_record(p, end_ptr)? } {
                     p = next_p;
@@ -374,7 +441,7 @@ impl Kernel {
             b'i' => {
                 let b3 = ((w >> 24) & 0xff) as u8;
                 match b3 {
-                    b'e' => self.fast_ie_first(p),
+                    b'e' => self.fast_ie_first(p, end),
                     b'n' => self.fast_in(p, end),
                     b'l' => self.fast_il(p),
                     _ => Ok(None),
@@ -475,7 +542,7 @@ impl Kernel {
                 // `{"ie":...`, `{"in":...`, `{"il":...`
                 let b3 = ((w >> 24) & 0xff) as u8;
                 match b3 {
-                    b'e' => self.fast_ie_first(p),
+                    b'e' => self.fast_ie_first(p, end),
                     b'n' => self.fast_in(p, end),
                     b'l' => self.fast_il(p),
                     _ => Ok(None),
@@ -493,7 +560,25 @@ impl Kernel {
     /// `{"app":{"arg":A,"fn":F},"ie":ID}\n`
     #[inline(always)]
     unsafe fn fast_app(&mut self, p: *const u8) -> KResult<Option<*const u8>> {
-        if load64(p.add(6)) != u64::from_le_bytes(*b":{\"arg\":") {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            use core::arch::x86_64::{
+                __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_setr_epi8,
+            };
+            let prefix = _mm_setr_epi8(
+                b'{' as i8, b'"' as i8, b'a' as i8, b'p' as i8, b'p' as i8, b'"' as i8, b':' as i8,
+                b'{' as i8, b'"' as i8, b'a' as i8, b'r' as i8, b'g' as i8, b'"' as i8, b':' as i8,
+                0, 0,
+            );
+            let v = _mm_loadu_si128(p as *const __m128i);
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, prefix)) & 0x3fff) != 0x3fff {
+                return Ok(None);
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        if load64(p) != u64::from_le_bytes(*b"{\"app\":{")
+            || load64(p.add(6)) != u64::from_le_bytes(*b":{\"arg\":")
+        {
             return Ok(None);
         }
         let Some((arg_raw, q)) = fast_u32(p.add(14)) else {
@@ -520,9 +605,33 @@ impl Kernel {
         Ok(Some(q.add(2)))
     }
 
-    /// `{"ie":ID,"lam":...}` / `{"ie":ID,"letE":...}` / `{"ie":ID,"proj":...}` / `{"ie":ID,"sort":L}`
-    #[inline(always)]
-    unsafe fn fast_ie_first(&mut self, p: *const u8) -> KResult<Option<*const u8>> {
+    #[inline(never)]
+    unsafe fn fast_app_run(
+        &mut self,
+        mut p: *const u8,
+        run_limit: *const u8,
+    ) -> KResult<(*const u8, usize)> {
+        let mut count = 0usize;
+        while p < run_limit {
+            let Some(next_p) = self.fast_app(p)? else {
+                break;
+            };
+            p = next_p;
+            count += 1;
+            #[cfg(target_arch = "x86_64")]
+            if (count & 3) == 0 {
+                core::arch::x86_64::_mm_prefetch(
+                    p.wrapping_add(256) as *const i8,
+                    core::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+        }
+        Ok((p, count))
+    }
+
+    /// `{"ie":ID,"lam":...}` / `{"ie":ID,"letE":...}` / `{"ie":ID,"proj":...}` / `{"ie":ID,"sort":L}` / `natVal` / `strVal` / `mdata`
+    #[inline(never)]
+    unsafe fn fast_ie_first(&mut self, p: *const u8, end: *const u8) -> KResult<Option<*const u8>> {
         let Some(q) = match_bytes(p, b"{\"ie\":") else {
             return Ok(None);
         };
@@ -636,7 +745,7 @@ impl Kernel {
                 Ok(Some(q.add(3)))
             }
             b's' => {
-                // `sort":L}\n`
+                // `sort":L}\n` or `strVal":"..."}\n`
                 if let Some(q) = match_bytes(q2, b"sort\":") {
                     let Some((lev_raw, q)) = fast_u32(q) else {
                         return Ok(None);
@@ -648,14 +757,66 @@ impl Kernel {
                     self.add_node(id_raw, Node::new(TermTag::Sort, lev, 0, 0))?;
                     return Ok(Some(q.add(2)));
                 }
+                if let Some(q) = match_bytes(q2, b"strVal\":\"") {
+                    if q >= end.sub(3) {
+                        return Ok(None);
+                    }
+                    let Some((s_bytes, q)) = scan_simple_ascii_str(q, end.sub(3)) else {
+                        return Ok(None);
+                    };
+                    if *q != b'}' || *q.add(1) != b'\n' {
+                        return Ok(None);
+                    }
+                    let txt = std::str::from_utf8_unchecked(s_bytes).to_owned();
+                    let idx = self.intern_literal(txt);
+                    self.add_node(id_raw, Node::new(TermTag::StrLit, idx, 0, 0))?;
+                    return Ok(Some(q.add(2)));
+                }
                 Ok(None)
+            }
+            b'n' => {
+                // `natVal":"DIGITS"}\n`
+                let Some(q) = match_bytes(q2, b"natVal\":\"") else {
+                    return Ok(None);
+                };
+                if q >= end.sub(3) {
+                    return Ok(None);
+                }
+                let Some((s_bytes, q)) = scan_simple_ascii_str(q, end.sub(3)) else {
+                    return Ok(None);
+                };
+                if *q != b'}' || *q.add(1) != b'\n' {
+                    return Ok(None);
+                }
+                let txt = std::str::from_utf8_unchecked(s_bytes).to_owned();
+                let idx = self.intern_literal(txt);
+                self.add_node(id_raw, Node::new(TermTag::NatLit, idx, 0, 0))?;
+                Ok(Some(q.add(2)))
+            }
+            b'm' => {
+                // `mdata":{"data":[],"expr":E}}\n`
+                let Some(q) = match_bytes(q2, b"mdata\":{\"data\":[],\"expr\":") else {
+                    return Ok(None);
+                };
+                if q >= end.sub(16) {
+                    return Ok(None);
+                }
+                let Some((e_raw, q)) = fast_u32(q) else {
+                    return Ok(None);
+                };
+                if *q != b'}' || *q.add(1) != b'}' || *q.add(2) != b'\n' {
+                    return Ok(None);
+                }
+                let e = self.lookup_exp_term(e_raw)?;
+                self.add_node(id_raw, Node::new(TermTag::Annot, e, 0, 0))?;
+                Ok(Some(q.add(3)))
             }
             _ => Ok(None),
         }
     }
 
     /// `{"forallE":{"binderInfo":"...","body":B,"name":N,"type":T},"ie":ID}\n`
-    #[inline(always)]
+    #[inline(never)]
     unsafe fn fast_forall(&mut self, p: *const u8) -> KResult<Option<*const u8>> {
         let Some(q) = match_bytes(p, b"{\"forallE\":{\"binderInfo\":\"") else {
             return Ok(None);
@@ -742,7 +903,11 @@ impl Kernel {
             return Ok(None);
         }
         let name_id = self.lookup_exp_name(name_raw)?;
-        let us_id = self.levels.intern_list(&us[..nus]);
+        let us_id = if nus == 0 {
+            0
+        } else {
+            self.levels.intern_list(&us[..nus])
+        };
         self.add_node(id_raw, Node::new(TermTag::Const, name_id, us_id, 0))?;
         Ok(Some(q.add(2)))
     }
@@ -1153,8 +1318,25 @@ impl Kernel {
 
 #[inline(always)]
 fn memchr_nl(buf: &[u8], start: usize) -> Option<usize> {
+    let len = buf.len();
     let mut i = start;
-    while i < buf.len() {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::{
+            __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+        };
+        let ptr = buf.as_ptr();
+        let nl = unsafe { _mm256_set1_epi8(b'\n' as i8) };
+        while i + 32 <= len {
+            let v = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+            let m = unsafe { _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, nl)) } as u32;
+            if m != 0 {
+                return Some(i + m.trailing_zeros() as usize);
+            }
+            i += 32;
+        }
+    }
+    while i < len {
         if unsafe { *buf.get_unchecked(i) } == b'\n' {
             return Some(i);
         }
@@ -1174,8 +1356,5 @@ fn strip_cr(s: &[u8]) -> &[u8] {
 
 #[cold]
 fn attach_line(v: Verdict, line: usize) -> Verdict {
-    match v {
-        Verdict::Reject(s) => Verdict::Reject(format!("line {line}: {s}")),
-        Verdict::Decline(s) => Verdict::Decline(format!("line {line}: {s}")),
-    }
+    v.with_line(line)
 }

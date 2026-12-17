@@ -64,16 +64,16 @@ impl Kernel {
 
         self.enter_params(&ps);
         let ty_node = self.lookup_exp_term(d.req("type")?.as_u32()?)?;
-        self.sort_of(ty_node, ENV_EMPTY, 0, true)?;
+        crate::kfast!(self, self.sort_of(ty_node, ENV_EMPTY, 0, true));
 
-        let mut cur = self.eval(ty_node, ENV_EMPTY, 0)?;
+        let mut cur = crate::kfast!(self, self.eval(ty_node, ENV_EMPTY, 0));
         let sort_u = self.mk_sort(u);
         let mut fresh = 0u32;
         let a_var = self.mk_var(fresh, sort_u);
         fresh += 1;
         cur = self.peel_pi_expect(cur, a_var, sort_u)?;
 
-        let cur_pi = self.expect_pi(cur)?;
+        let cur_pi = crate::kfast!(self, self.expect_pi(cur));
         let r_dom = self.rec(cur_pi).b;
         let r_var = self.mk_var(fresh, r_dom);
         fresh += 1;
@@ -84,14 +84,14 @@ impl Kernel {
         fresh += 1;
         let rel1 = self.peel_pi_expect(r_dom, x1, a_var)?;
         let rel2 = self.peel_pi_expect(rel1, x2, a_var)?;
-        if !self.rigid(rel2, prop)? {
+        if !crate::kfast!(self, self.rigid(rel2, prop)) {
             return Err(Verdict::reject("incorrect quotient relation codomain"));
         }
-        cur = self.enter_binder(cur_pi, r_var)?;
+        cur = crate::kfast!(self, self.enter_binder(cur_pi, r_var));
 
         let u_list = self.levels.intern_list(&[u]);
         let q_const = self.mk_const(qid, u_list);
-        let q_app = self.apply_slice(q_const, &[a_var, r_var])?;
+        let q_app = crate::kfast!(self, self.apply_slice(q_const, &[a_var, r_var]));
 
         match kind {
             "type" => {
@@ -99,14 +99,16 @@ impl Kernel {
                 let lifted = self.levels.mk_max(one, u);
                 let s_u = self.mk_sort(u);
                 let s_l = self.mk_sort(lifted);
-                if !(self.rigid(cur, s_u)? || self.rigid(cur, s_l)?) {
+                if !(crate::kfast!(self, self.rigid(cur, s_u))
+                    || crate::kfast!(self, self.rigid(cur, s_l)))
+                {
                     return Err(Verdict::reject("incorrect Quot return sort"));
                 }
             }
             "ctor" => {
                 let a_val = self.mk_var(fresh, a_var);
                 let res = self.peel_pi_expect(cur, a_val, a_var)?;
-                if !self.rigid(res, q_app)? {
+                if !crate::kfast!(self, self.rigid(res, q_app)) {
                     return Err(Verdict::reject("incorrect Quot.mk result type"));
                 }
             }
@@ -117,19 +119,19 @@ impl Kernel {
                 fresh += 1;
                 cur = self.peel_pi_expect(cur, b_var, sort_v)?;
 
-                let cur_pi = self.expect_pi(cur)?;
+                let cur_pi = crate::kfast!(self, self.expect_pi(cur));
                 let f_dom = self.rec(cur_pi).b;
                 let f_var = self.mk_var(fresh, f_dom);
                 fresh += 1;
                 let fa = self.mk_var(fresh, a_var);
                 fresh += 1;
                 let f_cod = self.peel_pi_expect(f_dom, fa, a_var)?;
-                if !self.rigid(f_cod, b_var)? {
+                if !crate::kfast!(self, self.rigid(f_cod, b_var)) {
                     return Err(Verdict::reject("incorrect Quot.lift function type"));
                 }
-                cur = self.enter_binder(cur_pi, f_var)?;
+                cur = crate::kfast!(self, self.enter_binder(cur_pi, f_var));
 
-                let cur_pi = self.expect_pi(cur)?;
+                let cur_pi = crate::kfast!(self, self.expect_pi(cur));
                 let h_dom = self.rec(cur_pi).b;
                 let h_var = self.mk_var(fresh, h_dom);
                 fresh += 1;
@@ -139,40 +141,40 @@ impl Kernel {
                 fresh += 1;
                 let h1 = self.peel_pi_expect(h_dom, ha, a_var)?;
                 let h2 = self.peel_pi_expect(h1, hb, a_var)?;
-                let rab = self.apply_slice(r_var, &[ha, hb])?;
+                let rab = crate::kfast!(self, self.apply_slice(r_var, &[ha, hb]));
                 let hr_v = self.mk_var(fresh, rab);
                 fresh += 1;
                 let h_res = self.peel_pi_expect(h2, hr_v, rab)?;
                 let v_list = self.levels.intern_list(&[v]);
                 let eq_c = self.mk_const(eq_id, v_list);
-                let f_ha = self.apply1(f_var, ha)?;
-                let f_hb = self.apply1(f_var, hb)?;
-                let expected_eq = self.apply_slice(eq_c, &[b_var, f_ha, f_hb])?;
-                if !self.rigid(h_res, expected_eq)? {
+                let f_ha = crate::kfast!(self, self.apply1(f_var, ha));
+                let f_hb = crate::kfast!(self, self.apply1(f_var, hb));
+                let expected_eq = crate::kfast!(self, self.apply_slice(eq_c, &[b_var, f_ha, f_hb]));
+                if !crate::kfast!(self, self.rigid(h_res, expected_eq)) {
                     return Err(Verdict::reject("incorrect Quot.lift proof hypothesis"));
                 }
-                cur = self.enter_binder(cur_pi, h_var)?;
+                cur = crate::kfast!(self, self.enter_binder(cur_pi, h_var));
 
                 let qv = self.mk_var(fresh, q_app);
                 let final_res = self.peel_pi_expect(cur, qv, q_app)?;
-                if !self.rigid(final_res, b_var)? {
+                if !crate::kfast!(self, self.rigid(final_res, b_var)) {
                     return Err(Verdict::reject("incorrect Quot.lift return type"));
                 }
             }
             "ind" => {
-                let cur_pi = self.expect_pi(cur)?;
+                let cur_pi = crate::kfast!(self, self.expect_pi(cur));
                 let p_dom = self.rec(cur_pi).b;
                 let p_var = self.mk_var(fresh, p_dom);
                 fresh += 1;
                 let pq = self.mk_var(fresh, q_app);
                 fresh += 1;
                 let p_cod = self.peel_pi_expect(p_dom, pq, q_app)?;
-                if !self.rigid(p_cod, prop)? {
+                if !crate::kfast!(self, self.rigid(p_cod, prop)) {
                     return Err(Verdict::reject("incorrect Quot.ind motive type"));
                 }
-                cur = self.enter_binder(cur_pi, p_var)?;
+                cur = crate::kfast!(self, self.enter_binder(cur_pi, p_var));
 
-                let cur_pi = self.expect_pi(cur)?;
+                let cur_pi = crate::kfast!(self, self.expect_pi(cur));
                 let h_dom = self.rec(cur_pi).b;
                 let h_var = self.mk_var(fresh, h_dom);
                 fresh += 1;
@@ -180,17 +182,17 @@ impl Kernel {
                 fresh += 1;
                 let h_res = self.peel_pi_expect(h_dom, ha, a_var)?;
                 let mk_c = self.mk_const(self.quot_mk, u_list);
-                let mk_app = self.apply_slice(mk_c, &[a_var, r_var, ha])?;
-                let p_mk = self.apply1(p_var, mk_app)?;
-                if !self.rigid(h_res, p_mk)? {
+                let mk_app = crate::kfast!(self, self.apply_slice(mk_c, &[a_var, r_var, ha]));
+                let p_mk = crate::kfast!(self, self.apply1(p_var, mk_app));
+                if !crate::kfast!(self, self.rigid(h_res, p_mk)) {
                     return Err(Verdict::reject("incorrect Quot.ind minor premise"));
                 }
-                cur = self.enter_binder(cur_pi, h_var)?;
+                cur = crate::kfast!(self, self.enter_binder(cur_pi, h_var));
 
                 let qv = self.mk_var(fresh, q_app);
                 let final_res = self.peel_pi_expect(cur, qv, q_app)?;
-                let p_qv = self.apply1(p_var, qv)?;
-                if !self.rigid(final_res, p_qv)? {
+                let p_qv = crate::kfast!(self, self.apply1(p_var, qv));
+                if !crate::kfast!(self, self.rigid(final_res, p_qv)) {
                     return Err(Verdict::reject("incorrect Quot.ind return type"));
                 }
             }
@@ -223,12 +225,12 @@ impl Kernel {
     }
 
     fn peel_pi_expect(&mut self, t: ValId, var: ValId, expected_dom: ValId) -> KResult<ValId> {
-        let pi = self.expect_pi(t)?;
+        let pi = crate::kfast!(self, self.expect_pi(t));
         let dom = self.rec(pi).b;
-        if !self.rigid(dom, expected_dom)? {
+        if !crate::kfast!(self, self.rigid(dom, expected_dom)) {
             return Err(Verdict::reject("quotient binder domain mismatch"));
         }
-        self.enter_binder(pi, var)
+        Ok(crate::kfast!(self, self.enter_binder(pi, var)))
     }
 
     fn check_quot_eq(&mut self, u: u32, prop: ValId) -> KResult<u32> {
@@ -256,7 +258,7 @@ impl Kernel {
         }
         let u_list = self.levels.intern_list(&[u]);
         let esub = self.levels.intern_sub(ed.params_id, u_list);
-        let mut eqty = self.eval(ed.ty, ENV_EMPTY, esub)?;
+        let mut eqty = crate::kfast!(self, self.eval(ed.ty, ENV_EMPTY, esub));
         let sort_u = self.mk_sort(u);
         let a = self.mk_var(1000, sort_u);
         eqty = self.peel_pi_expect(eqty, a, sort_u)?;
@@ -264,7 +266,7 @@ impl Kernel {
         eqty = self.peel_pi_expect(eqty, x, a)?;
         let y = self.mk_var(1002, a);
         eqty = self.peel_pi_expect(eqty, y, a)?;
-        if !self.rigid(eqty, prop)? {
+        if !crate::kfast!(self, self.rigid(eqty, prop)) {
             return Err(Verdict::reject("invalid Eq return sort"));
         }
         let cd = *self
@@ -272,12 +274,12 @@ impl Kernel {
             .get(st.ctor)
             .ok_or_else(|| Verdict::reject("missing Eq.refl declaration"))?;
         let csub = self.levels.intern_sub(cd.params_id, u_list);
-        let cty = self.eval(cd.ty, ENV_EMPTY, csub)?;
+        let cty = crate::kfast!(self, self.eval(cd.ty, ENV_EMPTY, csub));
         let c1 = self.peel_pi_expect(cty, a, sort_u)?;
         let c2 = self.peel_pi_expect(c1, x, a)?;
         let eq_c = self.mk_const(eq, u_list);
-        let expected = self.apply_slice(eq_c, &[a, x, x])?;
-        if !self.rigid(c2, expected)? {
+        let expected = crate::kfast!(self, self.apply_slice(eq_c, &[a, x, x]));
+        if !crate::kfast!(self, self.rigid(c2, expected)) {
             return Err(Verdict::reject("invalid Eq.refl type"));
         }
         Ok(eq)

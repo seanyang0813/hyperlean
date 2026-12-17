@@ -6,7 +6,7 @@
 
 use crate::ast::TermTag;
 use crate::env::{AlphaNodeEntry, AlphaResultSpan, AlphaShapeSpan, Kernel};
-use crate::error::KResult;
+use crate::error::FResult;
 use crate::tables::{mix_key, SpineSlot};
 use crate::value::{EnvId, ValId, VAL_NONE};
 
@@ -277,10 +277,19 @@ impl Kernel {
         env: EnvId,
         sub: u32,
         mode: u32,
-    ) -> KResult<Option<(AlphaKeyHandle, ValId)>> {
-        if self.alpha.result_count >= ALPHA_RESULT_LIMIT {
+    ) -> FResult<Option<(AlphaKeyHandle, ValId)>> {
+        if self.alpha.disabled {
             return Ok(None);
         }
+        let probes = self.alpha.probes;
+        if (probes >= 4096 && (probes & 4095) == 0 && self.alpha.hits * 20 < probes)
+            || self.alpha.result_count >= ALPHA_RESULT_LIMIT.min(250_000)
+        {
+            self.alpha.disabled = true;
+            self.alpha_on = false;
+            return Ok(None);
+        }
+        self.alpha.probes = probes + 1;
         let Some(entry) = self.alpha_build(id) else {
             return Ok(None);
         };
@@ -321,6 +330,7 @@ impl Kernel {
                     let existing =
                         unsafe { self.alpha.result_keys.get_unchecked(s..s + sp.len as usize) };
                     if existing == key {
+                        self.alpha.hits += 1;
                         self.alpha.key_stack.truncate(stack_base);
                         return Ok(Some((AlphaKeyHandle { stack_base, tag }, sp.val)));
                     }
@@ -389,14 +399,14 @@ impl Kernel {
     }
 
     #[inline(never)]
-    pub fn eval_open_alpha(&mut self, id: u32, env: EnvId, sub: u32) -> KResult<Option<ValId>> {
+    pub fn eval_open_alpha(&mut self, id: u32, env: EnvId, sub: u32) -> FResult<Option<ValId>> {
         let Some((handle, known)) = self.alpha_lookup(id, env, sub, ALPHA_EVAL)? else {
             return Ok(None);
         };
         if known != VAL_NONE {
             return Ok(Some(known));
         }
-        let res = (|| -> KResult<ValId> {
+        let res = (|| -> FResult<ValId> {
             self.tick()?;
             self.eval_spine(id, env, sub)
         })();
@@ -419,14 +429,14 @@ impl Kernel {
         n: crate::ast::Node,
         env: EnvId,
         sub: u32,
-    ) -> KResult<Option<ValId>> {
+    ) -> FResult<Option<ValId>> {
         let Some((handle, known)) = self.alpha_lookup(id, env, sub, ALPHA_EVAL)? else {
             return Ok(None);
         };
         if known != VAL_NONE {
             return Ok(Some(known));
         }
-        let res = (|| -> KResult<ValId> {
+        let res = (|| -> FResult<ValId> {
             let inner = self.trim_env(env, id)?;
             self.tick()?;
             let dom = self.mk_delayed(n.a, inner, sub)?;

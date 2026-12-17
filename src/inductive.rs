@@ -119,30 +119,30 @@ impl Kernel {
     ) -> KResult<(Vec<ValId>, ValId)> {
         let mut vars = Vec::with_capacity(count);
         for _ in 0..count {
-            let pi = self.expect_pi(t)?;
+            let pi = crate::kfast!(self, self.expect_pi(t));
             let dom = self.rec(pi).b;
             let x = self.fresh_var(fresh, dom);
             vars.push(x);
-            t = self.enter_binder(pi, x)?;
+            t = crate::kfast!(self, self.enter_binder(pi, x));
         }
         Ok((vars, t))
     }
 
     fn open_params(&mut self, mut t: ValId, params: &[ValId]) -> KResult<ValId> {
         for &p in params {
-            let pi = self.expect_pi(t)?;
+            let pi = crate::kfast!(self, self.expect_pi(t));
             let dom = self.rec(pi).b;
-            let p_ty = self.value_type(p)?;
-            if !self.rigid(dom, p_ty)? {
+            let p_ty = crate::kfast!(self, self.value_type(p));
+            if !crate::kfast!(self, self.rigid(dom, p_ty)) {
                 return Err(Verdict::reject("inductive parameter type mismatch"));
             }
-            t = self.enter_binder(pi, p)?;
+            t = crate::kfast!(self, self.enter_binder(pi, p));
         }
         Ok(t)
     }
 
     fn peel_binder(&mut self, t: ValId, x: ValId, want_pi: bool) -> KResult<ValId> {
-        let w = self.whnf(t)?;
+        let w = crate::kfast!(self, self.whnf(t));
         let r = self.rec(w);
         if r.kind() != ValKind::Binder || r.is_pi() != want_pi {
             return Err(Verdict::reject(if want_pi {
@@ -151,14 +151,14 @@ impl Kernel {
                 "expected Lam binder"
             }));
         }
-        let dom = self.binder_dom(w)?;
-        let x_ty = self.value_type(x)?;
-        if !self.rigid(dom, x_ty)? {
+        let dom = crate::kfast!(self, self.binder_dom(w));
+        let x_ty = crate::kfast!(self, self.value_type(x));
+        if !crate::kfast!(self, self.rigid(dom, x_ty)) {
             return Err(Verdict::reject(
                 "binder domain mismatch in inductive/recursor",
             ));
         }
-        self.enter_binder(w, x)
+        Ok(crate::kfast!(self, self.enter_binder(w, x)))
     }
 
     fn spine_of(&self, v: ValId) -> (ValId, Vec<ValId>) {
@@ -177,15 +177,15 @@ impl Kernel {
         params: &[ValId],
         ni: usize,
     ) -> KResult<Vec<ValId>> {
-        let w = self.whnf(result)?;
+        let w = crate::kfast!(self, self.whnf(result));
         let (hd, args) = self.spine_of(w);
-        if !self.rigid(hd, family_head)? || args.len() != params.len() + ni {
+        if !crate::kfast!(self, self.rigid(hd, family_head)) || args.len() != params.len() + ni {
             return Err(Verdict::reject(
                 "constructor result does not match inductive family",
             ));
         }
         for (a, &p) in args.iter().zip(params.iter()) {
-            if !self.rigid(*a, p)? {
+            if !crate::kfast!(self, self.rigid(*a, p)) {
                 return Err(Verdict::reject("constructor parameter mismatch"));
             }
         }
@@ -209,7 +209,7 @@ impl Kernel {
         visits: &mut u32,
         overflow: &mut Option<HashSet<ValId>>,
     ) -> KResult<bool> {
-        let v = self.force(v)?;
+        let v = crate::kfast!(self, self.force(v));
         let slot = ((v.wrapping_mul(0x9e37_79b9)) >> 24) as usize;
         if cache[slot] == v {
             return Ok(false);
@@ -256,7 +256,7 @@ impl Kernel {
                 self.mentions_rec(r.b, target, cache, visits, overflow)
             }
             ValKind::Binder => {
-                let dom = self.binder_dom(v)?;
+                let dom = crate::kfast!(self, self.binder_dom(v));
                 if self.mentions_rec(dom, target, cache, visits, overflow)? {
                     return Ok(true);
                 }
@@ -264,8 +264,10 @@ impl Kernel {
                 let x = self.mk_var(1 << 27 | saved_depth, dom);
                 self.enter_unused_binder();
                 let body_res = self.enter_binder(v, x);
-                let res =
-                    body_res.and_then(|b| self.mentions_rec(b, target, cache, visits, overflow));
+                let res = match body_res {
+                    Ok(b) => self.mentions_rec(b, target, cache, visits, overflow),
+                    Err(_) => Err(self.take_err()),
+                };
                 self.restore_depth(saved_depth);
                 res
             }
@@ -301,18 +303,18 @@ impl Kernel {
         if all_arr.len() != 1 || self.lookup_exp_name(all_arr[0].as_u32()?)? != id {
             return Err(Verdict::reject("incorrect inductive 'all' field"));
         }
-        self.sort_of(decl.ty, ENV_EMPTY, 0, true)?;
+        crate::kfast!(self, self.sort_of(decl.ty, ENV_EMPTY, 0, true));
         let us = self.param_levels(&ps);
         let us_id = self.levels.intern_list(&us);
         let family_head = self.mk_const(id, us_id);
         let np = t.req("numParams")?.as_u32()? as usize;
         let ni = t.req("numIndices")?.as_u32()? as usize;
         let mut fresh = 0u32;
-        let ty_val = self.eval(decl.ty, ENV_EMPTY, 0)?;
+        let ty_val = crate::kfast!(self, self.eval(decl.ty, ENV_EMPTY, 0));
         let (params, index_ty) = self.telescope(ty_val, np, &mut fresh)?;
         let (indices, mut terminal) = self.telescope(index_ty, ni, &mut fresh)?;
         if self.val_kind(terminal) != ValKind::Sort {
-            terminal = self.whnf(terminal)?;
+            terminal = crate::kfast!(self, self.whnf(terminal));
         }
         if self.val_kind(terminal) != ValKind::Sort {
             return Err(Verdict::reject("inductive family does not return a Sort"));
@@ -357,8 +359,8 @@ impl Kernel {
             {
                 return Err(Verdict::reject("constructor metadata mismatch"));
             }
-            self.sort_of(cd.ty, ENV_EMPTY, 0, true)?;
-            let cty_val = self.eval(cd.ty, ENV_EMPTY, 0)?;
+            crate::kfast!(self, self.sort_of(cd.ty, ENV_EMPTY, 0, true));
+            let cty_val = crate::kfast!(self, self.eval(cd.ty, ENV_EMPTY, 0));
             let field_ty = self.open_params(cty_val, &params)?;
             let nfields = c.req("numFields")?.as_u32()? as usize;
             let (fields, result) = self.telescope(field_ty, nfields, &mut fresh)?;
@@ -371,7 +373,7 @@ impl Kernel {
             let mut recursive = Vec::new();
             for &x in &fields {
                 let x_ty = self.rec(x).b;
-                let flev = self.value_sort_level(x_ty)?;
+                let flev = crate::kfast!(self, self.value_sort_level(x_ty));
                 if !is_zero {
                     let m = self.levels.mk_max(flev, term_level);
                     if !self.levels.ueq(m, term_level) {
@@ -449,62 +451,62 @@ impl Kernel {
             }
             self.mk_sort(LEVEL_ZERO)
         };
-        self.sort_of(rd.ty, ENV_EMPTY, 0, true)?;
-        let rty_val = self.eval(rd.ty, ENV_EMPTY, 0)?;
+        crate::kfast!(self, self.sort_of(rd.ty, ENV_EMPTY, 0, true));
+        let rty_val = crate::kfast!(self, self.eval(rd.ty, ENV_EMPTY, 0));
         let mut cursor = self.open_params(rty_val, &params)?;
 
         // Motive
-        let c_pi = self.expect_pi(cursor)?;
+        let c_pi = crate::kfast!(self, self.expect_pi(cursor));
         let motive_dom = self.rec(c_pi).b;
         let motive = self.fresh_var(&mut fresh, motive_dom);
-        let fam_params = self.apply_slice(family_head, &params)?;
-        let fam_at = self.apply_slice(fam_params, &indices)?;
+        let fam_params = crate::kfast!(self, self.apply_slice(family_head, &params));
+        let fam_at = crate::kfast!(self, self.apply_slice(fam_params, &indices));
         let major = self.fresh_var(&mut fresh, fam_at);
         let m_body = self.open_params(motive_dom, &indices)?;
         let m_ret = self.peel_binder(m_body, major, true)?;
-        if !self.rigid(m_ret, target_sort)? {
+        if !crate::kfast!(self, self.rigid(m_ret, target_sort)) {
             return Err(Verdict::reject("incorrect motive return sort"));
         }
-        cursor = self.enter_binder(c_pi, motive)?;
+        cursor = crate::kfast!(self, self.enter_binder(c_pi, motive));
 
         // Minors
         let mut minors = Vec::with_capacity(ctor_infos.len());
         for ci in &ctor_infos {
-            let mpi = self.expect_pi(cursor)?;
+            let mpi = crate::kfast!(self, self.expect_pi(cursor));
             let mdom = self.rec(mpi).b;
             let minor_v = self.fresh_var(&mut fresh, mdom);
             let mut m = self.open_params(mdom, &ci.fields)?;
             for (x, binders, rec_args) in &ci.recursive {
-                let ih_pi = self.expect_pi(m)?;
+                let ih_pi = crate::kfast!(self, self.expect_pi(m));
                 let ih_dom = self.rec(ih_pi).b;
                 let ih = self.fresh_var(&mut fresh, ih_dom);
                 let ih_target = self.open_params(ih_dom, binders)?;
-                let mot_at = self.apply_slice(motive, rec_args)?;
-                let x_app = self.apply_slice(*x, binders)?;
-                let expected_ih = self.apply1(mot_at, x_app)?;
-                if !self.rigid(ih_target, expected_ih)? {
+                let mot_at = crate::kfast!(self, self.apply_slice(motive, rec_args));
+                let x_app = crate::kfast!(self, self.apply_slice(*x, binders));
+                let expected_ih = crate::kfast!(self, self.apply1(mot_at, x_app));
+                if !crate::kfast!(self, self.rigid(ih_target, expected_ih)) {
                     return Err(Verdict::reject("incorrect induction hypothesis in minor"));
                 }
-                m = self.enter_binder(ih_pi, ih)?;
+                m = crate::kfast!(self, self.enter_binder(ih_pi, ih));
             }
             let ctor_c = self.mk_const(ci.cid, us_id);
-            let ctor_p = self.apply_slice(ctor_c, &params)?;
-            let ctor_app = self.apply_slice(ctor_p, &ci.fields)?;
-            let mot_out = self.apply_slice(motive, &ci.out_indices)?;
-            let expected_minor_ret = self.apply1(mot_out, ctor_app)?;
-            if !self.rigid(m, expected_minor_ret)? {
+            let ctor_p = crate::kfast!(self, self.apply_slice(ctor_c, &params));
+            let ctor_app = crate::kfast!(self, self.apply_slice(ctor_p, &ci.fields));
+            let mot_out = crate::kfast!(self, self.apply_slice(motive, &ci.out_indices));
+            let expected_minor_ret = crate::kfast!(self, self.apply1(mot_out, ctor_app));
+            if !crate::kfast!(self, self.rigid(m, expected_minor_ret)) {
                 return Err(Verdict::reject("incorrect minor premise result type"));
             }
             minors.push(minor_v);
-            cursor = self.enter_binder(mpi, minor_v)?;
+            cursor = crate::kfast!(self, self.enter_binder(mpi, minor_v));
         }
 
         // Recursor final result
         let res_body = self.open_params(cursor, &indices)?;
         let res_final = self.peel_binder(res_body, major, true)?;
-        let mot_idx = self.apply_slice(motive, &indices)?;
-        let expected_res = self.apply1(mot_idx, major)?;
-        if !self.rigid(res_final, expected_res)? {
+        let mot_idx = crate::kfast!(self, self.apply_slice(motive, &indices));
+        let expected_res = crate::kfast!(self, self.apply1(mot_idx, major));
+        if !crate::kfast!(self, self.rigid(res_final, expected_res)) {
             return Err(Verdict::reject("incorrect recursor return type"));
         }
         self.shared_mut().decls.insert(rid, rd);
@@ -517,7 +519,7 @@ impl Kernel {
         prefix.push(motive);
         prefix.extend_from_slice(&minors);
         let rec_const = self.mk_const(rid, rus_id);
-        let rec_applied = self.apply_slice(rec_const, &prefix)?;
+        let rec_applied = crate::kfast!(self, self.apply_slice(rec_const, &prefix));
 
         let rules_json = r.req("rules")?.as_arr()?;
         if rules_json.len() != ctor_infos.len() {
@@ -540,8 +542,8 @@ impl Kernel {
             }
             let rhs = self.lookup_exp_term(rule.req("rhs")?.as_u32()?)?;
             self.enter_params(&rps);
-            self.infer(rhs, ENV_EMPTY, 0, true)?;
-            let mut body = self.eval(rhs, ENV_EMPTY, 0)?;
+            crate::kfast!(self, self.infer(rhs, ENV_EMPTY, 0, true));
+            let mut body = crate::kfast!(self, self.eval(rhs, ENV_EMPTY, 0));
             for &x in &prefix {
                 body = self.peel_binder(body, x, false)?;
             }
@@ -549,11 +551,13 @@ impl Kernel {
                 body = self.peel_binder(body, x, false)?;
             }
             let (bh, bargs) = self.spine_of(body);
-            if !self.rigid(bh, minors[cidx])? || bargs.len() != nf + ci.recursive.len() {
+            if !crate::kfast!(self, self.rigid(bh, minors[cidx]))
+                || bargs.len() != nf + ci.recursive.len()
+            {
                 return Err(Verdict::reject("incorrect computation rule body"));
             }
             for (a, &f) in bargs[..nf].iter().zip(ci.fields.iter()) {
-                if !self.rigid(*a, f)? {
+                if !crate::kfast!(self, self.rigid(*a, f)) {
                     return Err(Verdict::reject("incorrect computation rule field arg"));
                 }
             }
@@ -562,20 +566,26 @@ impl Kernel {
                 for &y in binders {
                     hyp = self.peel_binder(hyp, y, false)?;
                 }
-                let rec_at = self.apply_slice(rec_applied, rec_args)?;
-                let x_at = self.apply_slice(*x, binders)?;
-                let expected_call = self.apply1(rec_at, x_at)?;
-                if !self.rigid(hyp, expected_call)? {
+                let rec_at = crate::kfast!(self, self.apply_slice(rec_applied, rec_args));
+                let x_at = crate::kfast!(self, self.apply_slice(*x, binders));
+                let expected_call = crate::kfast!(self, self.apply1(rec_at, x_at));
+                if !crate::kfast!(self, self.rigid(hyp, expected_call)) {
                     return Err(Verdict::reject(
                         "incorrect recursive call in computation rule",
                     ));
                 }
             }
-            let direct = if ci.recursive.is_empty() {
-                Some(Vec::new())
-            } else {
-                None
-            };
+            let direct = ci
+                .recursive
+                .iter()
+                .map(|(x, binders, rec_args)| {
+                    if !binders.is_empty() || !rec_args.is_empty() {
+                        return None;
+                    }
+                    let fi = ci.fields.iter().position(|f| *f == *x)?;
+                    Some((fi as u32, rid))
+                })
+                .collect::<Option<Vec<(u32, u32)>>>();
             rules_out.push(ComputationRule {
                 ctor_id: cid,
                 nfields: nf as u32,
@@ -684,7 +694,7 @@ impl Kernel {
         ni: usize,
         fresh: &mut u32,
     ) -> KResult<(Vec<ValId>, Vec<ValId>)> {
-        let mut target = self.whnf(ty)?;
+        let mut target = crate::kfast!(self, self.whnf(ty));
         let mut binders = Vec::new();
         while self.val_kind(target) == ValKind::Binder && self.rec(target).is_pi() {
             let dom = self.rec(target).b;
@@ -693,10 +703,10 @@ impl Kernel {
             }
             let y = self.fresh_var(fresh, dom);
             binders.push(y);
-            let next = self.enter_binder(target, y)?;
-            target = self.whnf(next)?;
+            let next = crate::kfast!(self, self.enter_binder(target, y));
+            target = crate::kfast!(self, self.whnf(next));
         }
-        let ft = self.force(target)?;
+        let ft = crate::kfast!(self, self.force(target));
         let hd = self.head_val(ft);
         let hr = self.rec(hd);
         if hr.kind() != ValKind::Const || hr.a != id {
@@ -732,9 +742,9 @@ impl Kernel {
         let np = first_t.req("numParams")?.as_u32()? as usize;
         let naux = first_t.req("numNested")?.as_u32()? as usize;
         let (first_id, first_decl, first_ps) = self.parse_ind_decl(first_t)?;
-        self.sort_of(first_decl.ty, ENV_EMPTY, 0, true)?;
+        crate::kfast!(self, self.sort_of(first_decl.ty, ENV_EMPTY, 0, true));
         let mut fresh = 0u32;
-        let first_ty_val = self.eval(first_decl.ty, ENV_EMPTY, 0)?;
+        let first_ty_val = crate::kfast!(self, self.eval(first_decl.ty, ENV_EMPTY, 0));
         let (outer_params, _) = self.telescope(first_ty_val, np, &mut fresh)?;
         let one = self.levels.mk_succ(LEVEL_ZERO);
 
@@ -771,21 +781,21 @@ impl Kernel {
                 if d_j.params_id != first_decl.params_id {
                     return Err(Verdict::reject("inconsistent mutual universe params"));
                 }
-                self.sort_of(d_j.ty, ENV_EMPTY, 0, true)?;
+                crate::kfast!(self, self.sort_of(d_j.ty, ENV_EMPTY, 0, true));
                 (id_j, d_j)
             };
-            let fty = self.eval(fd.ty, ENV_EMPTY, 0)?;
+            let fty = crate::kfast!(self, self.eval(fd.ty, ENV_EMPTY, 0));
             let idx_ty = self.open_params(fty, &outer_params)?;
             let ni = t.req("numIndices")?.as_u32()? as usize;
             let (vars, res) = self.telescope(idx_ty, ni, &mut fresh)?;
-            let res_w = self.whnf(res)?;
+            let res_w = crate::kfast!(self, self.whnf(res));
             if self.val_kind(res_w) != ValKind::Sort {
                 return Err(Verdict::reject("mutual inductive does not return Sort"));
             }
             sorts.push(self.rec(res_w).a);
             fam_indices.push(vars);
             let fc = self.mk_const(fid, first_us_id);
-            let fapp = self.apply_slice(fc, &outer_params)?;
+            let fapp = crate::kfast!(self, self.apply_slice(fc, &outer_params));
             families.push(fapp);
             outer_decls.push((fid, fd));
             let cl_arr = t.req("ctors")?.as_arr()?;
@@ -833,7 +843,7 @@ impl Kernel {
                         "incorrect mutual/nested constructor metadata",
                     ));
                 }
-                self.sort_of(cd.ty, ENV_EMPTY, 0, true)?;
+                crate::kfast!(self, self.sort_of(cd.ty, ENV_EMPTY, 0, true));
                 let nf = cj.req("numFields")?.as_u32()? as usize;
                 ctor_meta_map.insert(cid, (cd, nf));
             }
@@ -862,17 +872,17 @@ impl Kernel {
                         .ok_or_else(|| Verdict::reject("missing nested container ctor"))?
                 };
                 let csub = self.levels.intern_sub(cd.params_id, head_levels);
-                let mut cur = self.eval(cd.ty, ENV_EMPTY, csub)?;
+                let mut cur = crate::kfast!(self, self.eval(cd.ty, ENV_EMPTY, csub));
                 if index < nouter {
                     cur = self.open_params(cur, &outer_params)?;
                 } else {
                     for &p in &fam_params {
-                        let pi = self.expect_pi(cur)?;
-                        cur = self.enter_binder(pi, p)?;
+                        let pi = crate::kfast!(self, self.expect_pi(cur));
+                        cur = crate::kfast!(self, self.enter_binder(pi, p));
                     }
                 }
                 let ctor_c = self.mk_const(cid, head_levels);
-                let ctor_applied = self.apply_slice(ctor_c, &fam_params)?;
+                let ctor_applied = crate::kfast!(self, self.apply_slice(ctor_c, &fam_params));
 
                 let mut fields = Vec::new();
                 let mut recursive = Vec::new();
@@ -882,7 +892,7 @@ impl Kernel {
                     let x = self.fresh_var(&mut fresh, fty);
                     fields.push(x);
                     if index < nouter && !sort_is_zero {
-                        let flev = self.value_sort_level(fty)?;
+                        let flev = crate::kfast!(self, self.value_sort_level(fty));
                         let m = self.levels.mk_max(flev, sorts[index]);
                         if !self.levels.ueq(m, sorts[index]) {
                             return Err(Verdict::reject(
@@ -916,7 +926,7 @@ impl Kernel {
                             indices: rec_args,
                         });
                     }
-                    cur = self.enter_binder(cur, x)?;
+                    cur = crate::kfast!(self, self.enter_binder(cur, x));
                 }
                 let out_idx =
                     self.mutual_indices(cur, families[index], fam_indices[index].len(), &ids)?;
@@ -1016,8 +1026,8 @@ impl Kernel {
             {
                 return Err(Verdict::reject("incorrect nested recursor metadata"));
             }
-            self.sort_of(rd.ty, ENV_EMPTY, 0, true)?;
-            let rty = self.eval(rd.ty, ENV_EMPTY, 0)?;
+            crate::kfast!(self, self.sort_of(rd.ty, ENV_EMPTY, 0, true));
+            let rty = crate::kfast!(self, self.eval(rd.ty, ENV_EMPTY, 0));
             let mut cursor = self.open_params(rty, &outer_params)?;
             let (motives, next_cur) = self.telescope(cursor, nm, &mut fresh)?;
             cursor = next_cur;
@@ -1028,12 +1038,12 @@ impl Kernel {
                 self.mk_sort(u0)
             };
             for j in 0..nm {
-                let fam_at = self.apply_slice(families[j], &fam_indices[j])?;
+                let fam_at = crate::kfast!(self, self.apply_slice(families[j], &fam_indices[j]));
                 let x = self.fresh_var(&mut fresh, fam_at);
                 let m_dom = self.rec(motives[j]).b;
                 let mb = self.open_params(m_dom, &fam_indices[j])?;
                 let mr = self.peel_binder(mb, x, true)?;
-                if !self.rigid(mr, target_sort)? {
+                if !crate::kfast!(self, self.rigid(mr, target_sort)) {
                     return Err(Verdict::reject("nested motive sort mismatch"));
                 }
             }
@@ -1045,33 +1055,34 @@ impl Kernel {
                     let mut m = self.open_params(self.rec(ms[mi]).b, &spec.fields)?;
                     mi += 1;
                     for rf in &spec.recursive {
-                        let ih_pi = self.expect_pi(m)?;
+                        let ih_pi = crate::kfast!(self, self.expect_pi(m));
                         let ih_dom = self.rec(ih_pi).b;
                         let ih = self.fresh_var(&mut fresh, ih_dom);
                         let ih_target = self.open_params(ih_dom, &rf.binders)?;
-                        let mot_at = self.apply_slice(motives[rf.target], &rf.indices)?;
-                        let f_at = self.apply_slice(rf.field, &rf.binders)?;
-                        let exp_ih = self.apply1(mot_at, f_at)?;
-                        if !self.rigid(ih_target, exp_ih)? {
+                        let mot_at =
+                            crate::kfast!(self, self.apply_slice(motives[rf.target], &rf.indices));
+                        let f_at = crate::kfast!(self, self.apply_slice(rf.field, &rf.binders));
+                        let exp_ih = crate::kfast!(self, self.apply1(mot_at, f_at));
+                        if !crate::kfast!(self, self.rigid(ih_target, exp_ih)) {
                             return Err(Verdict::reject("incorrect nested induction hypothesis"));
                         }
-                        m = self.enter_binder(ih_pi, ih)?;
+                        m = crate::kfast!(self, self.enter_binder(ih_pi, ih));
                     }
-                    let mot_res = self.apply_slice(motives[j], &spec.indices)?;
-                    let ctor_app = self.apply_slice(spec.ctor, &spec.fields)?;
-                    let exp_m = self.apply1(mot_res, ctor_app)?;
-                    if !self.rigid(m, exp_m)? {
+                    let mot_res = crate::kfast!(self, self.apply_slice(motives[j], &spec.indices));
+                    let ctor_app = crate::kfast!(self, self.apply_slice(spec.ctor, &spec.fields));
+                    let exp_m = crate::kfast!(self, self.apply1(mot_res, ctor_app));
+                    if !crate::kfast!(self, self.rigid(m, exp_m)) {
                         return Err(Verdict::reject("incorrect nested minor premise"));
                     }
                 }
             }
-            let fam_i_at = self.apply_slice(families[i], &fam_indices[i])?;
+            let fam_i_at = crate::kfast!(self, self.apply_slice(families[i], &fam_indices[i]));
             let major = self.fresh_var(&mut fresh, fam_i_at);
             let res_b = self.open_params(cursor, &fam_indices[i])?;
             let res_f = self.peel_binder(res_b, major, true)?;
-            let mot_i = self.apply_slice(motives[i], &fam_indices[i])?;
-            let exp_res = self.apply1(mot_i, major)?;
-            if !self.rigid(res_f, exp_res)? {
+            let mot_i = crate::kfast!(self, self.apply_slice(motives[i], &fam_indices[i]));
+            let exp_res = crate::kfast!(self, self.apply1(mot_i, major));
+            if !crate::kfast!(self, self.rigid(res_f, exp_res)) {
                 return Err(Verdict::reject("incorrect nested recursor result"));
             }
             self.shared_mut().decls.insert(rid, rd);
@@ -1084,7 +1095,7 @@ impl Kernel {
             self.enter_params(rps);
             let rus = self.param_levels(rps);
             let rus_id = self.levels.intern_list(&rus);
-            let rty = self.eval(rd.ty, ENV_EMPTY, 0)?;
+            let rty = crate::kfast!(self, self.eval(rd.ty, ENV_EMPTY, 0));
             let c1 = self.open_params(rty, &outer_params)?;
             let (rest, _) = self.telescope(c1, nm + total_minors, &mut fresh)?;
             let mut prefix = Vec::with_capacity(np + rest.len());
@@ -1093,7 +1104,7 @@ impl Kernel {
             let mut rec_vals = Vec::with_capacity(nm);
             for &rn in &rec_names {
                 let rc = self.mk_const(rn, rus_id);
-                rec_vals.push(self.apply_slice(rc, &prefix)?);
+                rec_vals.push(crate::kfast!(self, self.apply_slice(rc, &prefix)));
             }
             let minor_offset = np + nm + minors[..i].iter().map(|g| g.len()).sum::<usize>();
             let rules_json = rj.req("rules")?.as_arr()?;
@@ -1116,8 +1127,8 @@ impl Kernel {
                     return Err(Verdict::reject("incorrect nested rule nfields"));
                 }
                 let rhs = self.lookup_exp_term(rule.req("rhs")?.as_u32()?)?;
-                self.infer(rhs, ENV_EMPTY, 0, true)?;
-                let mut body = self.eval(rhs, ENV_EMPTY, 0)?;
+                crate::kfast!(self, self.infer(rhs, ENV_EMPTY, 0, true));
+                let mut body = crate::kfast!(self, self.eval(rhs, ENV_EMPTY, 0));
                 for &x in &prefix {
                     body = self.peel_binder(body, x, false)?;
                 }
@@ -1125,13 +1136,13 @@ impl Kernel {
                     body = self.peel_binder(body, x, false)?;
                 }
                 let (bh, bargs) = self.spine_of(body);
-                if !self.rigid(bh, prefix[minor_offset + j])?
+                if !crate::kfast!(self, self.rigid(bh, prefix[minor_offset + j]))
                     || bargs.len() != nf + spec.recursive.len()
                 {
                     return Err(Verdict::reject("incorrect nested computation rule body"));
                 }
                 for (a, &f) in bargs[..nf].iter().zip(spec.fields.iter()) {
-                    if !self.rigid(*a, f)? {
+                    if !crate::kfast!(self, self.rigid(*a, f)) {
                         return Err(Verdict::reject("incorrect nested rule field arg"));
                     }
                 }
@@ -1140,18 +1151,26 @@ impl Kernel {
                     for &y in &rf.binders {
                         hyp = self.peel_binder(hyp, y, false)?;
                     }
-                    let rv_at = self.apply_slice(rec_vals[rf.target], &rf.indices)?;
-                    let f_at = self.apply_slice(rf.field, &rf.binders)?;
-                    let expected_call = self.apply1(rv_at, f_at)?;
-                    if !self.rigid(hyp, expected_call)? {
+                    let rv_at =
+                        crate::kfast!(self, self.apply_slice(rec_vals[rf.target], &rf.indices));
+                    let f_at = crate::kfast!(self, self.apply_slice(rf.field, &rf.binders));
+                    let expected_call = crate::kfast!(self, self.apply1(rv_at, f_at));
+                    if !crate::kfast!(self, self.rigid(hyp, expected_call)) {
                         return Err(Verdict::reject("incorrect nested recursive call"));
                     }
                 }
-                let direct = if spec.recursive.is_empty() {
-                    Some(Vec::new())
-                } else {
-                    None
-                };
+                let direct = spec
+                    .recursive
+                    .iter()
+                    .map(|rf| {
+                        if !rf.binders.is_empty() || !rf.indices.is_empty() {
+                            return None;
+                        }
+                        let fi = spec.fields.iter().position(|&f| f == rf.field)?;
+                        let target_rec = *rec_names.get(rf.target)?;
+                        Some((fi as u32, target_rec))
+                    })
+                    .collect::<Option<Vec<(u32, u32)>>>();
                 rules_out.push(ComputationRule {
                     ctor_id: cid,
                     nfields: nf as u32,
@@ -1221,7 +1240,7 @@ impl Kernel {
     }
 
     fn nested_head(&mut self, ty: ValId, ids: &[u32]) -> KResult<bool> {
-        let ft = self.force(ty)?;
+        let ft = crate::kfast!(self, self.force(ty));
         let hd = self.head_val(ft);
         let hr = self.rec(hd);
         Ok(hr.kind() == ValKind::Const && (ids.contains(&hr.a) || self.families.contains(hr.a)))
@@ -1242,11 +1261,11 @@ impl Kernel {
                 }
                 let y = self.fresh_var(fresh, dom);
                 binders.push(y);
-                ty = self.enter_binder(ty, y)?;
+                ty = crate::kfast!(self, self.enter_binder(ty, y));
             } else if self.nested_head(ty, ids)? {
                 return Ok((binders, ty));
             } else {
-                ty = self.whnf(ty)?;
+                ty = crate::kfast!(self, self.whnf(ty));
                 if !((self.val_kind(ty) == ValKind::Binder && self.rec(ty).is_pi())
                     || self.nested_head(ty, ids)?)
                 {
@@ -1317,9 +1336,9 @@ impl Kernel {
             }
         }
         let c_params = &args[..c_np];
-        let key = self.apply_slice(hd, c_params)?;
+        let key = crate::kfast!(self, self.apply_slice(hd, c_params));
         for (idx, &f) in families.iter().enumerate() {
-            if self.rigid(key, f)? {
+            if crate::kfast!(self, self.rigid(key, f)) {
                 return Ok((idx, idx_args));
             }
         }
@@ -1334,10 +1353,10 @@ impl Kernel {
             .get(container_name)
             .ok_or_else(|| Verdict::reject("missing container declaration"))?;
         let c_sub = self.levels.intern_sub(c_decl.params_id, hr.b);
-        let mut cur = self.eval(c_decl.ty, ENV_EMPTY, c_sub)?;
+        let mut cur = crate::kfast!(self, self.eval(c_decl.ty, ENV_EMPTY, c_sub));
         for &p in c_params {
-            let pi = self.expect_pi(cur)?;
-            cur = self.enter_binder(pi, p)?;
+            let pi = crate::kfast!(self, self.expect_pi(cur));
+            cur = crate::kfast!(self, self.enter_binder(pi, p));
         }
         let (c_idx_vars, _) = self.telescope(cur, c_ni, fresh)?;
         families.push(key);
@@ -1357,7 +1376,7 @@ impl Kernel {
         outer_families: &[ValId],
         ids: &[u32],
     ) -> KResult<bool> {
-        let v = self.force(v)?;
+        let v = crate::kfast!(self, self.force(v));
         let hd = self.head_val(v);
         let hr = self.rec(hd);
         if hr.kind() == ValKind::Const {
@@ -1369,7 +1388,7 @@ impl Kernel {
         match r.kind() {
             ValKind::Var => Ok(allowed.contains(&v)),
             ValKind::Binder => {
-                let dom = self.binder_dom(v)?;
+                let dom = crate::kfast!(self, self.binder_dom(v));
                 if self.mentions_any(dom, ids)? {
                     return Ok(false);
                 }
@@ -1379,7 +1398,7 @@ impl Kernel {
                 let x = self.mk_var(allowed.len() as u32 + 100_000, dom);
                 let mut ext = allowed.to_vec();
                 ext.push(x);
-                let body = self.enter_binder(v, x)?;
+                let body = crate::kfast!(self, self.enter_binder(v, x));
                 self.container_param_ok(body, &ext, outer_families, ids)
             }
             ValKind::App => {
@@ -1402,7 +1421,7 @@ impl Kernel {
     }
 
     fn uniform_occurrence(&mut self, v: ValId, family: ValId) -> KResult<bool> {
-        if self.rigid(v, family)? {
+        if crate::kfast!(self, self.rigid(v, family)) {
             return Ok(true);
         }
         let (_, fparams) = self.spine_of(family);
@@ -1411,7 +1430,7 @@ impl Kernel {
             return Ok(false);
         }
         for (&a, &b) in vargs.iter().zip(fparams.iter()) {
-            if !self.rigid(a, b)? {
+            if !crate::kfast!(self, self.rigid(a, b)) {
                 return Err(Verdict::reject("nonuniform inductive parameter"));
             }
         }

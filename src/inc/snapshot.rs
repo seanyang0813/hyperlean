@@ -287,5 +287,6 @@ impl SnapshotState {
         self.export_maps.restore(k);
         k.cur_seq = u32::MAX;
         k.deferred_decline = None;
+        k.deferred_decline_seq = u32::MAX;
     }
 }

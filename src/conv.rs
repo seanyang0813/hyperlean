@@ -1,6 +1,6 @@
 use crate::ast::{Declaration, TermTag, HINT_ABBREV, HINT_OPAQUE};
-use crate::env::{ordered_pair, pack_u64, Kernel, CHEAP_PROBE_BUDGET, PROBE_BUDGET};
-use crate::error::KResult;
+use crate::env::{ordered_pair, pack_u64, Kernel, CHEAP_PROBE_BUDGET, HC_NAT_OP, PROBE_BUDGET};
+use crate::error::FResult;
 use crate::tables::mix_key;
 use crate::value::{EnvId, ValId, ValKind, ValRec, ENV_EMPTY, VAL_NONE};
 
@@ -14,7 +14,7 @@ const VERDICT_POS: u64 = u64::MAX;
 impl Kernel {
     /// Full definitional equality check (`def_eq`), memoized in `tables.verdicts`.
     #[inline(always)]
-    pub fn def_eq(&mut self, t: ValId, s: ValId) -> KResult<bool> {
+    pub fn def_eq(&mut self, t: ValId, s: ValId) -> FResult<bool> {
         if t == s {
             return Ok(true);
         }
@@ -34,12 +34,12 @@ impl Kernel {
 
     /// Alias used by inductive/quotient validation (rigid equality = def_eq).
     #[inline(always)]
-    pub fn rigid(&mut self, t: ValId, s: ValId) -> KResult<bool> {
+    pub fn rigid(&mut self, t: ValId, s: ValId) -> FResult<bool> {
         self.def_eq(t, s)
     }
 
     #[inline(never)]
-    fn def_eq_slow(&mut self, t: ValId, s: ValId, key: u64, h: u64) -> KResult<bool> {
+    fn def_eq_slow(&mut self, t: ValId, s: ValId, key: u64, h: u64) -> FResult<bool> {
         self.tick()?;
         let t = self.force(t)?;
         let s = self.force(s)?;
@@ -189,11 +189,21 @@ impl Kernel {
         }
         let sa = ra.b as usize;
         let sb = rb.b as usize;
+        debug_assert!(sa + n <= self.store.args.len() && sb + n <= self.store.args.len());
+        if n >= 4
+            && unsafe {
+                let pa = self.store.args.as_ptr().add(sa);
+                let pb = self.store.args.as_ptr().add(sb);
+                crate::eval::eq_val_slices(pa, pb, n)
+            }
+        {
+            return true;
+        }
         // Right-to-left argument order (Courant & Leroy POPL 2026 §2; Rocq conv_vec):
         // discriminating payload arguments sit to the right of shared type/instance parameters.
         for i in (0..n).rev() {
-            let x = self.store.args[sa + i];
-            let y = self.store.args[sb + i];
+            let x = unsafe { *self.store.args.get_unchecked(sa + i) };
+            let y = unsafe { *self.store.args.get_unchecked(sb + i) };
             if x == y {
                 continue;
             }
@@ -224,7 +234,7 @@ impl Kernel {
         true
     }
 
-    fn def_eq_core(&mut self, t: ValId, s: ValId) -> KResult<bool> {
+    fn def_eq_core(&mut self, t: ValId, s: ValId) -> FResult<bool> {
         if let Some(q) = self.quick_def_eq(t, s)? {
             return Ok(q);
         }
@@ -249,7 +259,7 @@ impl Kernel {
         self.def_eq_distinct(t1, s1)
     }
 
-    fn quick_def_eq(&mut self, t: ValId, s: ValId) -> KResult<Option<bool>> {
+    fn quick_def_eq(&mut self, t: ValId, s: ValId) -> FResult<Option<bool>> {
         if t == s {
             return Ok(Some(true));
         }
@@ -278,7 +288,7 @@ impl Kernel {
         Ok(None)
     }
 
-    fn def_eq_pi(&mut self, t: ValId, s: ValId) -> KResult<bool> {
+    fn def_eq_pi(&mut self, t: ValId, s: ValId) -> FResult<bool> {
         let rt = self.rec(t);
         let rs = self.rec(s);
         if !self.def_eq(rt.b, rs.b)? {
@@ -297,7 +307,7 @@ impl Kernel {
         res
     }
 
-    fn def_eq_lam(&mut self, t: ValId, s: ValId) -> KResult<bool> {
+    fn def_eq_lam(&mut self, t: ValId, s: ValId) -> FResult<bool> {
         let rt = self.rec(t);
         let rs = self.rec(s);
         if rt.a == rs.a && rt.d() == rs.d() && rt.is_typed() == rs.is_typed() && rt.c == rs.c {
@@ -321,11 +331,27 @@ impl Kernel {
         let r = self.rec(v);
         match r.kind() {
             ValKind::Sort | ValKind::Nat | ValKind::BigNat | ValKind::Str => true,
+            ValKind::Var => self.val_kind(r.b) == ValKind::Sort,
             ValKind::Binder => r.is_pi(),
-            ValKind::Const => self.non_proof_head(r.a, 0),
+            ValKind::Const => {
+                if let Some(cm) = self.constructors.get(r.a) {
+                    if cm.non_prop && cm.nparams + cm.nfields == 0 {
+                        return true;
+                    }
+                }
+                self.non_proof_head(r.a, 0)
+            }
             ValKind::App => {
                 let hr = self.rec(r.a);
-                hr.kind() == ValKind::Const && self.non_proof_head(hr.a, r.d())
+                if hr.kind() != ValKind::Const {
+                    return false;
+                }
+                if let Some(cm) = self.constructors.get(hr.a) {
+                    if cm.non_prop && r.d() == cm.nparams + cm.nfields {
+                        return true;
+                    }
+                }
+                self.non_proof_head(hr.a, r.d())
             }
             _ => false,
         }
@@ -416,10 +442,10 @@ impl Kernel {
             return false;
         }
         let hr = self.rec(r.a);
-        hr.kind() == ValKind::Const && self.native_nat_ops.contains(hr.a)
+        hr.kind() == ValKind::Const && self.head_class(hr.a) == HC_NAT_OP
     }
 
-    fn def_eq_distinct(&mut self, t: ValId, s: ValId) -> KResult<bool> {
+    fn def_eq_distinct(&mut self, t: ValId, s: ValId) -> FResult<bool> {
         // Lazy delta reduction loop with:
         // - same-head bounded argument probe (before unfolding both sides)
         // - past-head meeting (remember up to PAST_CAP unfolded regular applications)
@@ -627,7 +653,7 @@ impl Kernel {
         self.def_eq_stuck(a, b)
     }
 
-    fn check_past_match(&mut self, past: &[(bool, ValId)], a: ValId, b: ValId) -> KResult<bool> {
+    fn check_past_match(&mut self, past: &[(bool, ValId)], a: ValId, b: ValId) -> FResult<bool> {
         for &(from_right, old) in past {
             let cur = if from_right { a } else { b };
             if self.same_unfoldable_head(old, cur) {
@@ -655,7 +681,7 @@ impl Kernel {
             && self.levels.lists_eq(ha.b, hb.b)
     }
 
-    fn probe_same_head(&mut self, a: ValId, b: ValId, height: u32) -> KResult<bool> {
+    fn probe_same_head(&mut self, a: ValId, b: ValId, height: u32) -> FResult<bool> {
         let key = ordered_pair(a, b);
         let h = mix_key(key);
         if !self.projection_retry && self.tables.failures.get(key, h) == self.decl_epoch as u64 {
@@ -686,7 +712,7 @@ impl Kernel {
     }
 
     /// Returns 1 if equal, 0 if refuted, -1 if probe exhausted budget.
-    fn bounded_args_probe(&mut self, a: ValId, b: ValId, limit: i64) -> KResult<i32> {
+    fn bounded_args_probe(&mut self, a: ValId, b: ValId, limit: i64) -> FResult<i32> {
         if self.fuel <= 1 {
             return Ok(-1);
         }
@@ -804,19 +830,20 @@ impl Kernel {
         false
     }
 
-    fn args_eq(&mut self, a: ValId, b: ValId) -> KResult<bool> {
+    fn args_eq(&mut self, a: ValId, b: ValId) -> FResult<bool> {
         let ra = self.rec(a);
         let rb = self.rec(b);
         let n = ra.d() as usize;
         debug_assert_eq!(n, rb.d() as usize);
         let sa = ra.b as usize;
         let sb = rb.b as usize;
+        debug_assert!(sa + n <= self.store.args.len() && sb + n <= self.store.args.len());
         // Left-to-right dependent comparison preserves the typing regularity invariant
         // (Carneiro, Lean4Lean TYPES 2025): earlier dependent parameters must be proved equal
         // before def_eq_lam / value_type compares later arguments that depend on them.
         for i in 0..n {
-            let x = self.store.args[sa + i];
-            let y = self.store.args[sb + i];
+            let x = unsafe { *self.store.args.get_unchecked(sa + i) };
+            let y = unsafe { *self.store.args.get_unchecked(sb + i) };
             if x != y && !self.def_eq(x, y)? {
                 return Ok(false);
             }
@@ -824,7 +851,7 @@ impl Kernel {
         Ok(true)
     }
 
-    fn def_eq_stuck(&mut self, a: ValId, b: ValId) -> KResult<bool> {
+    fn def_eq_stuck(&mut self, a: ValId, b: ValId) -> FResult<bool> {
         if a == b {
             return Ok(true);
         }
@@ -892,7 +919,7 @@ impl Kernel {
         )
     }
 
-    fn def_eq_heads(&mut self, ha: ValId, hb: ValId) -> KResult<bool> {
+    fn def_eq_heads(&mut self, ha: ValId, hb: ValId) -> FResult<bool> {
         if ha == hb {
             return Ok(true);
         }
@@ -913,7 +940,7 @@ impl Kernel {
         }
     }
 
-    fn def_eq_eta_lam(&mut self, lam: ValId, other: ValId) -> KResult<bool> {
+    fn def_eq_eta_lam(&mut self, lam: ValId, other: ValId) -> FResult<bool> {
         let dom = self.binder_dom(lam)?;
         let saved_depth = self.depth;
         let x = self.enter_binder_local(dom);
@@ -926,7 +953,7 @@ impl Kernel {
         res
     }
 
-    fn def_eq_nat_mixed(&mut self, a: ValId, b: ValId) -> KResult<bool> {
+    fn def_eq_nat_mixed(&mut self, a: ValId, b: ValId) -> FResult<bool> {
         let (nat_v, other) = if self.is_nat(a) { (a, b) } else { (b, a) };
         if self.is_nat(other) {
             return Ok(self.same_nat(nat_v, other));
@@ -960,7 +987,7 @@ impl Kernel {
         Ok(false)
     }
 
-    fn try_struct_eta_eq(&mut self, a: ValId, b: ValId) -> KResult<bool> {
+    fn try_struct_eta_eq(&mut self, a: ValId, b: ValId) -> FResult<bool> {
         // Case 1: `a` is constructor of a non-recursive, unindexed structure
         if let Some(ctor) = self.struct_ctor_of_val(a) {
             let expanded_b = self.struct_eta(ctor, b)?;

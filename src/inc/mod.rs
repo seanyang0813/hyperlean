@@ -57,8 +57,7 @@ impl CheckReport {
     pub fn exit_code(&self) -> i32 {
         match &self.verdict {
             Ok(()) => 0,
-            Err(Verdict::Reject(_)) => 1,
-            Err(Verdict::Decline(_)) => 2,
+            Err(v) => v.code(),
         }
     }
 
@@ -331,6 +330,7 @@ impl IncrementalSession {
                 restore_maps(&mut self.kernel);
                 self.kernel.cur_seq = u32::MAX;
                 self.kernel.deferred_decline = None;
+                self.kernel.deferred_decline_seq = u32::MAX;
                 (
                     Err(verdict),
                     IncStats {
@@ -434,6 +434,7 @@ impl IncrementalSession {
                 prev_maps.restore(&mut self.kernel);
                 self.kernel.cur_seq = u32::MAX;
                 self.kernel.deferred_decline = None;
+                self.kernel.deferred_decline_seq = u32::MAX;
                 (
                     Err(verdict),
                     IncStats {
@@ -629,11 +630,11 @@ impl IncrementalSession {
                                     env_delta: delta,
                                 });
                             }
-                            Err(e @ Verdict::Reject(_)) => {
+                            Err(e) if e.is_reject() => {
                                 earliest_p1_reject = Some((seq, e));
                                 break;
                             }
-                            Err(e @ Verdict::Decline(_)) => {
+                            Err(e) => {
                                 if earliest_p1_decline.is_none() {
                                     earliest_p1_decline = Some((seq, e));
                                 }
@@ -699,11 +700,11 @@ impl IncrementalSession {
                                     env_delta: delta,
                                 });
                             }
-                            Err(e @ Verdict::Reject(_)) => {
+                            Err(e) if e.is_reject() => {
                                 earliest_p1_reject = Some((seq, e));
                                 break;
                             }
-                            Err(e @ Verdict::Decline(_)) => {
+                            Err(e) => {
                                 if earliest_p1_decline.is_none() {
                                     earliest_p1_decline = Some((seq, e));
                                 }
@@ -810,11 +811,11 @@ impl IncrementalSession {
                             self.kernel.cur_seq = u32::MAX;
                             match res {
                                 Ok(()) => {}
-                                Err(e @ Verdict::Reject(_)) => {
+                                Err(e) if e.is_reject() => {
                                     earliest_p1_reject = Some((seq, e));
                                     break;
                                 }
-                                Err(e @ Verdict::Decline(_)) => {
+                                Err(e) => {
                                     if earliest_p1_decline.is_none() {
                                         earliest_p1_decline = Some((seq, e));
                                     }
@@ -854,8 +855,8 @@ impl IncrementalSession {
         // All `pending` decls have `seq < earliest_p1_reject.seq` because Phase 1 stopped on
         // `earliest_p1_reject`. Thus any Phase 2 `Reject` is strictly earlier in file order.
         match p2_res {
-            Err(e @ Verdict::Reject(_)) => return Err((e, touched_env)),
-            Err(e @ Verdict::Decline(_)) => {
+            Err(e) if e.is_reject() => return Err((e, touched_env)),
+            Err(e) => {
                 if let Some((_, rej)) = earliest_p1_reject {
                     return Err((rej, touched_env));
                 }

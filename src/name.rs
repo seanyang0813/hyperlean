@@ -79,6 +79,25 @@ impl NamePool {
         pool
     }
 
+    pub fn reserve(&mut self, n_hint: usize) {
+        if n_hint > self.parents.capacity() {
+            self.parents.reserve(n_hint - self.parents.len());
+            self.labels.reserve(n_hint - self.labels.len());
+            self.lengths.reserve(n_hint - self.lengths.len());
+            self.bytes
+                .reserve(n_hint.saturating_mul(10).saturating_sub(self.bytes.len()));
+        }
+        if self.count == 0 {
+            let cap = (n_hint.saturating_mul(2))
+                .next_power_of_two()
+                .clamp(1 << 14, 1 << 22);
+            if cap > self.table_id.len() {
+                self.table_id = vec![0; cap];
+                self.table_hash = vec![0; cap];
+            }
+        }
+    }
+
     #[inline(always)]
     pub fn is_str(&self, id: u32) -> bool {
         let l = unsafe { *self.lengths.get_unchecked(id as usize) };

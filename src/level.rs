@@ -82,6 +82,26 @@ impl LevelStore {
         s
     }
 
+    pub fn clone_for_worker(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            successors: self.successors.clone(),
+            intern_keys: self.intern_keys.clone(),
+            intern_vals: self.intern_vals.clone(),
+            intern_count: self.intern_count,
+            eq_cache: Memo64::new(256),
+            list_data: self.list_data.clone(),
+            list_ranges: self.list_ranges.clone(),
+            list_table_id: self.list_table_id.clone(),
+            list_table_hash: self.list_table_hash.clone(),
+            list_count: self.list_count,
+            substs: self.substs.clone(),
+            subst_map: self.subst_map.clone(),
+            inst_level_cache: Memo64::new(1024),
+            inst_list_cache: Memo64::new(1024),
+        }
+    }
+
     #[inline(always)]
     pub fn has_param(&self, id: u32) -> bool {
         unsafe { self.nodes.get_unchecked(id as usize).has_param }

@@ -10,7 +10,7 @@ use crate::env::{
     pack_u64, Kernel, NatOp, HC_DEF, HC_INERT, HC_NAT_OP, HC_NAT_SUCC, HC_NAT_ZERO, HC_REC,
     PROBE_BUDGET,
 };
-use crate::error::KResult;
+use crate::error::FResult;
 use crate::level::LEVEL_ZERO;
 use crate::tables::mix_key96;
 use crate::value::{ValId, ValKind, ENV_EMPTY, UNFOLD_NO, UNFOLD_NONE, VAL_NONE};
@@ -44,7 +44,7 @@ impl Kernel {
 
     /// Weak head reduction without delta unfolding (iota, projection, quotient, let-var).
     #[inline(always)]
-    pub fn whnf_core(&mut self, v: ValId) -> KResult<ValId> {
+    pub fn whnf_core(&mut self, v: ValId) -> FResult<ValId> {
         let k = self.val_kind(v);
         match k {
             ValKind::App => self.app_core(v),
@@ -65,7 +65,7 @@ impl Kernel {
         }
     }
 
-    fn app_core(&mut self, v: ValId) -> KResult<ValId> {
+    fn app_core(&mut self, v: ValId) -> FResult<ValId> {
         let r = self.rec(v);
         let head = r.a;
         let hr = self.rec(head);
@@ -130,7 +130,7 @@ impl Kernel {
         Ok(res)
     }
 
-    fn proj_core(&mut self, v: ValId) -> KResult<ValId> {
+    fn proj_core(&mut self, v: ValId) -> FResult<ValId> {
         if !self.nomemo {
             let known = self.store.get_core(v);
             if known != VAL_NONE {
@@ -150,7 +150,7 @@ impl Kernel {
         Ok(res)
     }
 
-    fn reduce_proj(&mut self, type_name: u32, idx: u32, src: ValId) -> KResult<ValId> {
+    fn reduce_proj(&mut self, type_name: u32, idx: u32, src: ValId) -> FResult<ValId> {
         let mut s = self.whnf(src)?;
         if self.val_kind(s) == ValKind::Str {
             let expanded = self.expand_string(self.rec(s).a)?;
@@ -163,7 +163,7 @@ impl Kernel {
     }
 
     #[inline(never)]
-    fn reduce_rec(&mut self, head_const: ValId, v: ValId) -> KResult<ValId> {
+    fn reduce_rec(&mut self, head_const: ValId, v: ValId) -> FResult<ValId> {
         let name = self.rec(head_const).a;
         if name == self.quot_lift && name != 0 {
             return self.reduce_quot(v, 6);
@@ -177,7 +177,7 @@ impl Kernel {
         self.reduce_iota(head_const, name, v)
     }
 
-    fn reduce_quot(&mut self, v: ValId, pos: usize) -> KResult<ValId> {
+    fn reduce_quot(&mut self, v: ValId, pos: usize) -> FResult<ValId> {
         let n = self.app_nargs(v);
         if n < pos {
             return Ok(VAL_NONE);
@@ -208,7 +208,7 @@ impl Kernel {
         }
     }
 
-    fn reduce_iota(&mut self, head_const: ValId, rec_name: u32, v: ValId) -> KResult<ValId> {
+    fn reduce_iota(&mut self, head_const: ValId, rec_name: u32, v: ValId) -> FResult<ValId> {
         let (prefix, major_idx, is_k, nrules, only_ctor) = {
             let r = self.recursors.get(rec_name).unwrap();
             let prefix = (r.nparams + r.nmotives + r.nminors) as usize;
@@ -236,33 +236,85 @@ impl Kernel {
             return Ok(VAL_NONE);
         }
         let ctor_name = chr.a;
-        let (ctor_params, nfields, rhs_node, minor_idx, is_direct_nonrec) = {
+        let (ctor_params, nfields, rhs_node, minor_idx, direct_rec) = {
             let r = self.recursors.get(rec_name).unwrap();
             let Some(rule) = r.find_rule(ctor_name) else {
                 return Ok(VAL_NONE);
             };
+            let direct_rec = rule.direct_rec_fields.as_ref().map(|recs| {
+                let mut stack = [(0u32, 0u32); 8];
+                let mut heap = Vec::new();
+                let len = recs.len();
+                if len <= stack.len() {
+                    stack[..len].copy_from_slice(recs);
+                } else {
+                    heap = recs.clone();
+                }
+                (len, stack, heap)
+            });
             (
                 rule.ctor_params as usize,
                 rule.nfields as usize,
                 rule.rhs,
                 rule.minor as usize,
-                rule.direct_rec_fields
-                    .as_ref()
-                    .map(|v| v.is_empty())
-                    .unwrap_or(false),
+                direct_rec,
             )
         };
         if self.app_nargs(mv) != ctor_params + nfields {
             return Ok(VAL_NONE);
         }
-        // Fast path: direct minor application for non-recursive constructors!
-        if is_direct_nonrec {
+        // Fast path: direct minor application for non-recursive & direct recursive/mutual constructors!
+        if let Some((rec_len, rec_stack, rec_heap)) = direct_rec {
+            let rec_entries: &[(u32, u32)] = if rec_len <= rec_stack.len() {
+                &rec_stack[..rec_len]
+            } else {
+                &rec_heap
+            };
             let minor_val = self.store.app_arg(v, minor_idx);
+            let mut ih_stack = [0u32; 8];
+            let mut ih_heap = Vec::new();
+            let ihs: &mut [ValId] = if rec_len <= ih_stack.len() {
+                &mut ih_stack[..rec_len]
+            } else {
+                ih_heap.resize(rec_len, 0);
+                &mut ih_heap
+            };
+            if rec_len > 0 {
+                let h_levels = self.rec(head_const).b;
+                for (k, &(fi, target_rec)) in rec_entries.iter().enumerate() {
+                    let rhead = if target_rec == rec_name || target_rec == 0 {
+                        head_const
+                    } else {
+                        self.mk_const(target_rec, h_levels)
+                    };
+                    let vbase = self.val_stack.len();
+                    if prefix > 0 {
+                        self.val_stack.reserve(prefix + 1);
+                        let vs = self.rec(v).b as usize;
+                        self.val_stack
+                            .extend_from_slice(&self.store.args[vs..vs + prefix]);
+                    }
+                    let mv_s = self.rec(mv).b as usize;
+                    let field_val = unsafe {
+                        *self
+                            .store
+                            .args
+                            .get_unchecked(mv_s + ctor_params + fi as usize)
+                    };
+                    self.val_stack.push(field_val);
+                    let ih = self.mk_app_from_stack(rhead, vbase, vbase + prefix + 1);
+                    self.val_stack.truncate(vbase);
+                    ihs[k] = ih?;
+                }
+            }
             let vbase = self.val_stack.len();
             if nfields > 0 {
                 let m_args_start = self.rec(mv).b as usize + ctor_params;
                 self.val_stack
                     .extend_from_slice(&self.store.args[m_args_start..m_args_start + nfields]);
+            }
+            if rec_len > 0 {
+                self.val_stack.extend_from_slice(ihs);
             }
             if major_idx + 1 < n {
                 let v_args_start = self.rec(v).b as usize;
@@ -298,7 +350,7 @@ impl Kernel {
         Ok(res)
     }
 
-    fn rule_value(&mut self, head_const: ValId, ctor_name: u32, rhs_node: u32) -> KResult<ValId> {
+    fn rule_value(&mut self, head_const: ValId, ctor_name: u32, rhs_node: u32) -> FResult<ValId> {
         let cr = self.rec(head_const);
         let rec_name = cr.a;
         let levels = cr.b;
@@ -320,7 +372,7 @@ impl Kernel {
         Ok(v)
     }
 
-    fn whnf_major(&mut self, nrules: usize, only_ctor: u32, m: ValId) -> KResult<ValId> {
+    fn whnf_major(&mut self, nrules: usize, only_ctor: u32, m: ValId) -> FResult<ValId> {
         if self.probe_fuel >= 0 || nrules != 1 || self.deriving {
             return self.whnf(m);
         }
@@ -345,7 +397,7 @@ impl Kernel {
         }
     }
 
-    fn major_view(&mut self, nrules: usize, only_ctor: u32, m: ValId) -> KResult<ValId> {
+    fn major_view(&mut self, nrules: usize, only_ctor: u32, m: ValId) -> FResult<ValId> {
         if self.is_nat(m) {
             return self.nat_to_ctor(m);
         }
@@ -363,7 +415,7 @@ impl Kernel {
         self.struct_eta(only_ctor, m)
     }
 
-    fn nat_to_ctor(&mut self, m: ValId) -> KResult<ValId> {
+    fn nat_to_ctor(&mut self, m: ValId) -> FResult<ValId> {
         let r = self.rec(m);
         if r.kind() == ValKind::Nat {
             let n = r.nat_u64();
@@ -384,7 +436,7 @@ impl Kernel {
         self.apply1(succ, pred)
     }
 
-    pub fn struct_eta(&mut self, ctor: u32, m: ValId) -> KResult<ValId> {
+    pub fn struct_eta(&mut self, ctor: u32, m: ValId) -> FResult<ValId> {
         let Some(&cm) = self.constructors.get(ctor) else {
             return Ok(m);
         };
@@ -409,21 +461,30 @@ impl Kernel {
             return Ok(m);
         }
         let np = cm.nparams as usize;
+        let nf = cm.nfields as usize;
         if self.app_nargs(ty_w) != np {
             return Ok(m);
         }
-        let mut args = Vec::with_capacity(np + cm.nfields as usize);
+        let total = np + nf;
+        let mut stack = [0u32; 32];
+        let mut heap: Vec<ValId> = Vec::new();
+        let buf: &mut [ValId] = if total <= stack.len() {
+            &mut stack[..total]
+        } else {
+            heap.resize(total, 0);
+            &mut heap
+        };
         if np > 0 {
-            args.extend_from_slice(self.store.app_args(ty_w));
+            buf[..np].copy_from_slice(self.store.app_args(ty_w));
         }
-        for i in 0..cm.nfields {
-            args.push(self.mk_proj(cm.family, i, m)?);
+        for i in 0..nf {
+            buf[np + i] = self.mk_proj(cm.family, i as u32, m)?;
         }
         let c = self.mk_const(ctor, hr.b);
-        self.apply_slice(c, &args)
+        self.apply_slice(c, buf)
     }
 
-    fn ctor_when_k(&mut self, ctor: u32, m: ValId) -> KResult<ValId> {
+    fn ctor_when_k(&mut self, ctor: u32, m: ValId) -> FResult<ValId> {
         let Some(&cm) = self.constructors.get(ctor) else {
             return Ok(m);
         };
@@ -436,15 +497,22 @@ impl Kernel {
         }
         let np = cm.nparams as usize;
         let nargs = self.app_nargs(ty_w);
-        let params: Vec<ValId> = if np > 0 && nargs >= np {
-            self.store.app_args(ty_w)[..np].to_vec()
-        } else if np == 0 {
-            Vec::new()
-        } else {
+        if nargs < np {
             return Ok(m);
+        }
+        let mut stack = [0u32; 16];
+        let mut heap: Vec<ValId> = Vec::new();
+        let params: &[ValId] = if np == 0 {
+            &[]
+        } else if np <= stack.len() {
+            stack[..np].copy_from_slice(&self.store.app_args(ty_w)[..np]);
+            &stack[..np]
+        } else {
+            heap.extend_from_slice(&self.store.app_args(ty_w)[..np]);
+            &heap
         };
         let c = self.mk_const(ctor, hr.b);
-        let candidate = self.apply_slice(c, &params)?;
+        let candidate = self.apply_slice(c, params)?;
         let cand_ty = self.value_type(candidate)?;
         if self.def_eq(ty_w, cand_ty)? {
             Ok(candidate)
@@ -454,7 +522,7 @@ impl Kernel {
     }
 
     /// Run `whnf(v)` with a bounded step budget. Returns `VAL_NONE` if budget exhausted.
-    pub fn bounded_whnf(&mut self, v: ValId, limit: i64) -> KResult<ValId> {
+    pub fn bounded_whnf(&mut self, v: ValId, limit: i64) -> FResult<ValId> {
         if self.fuel <= 1 {
             return Ok(VAL_NONE);
         }
@@ -494,7 +562,7 @@ impl Kernel {
 
     /// Full weak head normal form (whnf_core + Nat arithmetic + derived rules + delta unfolding).
     #[inline(always)]
-    pub fn whnf(&mut self, v: ValId) -> KResult<ValId> {
+    pub fn whnf(&mut self, v: ValId) -> FResult<ValId> {
         let r = self.rec(v);
         match r.kind() {
             ValKind::App => {
@@ -545,7 +613,7 @@ impl Kernel {
     }
 
     #[inline(never)]
-    fn whnf_slow(&mut self, v: ValId) -> KResult<ValId> {
+    fn whnf_slow(&mut self, v: ValId) -> FResult<ValId> {
         let base = self.val_stack.len();
         let res = match self.whnf_loop::<false>(v) {
             Ok(t) => t,
@@ -566,7 +634,7 @@ impl Kernel {
 
     /// Specialized WHNF reduction loop using `head_class` O(1) dispatch.
     /// Pushes visited reducible aliases onto `self.val_stack` for the caller to settle.
-    fn whnf_loop<const STOP_SUCC: bool>(&mut self, mut t: ValId) -> KResult<ValId> {
+    fn whnf_loop<const STOP_SUCC: bool>(&mut self, mut t: ValId) -> FResult<ValId> {
         loop {
             self.tick()?;
             let r = self.rec(t);
@@ -726,17 +794,68 @@ impl Kernel {
     /// Eager WHNF unfolding for applied `HC_DEF` heads: fires all compiled derived rules
     /// (including those reducing directly to a `Rec` head) without polluting `store.unfold`.
     #[inline]
-    fn unfold_step_whnf(&mut self, v: ValId, name: u32, levels: u32) -> KResult<ValId> {
-        if !self.deriving && !self.is_scratch {
-            if let Some(&decl) = self.decls.get(name) {
-                if decl.body != 0 {
-                    if let Some(fired) = self.try_fire_or_derive(name, levels, v, decl)? {
-                        return Ok(fired);
+    fn unfold_step_whnf(&mut self, v: ValId, name: u32, levels: u32) -> FResult<ValId> {
+        self.unfold_step_resolved::<true>(v, name, levels, true)
+    }
+
+    #[inline]
+    fn unfold_step_resolved<const ALLOW_REC_JUMP: bool>(
+        &mut self,
+        v: ValId,
+        name: u32,
+        levels: u32,
+        is_app: bool,
+    ) -> FResult<ValId> {
+        if !ALLOW_REC_JUMP && !self.nomemo {
+            let cached = self.store.get_unfold(v);
+            if cached != UNFOLD_NONE {
+                return Ok(if cached == UNFOLD_NO {
+                    VAL_NONE
+                } else {
+                    cached
+                });
+            }
+        }
+        let Some(&decl) = self.decls.get(name) else {
+            return Ok(VAL_NONE);
+        };
+        if decl.body == 0 {
+            if !self.nomemo {
+                self.store.set_unfold(v, UNFOLD_NO);
+            }
+            return Ok(VAL_NONE);
+        }
+        if is_app && !self.deriving && !self.is_scratch {
+            if let Some(fired) = self.try_fire_or_derive(name, levels, v, decl)? {
+                if ALLOW_REC_JUMP {
+                    return Ok(fired);
+                }
+                let fh = self.rec(self.head_val(fired));
+                let is_rec_jump = fh.kind() == ValKind::Const && self.head_class(fh.a) == HC_REC;
+                if !is_rec_jump {
+                    if !self.nomemo {
+                        self.store.set_unfold(v, fired);
                     }
+                    return Ok(fired);
                 }
             }
         }
-        self.unfold_step(v)
+        if ALLOW_REC_JUMP && !self.nomemo {
+            let cached = self.store.get_unfold(v);
+            if cached != UNFOLD_NONE {
+                return Ok(if cached == UNFOLD_NO {
+                    VAL_NONE
+                } else {
+                    cached
+                });
+            }
+        }
+        let res = self.unfold_plain(v, decl, levels)?;
+        if !self.nomemo {
+            self.store
+                .set_unfold(v, if res == VAL_NONE { UNFOLD_NO } else { res });
+        }
+        Ok(res)
     }
 
     /// Perform a single delta unfolding step on `v` (used by `conv::def_eq_unfold` and as WHNF
@@ -744,7 +863,7 @@ impl Kernel {
     /// intermediate definition directly into a recursor (`HC_REC`), which would violate lazy
     /// delta-height ordering and force eager WHNF on open major premises (e.g. `Bool.not` ->
     /// `Bool.rec` in `bv_decide` proofs).
-    pub fn unfold_step(&mut self, v: ValId) -> KResult<ValId> {
+    pub fn unfold_step(&mut self, v: ValId) -> FResult<ValId> {
         let k = self.val_kind(v);
         if k != ValKind::Const && k != ValKind::App {
             return Ok(VAL_NONE);
@@ -759,48 +878,11 @@ impl Kernel {
         if hc != HC_DEF && hc != HC_NAT_OP {
             return Ok(VAL_NONE);
         }
-        if !self.nomemo {
-            let cached = self.store.get_unfold(v);
-            if cached != UNFOLD_NONE {
-                return Ok(if cached == UNFOLD_NO {
-                    VAL_NONE
-                } else {
-                    cached
-                });
-            }
-        }
-        let levels = hr.b;
-        let Some(&decl) = self.decls.get(name) else {
-            return Ok(VAL_NONE);
-        };
-        if decl.body == 0 {
-            if !self.nomemo {
-                self.store.set_unfold(v, UNFOLD_NO);
-            }
-            return Ok(VAL_NONE);
-        }
-        if k == ValKind::App && !self.deriving && !self.is_scratch {
-            if let Some(fired) = self.try_fire_or_derive(name, levels, v, decl)? {
-                let fh = self.rec(self.head_val(fired));
-                let is_rec_jump = fh.kind() == ValKind::Const && self.head_class(fh.a) == HC_REC;
-                if !is_rec_jump {
-                    if !self.nomemo {
-                        self.store.set_unfold(v, fired);
-                    }
-                    return Ok(fired);
-                }
-            }
-        }
-        let res = self.unfold_plain(v, decl, levels)?;
-        if !self.nomemo {
-            self.store
-                .set_unfold(v, if res == VAL_NONE { UNFOLD_NO } else { res });
-        }
-        Ok(res)
+        self.unfold_step_resolved::<false>(v, name, hr.b, k == ValKind::App)
     }
 
     /// Plain delta unfolding without derived rules.
-    pub fn unfold_plain(&mut self, v: ValId, decl: Declaration, levels: u32) -> KResult<ValId> {
+    pub fn unfold_plain(&mut self, v: ValId, decl: Declaration, levels: u32) -> FResult<ValId> {
         let plen = self.levels.list_slice(decl.params_id).len();
         let ulen = self.levels.list_slice(levels).len();
         if plen != ulen {
@@ -819,7 +901,7 @@ impl Kernel {
         let arg_start = self.rec(v).b as usize;
         while consumed < nargs && bn.tag == crate::ast::TermTag::Lam {
             self.tick()?;
-            let arg = self.store.args[arg_start + consumed];
+            let arg = unsafe { *self.store.args.get_unchecked(arg_start + consumed) };
             consumed += 1;
             body = bn.b;
             bn = self.node(body);
@@ -891,7 +973,7 @@ impl Kernel {
     }
 
     /// Iteratively reduce `Nat.succ^k(x)` without quadratic re-walking or uncached `whnf_slow` churn.
-    fn reduce_succ(&mut self, v: ValId) -> KResult<Option<ValId>> {
+    fn reduce_succ(&mut self, v: ValId) -> FResult<Option<ValId>> {
         let mut cur = self.store.app_arg(v, 0);
         // Ultra-fast 1-step path for `Nat.succ <Nat>`
         let cr0 = self.rec(cur);
@@ -1036,7 +1118,7 @@ impl Kernel {
     }
 
     #[inline(always)]
-    fn finish_succ_known(&mut self, w: ValId, count: u64, sbase: usize) -> KResult<Option<ValId>> {
+    fn finish_succ_known(&mut self, w: ValId, count: u64, sbase: usize) -> FResult<Option<ValId>> {
         let wr = self.rec(w);
         if wr.kind() == ValKind::Nat {
             let base_n = wr.nat_u64();
@@ -1061,7 +1143,7 @@ impl Kernel {
     }
 
     #[inline]
-    fn reduce_nat_binop(&mut self, name: u32, v: ValId) -> KResult<Option<ValId>> {
+    fn reduce_nat_binop(&mut self, name: u32, v: ValId) -> FResult<Option<ValId>> {
         let Some(&op) = self.native_nat_ops.get(name) else {
             return Ok(None);
         };
@@ -1087,7 +1169,7 @@ impl Kernel {
     }
 
     /// Reduce certified Nat operations and `Nat.zero` / `Nat.succ` constructor forms.
-    pub fn reduce_nat(&mut self, v: ValId) -> KResult<Option<ValId>> {
+    pub fn reduce_nat(&mut self, v: ValId) -> FResult<Option<ValId>> {
         let r = self.rec(v);
         match r.kind() {
             ValKind::Const => {
@@ -1113,7 +1195,7 @@ impl Kernel {
     }
 
     #[inline(never)]
-    fn try_fused_shift_extract(&mut self, op: NatOp, a: ValId, b: ValId) -> KResult<Option<ValId>> {
+    fn try_fused_shift_extract(&mut self, op: NatOp, a: ValId, b: ValId) -> FResult<Option<ValId>> {
         // Check if `a` is unreduced `Nat.shiftRight x k` (with whnf_core)
         let ac = self.whnf_core(a)?;
         let ar = self.rec(ac);
@@ -1187,7 +1269,7 @@ impl Kernel {
         Ok(Some(self.mk_nat(low64 & mask)))
     }
 
-    fn eval_nat_op(&mut self, op: NatOp, wa: ValId, wb: ValId) -> KResult<Option<ValId>> {
+    fn eval_nat_op(&mut self, op: NatOp, wa: ValId, wb: ValId) -> FResult<Option<ValId>> {
         let ra = self.rec(wa);
         let rb = self.rec(wb);
         // Fast path: both operands fit in u64!
@@ -1452,11 +1534,19 @@ impl Kernel {
                 Ok(Some(self.mk_bignat(r)))
             }
             NatOp::Div => {
-                let r = BigNat::div_rem_limbs(la, lb).0;
+                let r = if let Some(shift) = BigNat::is_power_of_two_limbs(lb) {
+                    BigNat::shr_limbs(la, shift as u64)
+                } else {
+                    BigNat::div_rem_limbs(la, lb).0
+                };
                 Ok(Some(self.mk_bignat(r)))
             }
             NatOp::Mod => {
-                let r = BigNat::div_rem_limbs(la, lb).1;
+                let r = if let Some(shift) = BigNat::is_power_of_two_limbs(lb) {
+                    BigNat::mask_low_bits_limbs(la, shift)
+                } else {
+                    BigNat::div_rem_limbs(la, lb).1
+                };
                 Ok(Some(self.mk_bignat(r)))
             }
             NatOp::Gcd => {
@@ -1492,8 +1582,11 @@ impl Kernel {
     }
 
     /// Expand a string literal into `String.ofList [Char.ofNat c0, ...]`, validating string primitives first.
-    pub fn expand_string(&mut self, lit_idx: u32) -> KResult<ValId> {
-        let ops = self.ensure_string_ops()?;
+    pub fn expand_string(&mut self, lit_idx: u32) -> FResult<ValId> {
+        let ops = match self.ensure_string_ops() {
+            Ok(ops) => ops,
+            Err(v) => return Err(self.fail(v)),
+        };
         let [_, chars, nil, cons, ofnat, oflist] = ops;
         let char_val = self.mk_const(chars, 0);
         let us = self.levels.intern_list(&[LEVEL_ZERO]);

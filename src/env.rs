@@ -1,9 +1,9 @@
 use crate::ast::{
-    CtorMeta, Declaration, DenseIdMap, ExprFacts, FamilyMeta, NameTable, Node, RecInfo, StructInfo,
-    TermTag, SPINE_LIMIT,
+    CtorMeta, Declaration, DenseIdMap, ExprFacts, FamilyMeta, IndexedNameTable, NameTable, Node,
+    RecInfo, StructInfo, TermTag, SPINE_LIMIT,
 };
 use crate::bignat::BigNat;
-use crate::error::{KResult, Verdict};
+use crate::error::{unlikely, ErrToken, FResult, KResult, Verdict};
 use crate::level::{LevelStore, LEVEL_ZERO};
 use crate::name::NamePool;
 use crate::tables::Memo64;
@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 pub const DECLARATION_FUEL: i64 = 400_000_000;
 pub const ALPHA_ADAPTIVE_STEPS: i64 = 2_000_000;
-pub const VALUE_RETENTION: usize = 30_000_000;
+pub const VALUE_RETENTION: usize = 8_000_000;
 pub const PROBE_BUDGET: i64 = 16_384;
 pub const CHEAP_PROBE_BUDGET: i64 = 1_024;
 
@@ -106,6 +106,9 @@ pub struct AlphaCache {
     pub build_stack: Vec<(u32, bool)>,
     pub build_slots: Vec<u32>,
     pub build_key: Vec<u32>,
+    pub probes: u32,
+    pub hits: u32,
+    pub disabled: bool,
 }
 
 impl AlphaCache {
@@ -134,10 +137,21 @@ impl AlphaCache {
             build_stack: Vec::new(),
             build_slots: Vec::new(),
             build_key: Vec::new(),
+            probes: 0,
+            hits: 0,
+            disabled: false,
         }
     }
 
+    #[inline(always)]
+    pub fn reset_probe_stats(&mut self) {
+        self.probes = 0;
+        self.hits = 0;
+        self.disabled = false;
+    }
+
     pub fn clear_results(&mut self) {
+        self.reset_probe_stats();
         if self.result_count == 0 {
             return;
         }
@@ -164,55 +178,57 @@ impl AlphaCache {
 #[derive(Clone, Copy, Debug)]
 pub enum TemplateOp {
     Const {
-        dst: u16,
+        dst: u8,
         val: ValId,
     },
     Slot {
-        dst: u16,
-        slot: u16,
+        dst: u8,
+        slot: u8,
     },
     ConstApp {
-        dst: u16,
+        dst: u8,
+        args_len: u16,
         head: ValId,
         args_start: u32,
-        args_len: u16,
     },
     Apply {
-        dst: u16,
-        head_reg: u16,
-        args_start: u32,
+        dst: u8,
+        head_reg: u8,
         args_len: u16,
+        args_start: u32,
     },
     Proj {
-        dst: u16,
+        dst: u8,
+        src_reg: u8,
         type_name: u32,
         field_idx: u32,
-        src_reg: u16,
     },
     Binder {
-        dst: u16,
+        dst: u8,
         flags: u8,
+        dom_reg: u8,
+        env_reg: u8,
         body: u32,
-        dom_reg: u16,
-        env_reg: u16,
         sub: u32,
     },
     Delayed {
-        dst: u16,
+        dst: u8,
+        env_reg: u8,
         expr: u32,
-        env_reg: u16,
         sub: u32,
     },
     ConstEnv {
-        dst: u16,
+        dst: u8,
         env: crate::value::EnvId,
     },
     PushEnv {
-        dst: u16,
-        tail_reg: u16,
-        head_reg: u16,
+        dst: u8,
+        tail_reg: u8,
+        head_reg: u8,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<TemplateOp>() <= 16);
 
 /// Symbolic hot-rule derivation structures (sound partial evaluation + decision-tree compilation).
 #[derive(Clone, Copy, Debug)]
@@ -247,6 +263,7 @@ pub struct DeriveBranch {
 
 #[derive(Clone, Copy, Debug)]
 pub struct DeriveRule {
+    pub self_head: ValId,
     pub arity: u16,
     pub root: u32,
 }
@@ -265,7 +282,7 @@ pub struct DeriveTable {
     pub nodes: Vec<DeriveNode>,
     pub branches: Vec<DeriveBranch>,
     pub ops: Vec<TemplateOp>,
-    pub op_args: Vec<u16>,
+    pub op_args: Vec<u8>,
     pub num_derived: u32,
     pub fires: u64,
 }
@@ -393,13 +410,13 @@ pub struct SharedEnv {
     pub expr_intern: Option<ExprInterner>,
     pub lit_intern: Option<HashMap<String, u32>>,
 
-    // Environment declarations (flat NameTable indexed by NamePool ID)
+    // Environment declarations (flat NameTable for hot decls; compact IndexedNameTable for sparse inductive meta)
     pub decls: NameTable<Declaration>,
     pub head_class: Vec<u8>,
-    pub recursors: NameTable<RecInfo>,
-    pub structures: NameTable<StructInfo>,
-    pub constructors: NameTable<CtorMeta>,
-    pub families: NameTable<FamilyMeta>,
+    pub recursors: IndexedNameTable<RecInfo>,
+    pub structures: IndexedNameTable<StructInfo>,
+    pub constructors: IndexedNameTable<CtorMeta>,
+    pub families: IndexedNameTable<FamilyMeta>,
     pub unsafe_names: HashSet<u32>,
 
     // Certified primitives (0 = not yet declared/validated)
@@ -439,10 +456,10 @@ impl SharedEnv {
             lit_intern: None,
             decls: NameTable::new(),
             head_class: Vec::with_capacity(4096),
-            recursors: NameTable::new(),
-            structures: NameTable::new(),
-            constructors: NameTable::new(),
-            families: NameTable::new(),
+            recursors: IndexedNameTable::new(),
+            structures: IndexedNameTable::new(),
+            constructors: IndexedNameTable::new(),
+            families: IndexedNameTable::new(),
             unsafe_names: HashSet::new(),
             nat_ty: 0,
             nat_seq: u32::MAX,
@@ -506,74 +523,76 @@ impl Default for SharedEnv {
 }
 
 /// Central Lean 4 kernel state (also serves as an isolated worker when checking in parallel).
+/// Hot scalars and core pointers are packed in the first two cache lines (`#[repr(C)]`) for
+/// compact `disp8` x86-64 addressing; large cold subsystems live behind `Box` at the tail.
+#[repr(C)]
 pub struct Kernel {
+    // Hot execution state (first cache line: offsets 0..64)
+    pub fuel: i64,
+    pub probe_fuel: i64, // < 0 when not inside a bounded probe
+    pub depth: u32,
+    pub cur_seq: u32, // Only decls with `d.seq < cur_seq` are visible (u32::MAX in Phase 1 / -j 1)
+    pub decl_epoch: u32,
+    pub env_epoch: u32,
+    pub rec_depth: u32,
+    pub same_fuel: u32,
+    pub ite_active: u32,
+    pub cur_params_id: u32,
+    pub next_seq: u32, // Monotonic 1-based declaration sequence counter
+    pub nomemo: bool,
+    pub deriving: bool,
+    pub alpha_on: bool,
+    pub probe_exhausted: bool,
+    pub projection_retry: bool,
+    pub is_scratch: bool,
+    pub widened: bool,
+    pub defer_decls: bool,
+
+    // Hot environment, stacks, value store & memo tables
     pub shared: Arc<SharedEnv>,
+    pub val_stack: Vec<ValId>,
+    pub expr_stack: Vec<u32>,
+    pub store: Store,
+    pub tables: Tables,
     pub levels: LevelStore,
 
-    // Export ID -> internal ID mappings (used during Phase-1 parse)
+    pub succ_stack: Vec<ValId>,
+    /// Canonical binder key stack `pack_u64(dom, let_val_opt)` in lockstep with `self.depth`.
+    /// Enables canonical `(type_id, let_val_opt_id, same_key_local_depth)` local identity.
+    pub binder_keys: Vec<u64>,
+    pub cur_params: Vec<u32>,
+    pub nat_lit_cache: Vec<Option<CachedNat>>,
+    pub string_ops: Option<[u32; 6]>, // [String, Char, List.nil, List.cons, Char.ofNat, String.ofList]
+    pub typeformers: Memo64,          // (name << 32 | count) -> 1
+
+    pub threads: usize,
+    pub file_size: usize,
+    pub decl_count: u64,
+    pub retention_limit: usize,
+
+    // Phase-1 export parsing & deferral buffers
     pub name_ids: DenseIdMap,
     pub exp_names: Vec<u32>, // export index -> NamePool ID (index 0 = anonymous = 0)
     pub level_ids: DenseIdMap,
     pub exp_levels: Vec<u32>, // export index -> LevelStore ID (index 0 = LEVEL_ZERO = 0)
     pub term_ids: DenseIdMap,
     pub exp_terms: Vec<u32>, // populated only in content-addressed Incremental mode (empty in Cold Batch!)
-
-    pub nat_lit_cache: Vec<Option<CachedNat>>,
-    pub string_ops: Option<[u32; 6]>, // [String, Char, List.nil, List.cons, Char.ofNat, String.ofList]
-    pub deferred_decline: Option<String>,
-
-    // Durable value store & memo tables
-    pub store: Store,
-    pub tables: Tables,
-
-    // Isolated scratch store & tables for inductive/quotient validation
-    pub scratch_store: Store,
-    pub scratch_tables: Tables,
-
-    // Reusable evaluation/inference stacks
-    pub val_stack: Vec<ValId>,
-    pub expr_stack: Vec<u32>,
-    pub succ_stack: Vec<ValId>,
-    /// Canonical binder key stack `pack_u64(dom, let_val_opt)` in lockstep with `self.depth`.
-    /// Enables canonical `(type_id, let_val_opt_id, same_key_local_depth)` local identity.
-    pub binder_keys: Vec<u64>,
-
-    // Current declaration parameters & state
-    pub cur_params_id: u32,
-    pub cur_params: Vec<u32>,
-    pub cur_seq: u32, // Only decls with `d.seq < cur_seq` are visible (u32::MAX in Phase 1 / -j 1)
-    pub next_seq: u32, // Monotonic 1-based declaration sequence counter
-    pub threads: usize,
-    pub file_size: usize,
     pub pending_decls: Vec<PendingDecl>,
     pub pending_params: Vec<u32>,
-
-    pub depth: u32,
-    pub env_epoch: u32,
-    pub decl_epoch: u32,
-    pub fuel: i64,
-    pub probe_fuel: i64, // < 0 when not inside a bounded probe
-    pub probe_exhausted: bool,
-    pub nomemo: bool,
-    pub deriving: bool,
-    pub alpha_on: bool,
-    pub projection_retry: bool,
-    pub same_fuel: u32,
-    pub rec_depth: u32,
-
-    // Auxiliary caches
-    pub dep_windows: HashMap<(u32, u32), u64>,
-    pub typeformers: Memo64, // (name << 32 | count) -> 1
-    pub alpha: AlphaCache,
-    pub derive: DeriveTable,
-    pub ite_active: u32,
-
-    // Scratch param buffer for fast declaration parsing
     pub param_buf: Vec<u32>,
-    pub decl_count: u64,
-    pub is_scratch: bool,
-    pub widened: bool,
-    pub retention_limit: usize,
+    pub deferred_decline: Option<String>,
+    pub deferred_decline_seq: u32,
+    pub unresolved_consts: Vec<u32>,
+    pub has_forward_const: bool,
+    pub str_prelude_ready: bool,
+
+    // Boxed cold subsystems & error channel (kept out of hot Kernel offsets)
+    pub scratch_store: Box<Store>,
+    pub scratch_tables: Box<Tables>,
+    pub alpha: Box<AlphaCache>,
+    pub derive: Box<DeriveTable>,
+    pub dep_windows: Box<HashMap<(u32, u32), u64>>,
+    pub last_err: Option<Verdict>,
 }
 
 impl Deref for Kernel {
@@ -604,55 +623,61 @@ impl Kernel {
         nat_lit_cache.push(None);
 
         Self {
+            fuel: ALPHA_ADAPTIVE_STEPS,
+            probe_fuel: -1,
+            depth: 0,
+            cur_seq: u32::MAX,
+            decl_epoch: 1,
+            env_epoch: 1,
+            rec_depth: 0,
+            same_fuel: 512,
+            ite_active: 0,
+            cur_params_id: 0,
+            next_seq: 1,
+            nomemo: false,
+            deriving: false,
+            alpha_on: false,
+            probe_exhausted: false,
+            projection_retry: false,
+            is_scratch: false,
+            widened: false,
+            defer_decls: false,
             shared,
+            val_stack: Vec::with_capacity(1024),
+            expr_stack: Vec::with_capacity(1024),
+            store: Store::new(1 << 12),
+            tables: Tables::new(true),
             levels: LevelStore::new(),
+            succ_stack: Vec::with_capacity(256),
+            binder_keys: Vec::with_capacity(64),
+            cur_params: Vec::new(),
+            nat_lit_cache,
+            string_ops: None,
+            typeformers: Memo64::new(1 << 10),
+            threads: threads.max(1),
+            file_size: 0,
+            decl_count: 0,
+            retention_limit: VALUE_RETENTION,
             name_ids,
             exp_names: vec![0],
             level_ids,
             exp_levels: vec![LEVEL_ZERO],
             term_ids: DenseIdMap::new(),
             exp_terms: Vec::new(),
-            nat_lit_cache,
-            string_ops: None,
-            deferred_decline: None,
-            store: Store::new(1 << 12),
-            tables: Tables::new(true),
-            scratch_store: Store::new(1 << 9),
-            scratch_tables: Tables::new(false),
-            val_stack: Vec::with_capacity(1024),
-            expr_stack: Vec::with_capacity(1024),
-            succ_stack: Vec::with_capacity(256),
-            binder_keys: Vec::with_capacity(64),
-            cur_params_id: 0,
-            cur_params: Vec::new(),
-            cur_seq: u32::MAX,
-            next_seq: 1,
-            threads: threads.max(1),
-            file_size: 0,
             pending_decls: Vec::new(),
             pending_params: Vec::new(),
-            depth: 0,
-            env_epoch: 1,
-            decl_epoch: 1,
-            fuel: ALPHA_ADAPTIVE_STEPS,
-            probe_fuel: -1,
-            probe_exhausted: false,
-            nomemo: false,
-            deriving: false,
-            alpha_on: false,
-            projection_retry: false,
-            same_fuel: 512,
-            rec_depth: 0,
-            dep_windows: HashMap::new(),
-            typeformers: Memo64::new(1 << 10),
-            alpha: AlphaCache::new(),
-            derive: DeriveTable::new(),
-            ite_active: 0,
             param_buf: Vec::with_capacity(16),
-            decl_count: 0,
-            is_scratch: false,
-            widened: false,
-            retention_limit: VALUE_RETENTION,
+            deferred_decline: None,
+            deferred_decline_seq: u32::MAX,
+            unresolved_consts: Vec::new(),
+            has_forward_const: false,
+            str_prelude_ready: false,
+            scratch_store: Box::new(Store::new(1 << 9)),
+            scratch_tables: Box::new(Tables::new(false)),
+            alpha: Box::new(AlphaCache::new()),
+            derive: Box::new(DeriveTable::new()),
+            dep_windows: Box::new(HashMap::new()),
+            last_err: None,
         }
     }
 
@@ -669,61 +694,71 @@ impl Kernel {
         self.exp_levels.push(LEVEL_ZERO);
         self.term_ids = DenseIdMap::new();
         self.exp_terms.clear();
+        self.deferred_decline_seq = u32::MAX;
+        self.unresolved_consts.clear();
+        self.has_forward_const = false;
+        self.str_prelude_ready = false;
     }
 
     /// Create an isolated Phase-2 verification worker sharing the read-only `SharedEnv`.
     pub fn spawn_worker(shared: Arc<SharedEnv>, levels: LevelStore, size_hint: usize) -> Self {
         let lit_len = shared.literals.len();
         let mut w = Self {
+            fuel: ALPHA_ADAPTIVE_STEPS,
+            probe_fuel: -1,
+            depth: 0,
+            cur_seq: u32::MAX,
+            decl_epoch: 1,
+            env_epoch: 1,
+            rec_depth: 0,
+            same_fuel: 512,
+            ite_active: 0,
+            cur_params_id: 0,
+            next_seq: 1,
+            nomemo: false,
+            deriving: false,
+            alpha_on: false,
+            probe_exhausted: false,
+            projection_retry: false,
+            is_scratch: false,
+            widened: false,
+            defer_decls: false,
             shared,
+            val_stack: Vec::with_capacity(1024),
+            expr_stack: Vec::with_capacity(1024),
+            store: Store::new(1 << 12),
+            tables: Tables::new(true),
             levels,
+            succ_stack: Vec::with_capacity(256),
+            binder_keys: Vec::with_capacity(64),
+            cur_params: Vec::new(),
+            nat_lit_cache: vec![None; lit_len],
+            string_ops: None,
+            typeformers: Memo64::new(1 << 10),
+            threads: 1,
+            file_size: size_hint,
+            decl_count: 0,
+            retention_limit: VALUE_RETENTION,
             name_ids: DenseIdMap::new(),
             exp_names: Vec::new(),
             level_ids: DenseIdMap::new(),
             exp_levels: Vec::new(),
             term_ids: DenseIdMap::new(),
             exp_terms: Vec::new(),
-            nat_lit_cache: vec![None; lit_len],
-            string_ops: None,
-            deferred_decline: None,
-            store: Store::new(1 << 12),
-            tables: Tables::new(true),
-            scratch_store: Store::new(16),
-            scratch_tables: Tables::new(false),
-            val_stack: Vec::with_capacity(1024),
-            expr_stack: Vec::with_capacity(1024),
-            succ_stack: Vec::with_capacity(256),
-            binder_keys: Vec::with_capacity(64),
-            cur_params_id: 0,
-            cur_params: Vec::new(),
-            cur_seq: u32::MAX,
-            next_seq: 1,
-            threads: 1,
-            file_size: size_hint,
             pending_decls: Vec::new(),
             pending_params: Vec::new(),
-            depth: 0,
-            env_epoch: 1,
-            decl_epoch: 1,
-            fuel: ALPHA_ADAPTIVE_STEPS,
-            probe_fuel: -1,
-            probe_exhausted: false,
-            nomemo: false,
-            deriving: false,
-            alpha_on: false,
-            projection_retry: false,
-            same_fuel: 512,
-            rec_depth: 0,
-            dep_windows: HashMap::new(),
-            typeformers: Memo64::new(1 << 10),
-            alpha: AlphaCache::new(),
-            derive: DeriveTable::new(),
-            ite_active: 0,
             param_buf: Vec::new(),
-            decl_count: 0,
-            is_scratch: false,
-            widened: false,
-            retention_limit: VALUE_RETENTION,
+            deferred_decline: None,
+            deferred_decline_seq: u32::MAX,
+            unresolved_consts: Vec::new(),
+            has_forward_const: false,
+            str_prelude_ready: false,
+            scratch_store: Box::new(Store::new(16)),
+            scratch_tables: Box::new(Tables::new(false)),
+            alpha: Box::new(AlphaCache::new()),
+            derive: Box::new(DeriveTable::new()),
+            dep_windows: Box::new(HashMap::new()),
+            last_err: None,
         };
         w.reserve_worker_tables(size_hint, true);
         w
@@ -759,6 +794,22 @@ impl Kernel {
         self.level_ids = DenseIdMap::new();
         self.exp_levels = Vec::new();
         self.term_ids = DenseIdMap::new();
+        self.unresolved_consts = Vec::new();
+    }
+
+    /// Verify all previously parsed `Const`/`Proj` names are already declared before a deferred
+    /// declaration is registered; if not, mark `has_forward_const` so Phase 2 enforces strict
+    /// forward `d.seq < cur_seq` ordering.
+    #[inline(always)]
+    pub fn note_deferred_decl_boundary(&mut self) {
+        if !self.has_forward_const && !self.unresolved_consts.is_empty() {
+            let decls = &self.shared.decls;
+            self.unresolved_consts.retain(|&n| !decls.contains(n));
+            if !self.unresolved_consts.is_empty() {
+                self.has_forward_const = true;
+                self.unresolved_consts.clear();
+            }
+        }
     }
 
     pub fn reserve_worker_tables(&mut self, size_hint: usize, parallel: bool) {
@@ -779,14 +830,30 @@ impl Kernel {
             }
             return;
         }
+        let ret = std::env::var("HYPERLEAN_RETENTION")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1_200_000);
+        self.retention_limit = ret;
         if size_hint >= (64 << 10) {
-            let v_hint = (size_hint / 52).clamp(1 << 12, 1 << 24);
-            self.store.reserve_vals(v_hint);
-            self.store.envs.reserve(v_hint);
-            self.store.args.reserve(v_hint * 2);
-        }
-        if self.tables.reserve_for_file_size(size_hint) {
-            self.widened = true;
+            if ret >= 10_000_000 {
+                let capped = size_hint.min(384 << 20);
+                let v_hint = (capped / 52).clamp(1 << 12, 1 << 22);
+                self.store.reserve_vals(v_hint);
+                self.store.envs.reserve(v_hint);
+                self.store.args.reserve(v_hint * 2);
+                if self.tables.reserve_for_file_size(capped) {
+                    self.widened = true;
+                }
+            } else {
+                let v_hint = (ret / 2).clamp(1 << 12, 1 << 21);
+                self.store.reserve_vals(v_hint);
+                self.store.envs.reserve(v_hint);
+                self.store.args.reserve(v_hint * 2);
+                if self.tables.reserve_for_worker(ret) {
+                    self.widened = true;
+                }
+            }
         }
     }
 
@@ -800,11 +867,48 @@ impl Kernel {
         }
         let n_hint = (size / 512).clamp(1024, 1 << 23);
         self.exp_names.reserve(n_hint);
-        if self.threads == 1 {
+        self.shared_mut().names.reserve(n_hint);
+        if !self.defer_decls && self.threads == 1 {
             self.reserve_worker_tables(size, false);
         } else {
             self.pending_decls.reserve((size / 4096).clamp(64, 1 << 20));
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn err_unknown_name(raw: u32) -> Verdict {
+        Verdict::reject(format!("unknown name export ID {raw}"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn err_unknown_level(raw: u32) -> Verdict {
+        Verdict::reject(format!("unknown level export ID {raw}"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn err_unknown_term(raw: u32) -> Verdict {
+        Verdict::reject(format!("unknown expr export ID {raw}"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn err_dup_name(raw: u32) -> Verdict {
+        Verdict::reject(format!("duplicate name export ID {raw}"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn err_dup_level(raw: u32) -> Verdict {
+        Verdict::reject(format!("duplicate level export ID {raw}"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn err_dup_term(raw: u32) -> Verdict {
+        Verdict::reject(format!("duplicate expr export ID {raw}"))
     }
 
     #[inline(always)]
@@ -855,7 +959,7 @@ impl Kernel {
     pub fn lookup_exp_name(&self, raw: u32) -> KResult<u32> {
         match self.name_ids.lookup(raw) {
             Some(idx) => Ok(unsafe { *self.exp_names.get_unchecked(idx as usize) }),
-            None => Err(Verdict::reject(format!("unknown name export ID {raw}"))),
+            None => Err(Self::err_unknown_name(raw)),
         }
     }
 
@@ -863,7 +967,7 @@ impl Kernel {
     pub fn lookup_exp_level(&self, raw: u32) -> KResult<u32> {
         match self.level_ids.lookup(raw) {
             Some(idx) => Ok(unsafe { *self.exp_levels.get_unchecked(idx as usize) }),
-            None => Err(Verdict::reject(format!("unknown level export ID {raw}"))),
+            None => Err(Self::err_unknown_level(raw)),
         }
     }
 
@@ -877,7 +981,7 @@ impl Kernel {
                     Ok(unsafe { *self.exp_terms.get_unchecked(idx as usize) })
                 }
             }
-            None => Err(Verdict::reject(format!("unknown expr export ID {raw}"))),
+            None => Err(Self::err_unknown_term(raw)),
         }
     }
 
@@ -918,7 +1022,7 @@ impl Kernel {
     pub fn register_exp_name(&mut self, raw: u32, name_id: u32) -> KResult<()> {
         let idx = self.exp_names.len() as u32;
         if !self.name_ids.register(raw, idx) {
-            return Err(Verdict::reject(format!("duplicate name export ID {raw}")));
+            return Err(Self::err_dup_name(raw));
         }
         self.exp_names.push(name_id);
         Ok(())
@@ -928,7 +1032,7 @@ impl Kernel {
     pub fn register_exp_level(&mut self, raw: u32, level_id: u32) -> KResult<()> {
         let idx = self.exp_levels.len() as u32;
         if !self.level_ids.register(raw, idx) {
-            return Err(Verdict::reject(format!("duplicate level export ID {raw}")));
+            return Err(Self::err_dup_level(raw));
         }
         self.exp_levels.push(level_id);
         Ok(())
@@ -1082,7 +1186,7 @@ impl Kernel {
         }
         let idx = (self.nodes.len() - 1) as u32;
         if !self.term_ids.register(raw, idx) {
-            return Err(Verdict::reject(format!("duplicate expr export ID {raw}")));
+            return Err(Self::err_dup_term(raw));
         }
         let id = self.push_node_pair(node, mask);
         if support_sat == u8::MAX {
@@ -1128,14 +1232,67 @@ impl Kernel {
                 support: 0,
                 level_dep: self.levels.has_param(node.a),
             },
-            TermTag::Const => ExprFacts {
-                mask: 0,
-                support: 0,
-                level_dep: self.levels.list_has_param(node.b),
-            },
-            TermTag::Proj => self.fact(node.c),
+            TermTag::Const => {
+                if (self.defer_decls || self.threads > 1)
+                    && !self.has_forward_const
+                    && !self.decls.contains(node.a)
+                {
+                    self.unresolved_consts.push(node.a);
+                }
+                ExprFacts {
+                    mask: 0,
+                    support: 0,
+                    level_dep: self.levels.list_has_param(node.b),
+                }
+            }
+            TermTag::Proj => {
+                if (self.defer_decls || self.threads > 1)
+                    && !self.has_forward_const
+                    && !self.decls.contains(node.a)
+                {
+                    self.unresolved_consts.push(node.a);
+                }
+                self.fact(node.c)
+            }
             TermTag::Annot => self.fact(node.a),
-            TermTag::NatLit | TermTag::StrLit => ExprFacts::default(),
+            TermTag::NatLit => {
+                if (self.defer_decls || self.threads > 1)
+                    && !self.has_forward_const
+                    && self.nat_ty == 0
+                {
+                    self.has_forward_const = true;
+                }
+                ExprFacts::default()
+            }
+            TermTag::StrLit => {
+                if (self.defer_decls || self.threads > 1)
+                    && !self.has_forward_const
+                    && !self.str_prelude_ready
+                {
+                    let ok = self.nat_ty != 0
+                        && [
+                            &[b"String".as_slice()][..],
+                            &[b"Char"],
+                            &[b"List"],
+                            &[b"List", b"nil"],
+                            &[b"List", b"cons"],
+                            &[b"Char", b"ofNat"],
+                            &[b"String", b"ofList"],
+                        ]
+                        .iter()
+                        .all(|p| {
+                            self.names
+                                .lookup_path(p)
+                                .is_some_and(|id| self.decls.contains(id))
+                        });
+                    if ok {
+                        self.str_prelude_ready = true;
+                    } else {
+                        self.has_forward_const = true;
+                    }
+                }
+                ExprFacts::default()
+            }
         };
         node.flags |= facts.to_flags();
         node.support_sat = facts.support.min(u8::MAX as u32) as u8;
@@ -1144,7 +1301,7 @@ impl Kernel {
         }
         let idx = (self.nodes.len() - 1) as u32;
         if !self.term_ids.register(raw, idx) {
-            return Err(Verdict::reject(format!("duplicate expr export ID {raw}")));
+            return Err(Self::err_dup_term(raw));
         }
         let id = self.push_node_pair(node, facts.mask);
         if node.support_sat == u8::MAX {
@@ -1153,10 +1310,51 @@ impl Kernel {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    pub fn fail(&mut self, v: Verdict) -> ErrToken {
+        self.last_err = Some(v);
+        ErrToken
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn reject(&mut self, msg: impl Into<String>) -> ErrToken {
+        self.fail(Verdict::reject(msg))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn decline(&mut self, msg: impl Into<String>) -> ErrToken {
+        self.fail(Verdict::decline(msg))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn err_free_bvar(&mut self) -> ErrToken {
+        self.reject("free de Bruijn index")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn take_err(&mut self) -> Verdict {
+        self.last_err
+            .take()
+            .unwrap_or_else(|| Verdict::reject("internal kernel error"))
+    }
+
     #[inline(always)]
-    pub fn tick(&mut self) -> KResult<()> {
+    pub fn finish_fast<T>(&mut self, r: FResult<T>) -> KResult<T> {
+        match r {
+            Ok(v) => Ok(v),
+            Err(ErrToken) => Err(self.take_err()),
+        }
+    }
+
+    #[inline(always)]
+    pub fn tick(&mut self) -> FResult<()> {
         self.fuel -= 1;
-        if self.fuel <= 0 {
+        if unlikely(self.fuel <= 0) {
             self.out_of_fuel()?;
         }
         Ok(())
@@ -1164,12 +1362,12 @@ impl Kernel {
 
     #[cold]
     #[inline(never)]
-    fn out_of_fuel(&mut self) -> KResult<()> {
+    fn out_of_fuel(&mut self) -> FResult<()> {
         if self.probe_fuel >= 0 {
             self.probe_exhausted = true;
-            return Err(Verdict::decline("__probe__"));
+            return Err(ErrToken);
         }
-        if !self.alpha_on {
+        if !self.alpha_on && !self.alpha.disabled {
             self.alpha_on = true;
             if self.ite_const != 0 && self.ite_seq < self.cur_seq {
                 self.ite_active = self.ite_const;
@@ -1177,7 +1375,7 @@ impl Kernel {
             self.fuel = DECLARATION_FUEL - ALPHA_ADAPTIVE_STEPS;
             return Ok(());
         }
-        Err(Verdict::decline("conversion step limit"))
+        Err(self.decline("conversion step limit"))
     }
 
     #[inline(always)]
@@ -1187,8 +1385,16 @@ impl Kernel {
     }
 
     pub fn reset_durable_values(&mut self) {
-        self.tables.clear();
-        self.store.clear();
+        if !self.is_scratch && self.retention_limit < 10_000_000 {
+            let ret = self.retention_limit;
+            self.tables.clear_and_cap(ret);
+            let max_vals = (ret * 5).clamp(1 << 21, 1 << 23);
+            let keep_vals = (ret / 2).clamp(1 << 12, 1 << 20);
+            self.store.clear_and_cap(max_vals, keep_vals);
+        } else {
+            self.tables.recycle();
+            self.store.clear();
+        }
         self.alpha.clear_results();
         self.derive.clear();
     }
@@ -1219,8 +1425,8 @@ impl Kernel {
 
     /// Execute closure inside isolated scratch store & tables (for inductive/quotient checking).
     pub fn with_scratch<R>(&mut self, f: impl FnOnce(&mut Self) -> KResult<R>) -> KResult<R> {
-        std::mem::swap(&mut self.store, &mut self.scratch_store);
-        std::mem::swap(&mut self.tables, &mut self.scratch_tables);
+        std::mem::swap(&mut self.store, &mut *self.scratch_store);
+        std::mem::swap(&mut self.tables, &mut *self.scratch_tables);
         let prev_scratch = self.is_scratch;
         let prev_deriving = self.deriving;
         self.is_scratch = true;
@@ -1230,8 +1436,8 @@ impl Kernel {
         self.deriving = prev_deriving;
         self.tables.recycle();
         self.store.clear();
-        std::mem::swap(&mut self.store, &mut self.scratch_store);
-        std::mem::swap(&mut self.tables, &mut self.scratch_tables);
+        std::mem::swap(&mut self.store, &mut *self.scratch_store);
+        std::mem::swap(&mut self.tables, &mut *self.scratch_tables);
         res
     }
 
