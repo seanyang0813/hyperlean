@@ -131,6 +131,19 @@ impl Kernel {
         Ok(())
     }
 
+    /// Fast O(1) filter for definitions that could possibly be certified (`Nat.<op>` or `ite`).
+    #[inline(always)]
+    pub fn is_certifiable_def_name(&self, name: u32) -> bool {
+        if self.nat_ty == 0 {
+            return false;
+        }
+        let parent = self.names.parent(name);
+        if parent == self.nat_ty {
+            return self.names.is_str(name);
+        }
+        parent == 0 && self.names.is_str(name) && self.names.str_bytes(name) == b"ite"
+    }
+
     /// Certify newly defined Nat operations by verifying their actual defining equations!
     /// Soundness guarantee: a forged `Nat.add` or `Nat.log2` will NOT be certified as native!
     pub fn try_certify_def(&mut self, name: u32, seq: u32) -> KResult<()> {

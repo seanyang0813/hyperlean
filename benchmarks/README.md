@@ -36,8 +36,8 @@ python3 scripts/bench-corpora.py --dir benchmarks/data --jobs 1 --callgrind --on
 # Build our custom 5-program Lean 4 kernel stress suite into benchmarks/data/custom/
 python3 scripts/build-suite.py --out benchmarks/data/custom
 
-# Run multi-dimensional geometric-mean head-to-head comparison vs slean-kcheck
-python3 scripts/compare-bench.py --hyperlean target/release/hyperlean --slean /path/to/slean-kcheck --dirs benchmarks/data --jobs 1 2
+# Optional: multi-dimensional geometric-mean comparison against another NDJSON checker
+python3 scripts/compare-bench.py --hyperlean target/release/hyperlean --slean /path/to/other-checker --dirs benchmarks/data --jobs 1 2
 ```
 
 ## Custom Local Benchmark Suite (`benchmarks/suite/`)
@@ -52,9 +52,28 @@ In addition to external corpora, [`benchmarks/suite/`](suite/) provides 5 standa
 | [`MutualRecBrec.lean`](suite/MutualRecBrec.lean) | Mutual/nested structural recursion, `brecOn`/`Acc.rec`, and `Quot.lift`/`Quot.ind` |
 | [`WideParallel.lean`](suite/WideParallel.lean) | Many independent heavy `bv_decide` / `decide +kernel` theorems testing multi-threaded scaling and fine-tail scheduling |
 
-## Real Bugs Already Caught by Wild Workloads
+## Random Public Lean Snapshot Polling (Anti-Overfitting)
+
+To continuously guard against benchmark overfitting, [`scripts/sample-public-bench.py`](../scripts/sample-public-bench.py) samples random, unseen Lean 4 proofs directly from public repositories (default: [`openai/math`](https://github.com/openai/math), 211,579 Lean files across 35 domains) using a blobless sparse clone, resolves local `OAI.*` closures, compiles against precompiled Mathlib `.olean` caches, exports `lean4export 3.1.0` NDJSON into a local seed-stamped snapshot directory (gitignored), and benchmarks `hyperlean` (optionally alongside an external reference checker):
+
+```bash
+# Sample and benchmark a fresh random seed of unseen public Lean proofs
+python3 scripts/sample-public-bench.py \
+  --seed 20261217 --count 5 --max-mb 1400 \
+  --snapshot-dir /path/to/snapshots/openai-math-seed20261217 \
+  --lean4export /path/to/lean4export --oai-ws /path/to/oai-ws \
+  --jobs 1 2
+
+# Re-benchmark an existing local snapshot without re-exporting
+python3 scripts/sample-public-bench.py --bench-only \
+  --snapshot-dir /path/to/snapshots/openai-math-seed20261217 \
+  --hyperlean target/release/hyperlean --jobs 1 2
+```
+
+## Real Bugs & Bottlenecks Caught by Wild Workloads
 
 - **`std`** caught dependent typing-regularity violation when comparing `args_eq` right-to-left (`Lean.Order.PredTrans.instLawfulMonad`) and mid-run hash-table rehashing.
 - **`reachability`** caught `AlphaCache` SipHash/`malloc` dominance (15.5% `Ir`), recursive derived-rule template interpretation (20% `Ir`), and `SpineTable::grow` rehashing.
 - **`bv-lrat`** (`vjeux/lean-bench`) caught derived-rule `HC_REC` jumps in `def_eq_unfold` (`BoolExpr.eval._f -> Bool.rec` bypassing `Bool.not` and triggering 1.5B unary `Nat.add._f` steps on 64-bit `BitVec` literals).
 - **`big-proof`** (`vjeux/lean-bench`) caught single-threaded peak memory retention (`VALUE_RETENTION` reduced from `65M` to `30M`).
+- **Unseen `openai/math` Mathlib snapshots** caught unconditional Phase-1 `with_scratch` 21-table swaps on ~40,000 non-primitive `Def`s (`is_certifiable_def_name` guard) and `128 MiB` parallel THP compaction stalls (`THP_MAX_SIZE_PARALLEL` capped at `32 MiB`).

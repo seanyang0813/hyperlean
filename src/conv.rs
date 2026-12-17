@@ -62,16 +62,18 @@ impl Kernel {
         }
         let r = self.def_eq_core(t, s)?;
         if !self.nomemo {
-            let tk = self.val_kind(t);
-            let sk = self.val_kind(s);
-            let is_lam = (tk == ValKind::Binder && !self.rec(t).is_pi())
-                || (sk == ValKind::Binder && !self.rec(s).is_pi());
-            // Do not cache negative verdicts on lambdas (their domains might not have been checked)
-            // and never cache negative verdicts while deriving.
             if r {
                 self.tables.verdicts.put(key, h, VERDICT_POS);
-            } else if !self.deriving && !is_lam {
-                self.tables.verdicts.put(key, h, self.decl_epoch as u64);
+            } else if !self.deriving {
+                // Do not cache negative verdicts on lambdas (their domains might not have been checked)
+                // and never cache negative verdicts while deriving.
+                let rt = self.rec(t);
+                let rs = self.rec(s);
+                let is_lam = (rt.kind() == ValKind::Binder && !rt.is_pi())
+                    || (rs.kind() == ValKind::Binder && !rs.is_pi());
+                if !is_lam {
+                    self.tables.verdicts.put(key, h, self.decl_epoch as u64);
+                }
             }
         }
         Ok(r)
@@ -270,7 +272,9 @@ impl Kernel {
         if kt == ValKind::Sort && ks == ValKind::Sort {
             return Ok(Some(self.levels.ueq(rt.a, rs.a)));
         }
-        if self.is_nat(t) && self.is_nat(s) {
+        if matches!(kt, ValKind::Nat | ValKind::BigNat)
+            && matches!(ks, ValKind::Nat | ValKind::BigNat)
+        {
             return Ok(Some(self.same_nat(t, s)));
         }
         if kt == ValKind::Str && ks == ValKind::Str {

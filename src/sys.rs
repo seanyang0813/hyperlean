@@ -10,7 +10,7 @@ pub const MADV_HUGEPAGE: i32 = 14;
 pub const MAP_FAILED: *mut u8 = !0usize as *mut u8;
 pub const THP_THRESHOLD: usize = 4 << 20;
 pub const THP_MAX_SIZE_SINGLE: usize = 32 << 20;
-pub const THP_MAX_SIZE_PARALLEL: usize = 128 << 20;
+pub const THP_MAX_SIZE_PARALLEL: usize = 32 << 20;
 pub const HUGE_PAGE_SIZE: usize = 2 << 20;
 
 /// Active upper size bound for Phase-2 `MADV_HUGEPAGE` hints (`0` when disabled):

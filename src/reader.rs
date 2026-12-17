@@ -605,8 +605,38 @@ impl Kernel {
         Ok(Some(q.add(2)))
     }
 
+    #[cold]
     #[inline(never)]
-    unsafe fn fast_app_run(
+    unsafe fn record_app_deep_support(
+        sh: &mut crate::env::SharedEnv,
+        new_id: u32,
+        fn_id: u32,
+        arg_id: u32,
+        fn_sat: u8,
+        arg_sat: u8,
+    ) {
+        let f_sup = if fn_sat < u8::MAX {
+            fn_sat as u32
+        } else {
+            sh.deep_supports
+                .get(&fn_id)
+                .copied()
+                .unwrap_or(u8::MAX as u32)
+        };
+        let a_sup = if arg_sat < u8::MAX {
+            arg_sat as u32
+        } else {
+            sh.deep_supports
+                .get(&arg_id)
+                .copied()
+                .unwrap_or(u8::MAX as u32)
+        };
+        sh.deep_supports.insert(new_id, f_sup.max(a_sup));
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn fast_app_run_fallback(
         &mut self,
         mut p: *const u8,
         run_limit: *const u8,
@@ -627,6 +657,160 @@ impl Kernel {
             }
         }
         Ok((p, count))
+    }
+
+    #[inline(never)]
+    unsafe fn fast_app_run(
+        &mut self,
+        mut p: *const u8,
+        run_limit: *const u8,
+    ) -> KResult<(*const u8, usize)> {
+        // Cold-batch fast path: hoist `nodes`/`fact_masks` pointers, `len`, `cap`, and sequential
+        // `next_raw` into registers so consecutive `{"app":...}` lines avoid per-line `Arc` loads,
+        // `DenseIdMap` bookkeeping, `Vec::set_len`, and `expr_intern` checks.
+        if self.expr_intern.is_none()
+            && self.exp_terms.is_empty()
+            && self.term_ids.sparse.is_empty()
+            && (self.term_ids.dense_len as usize) + 1 == self.nodes.len()
+        {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            let prefix = {
+                use core::arch::x86_64::_mm_setr_epi8;
+                _mm_setr_epi8(
+                    b'{' as i8, b'"' as i8, b'a' as i8, b'p' as i8, b'p' as i8, b'"' as i8,
+                    b':' as i8, b'{' as i8, b'"' as i8, b'a' as i8, b'r' as i8, b'g' as i8,
+                    b'"' as i8, b':' as i8, 0, 0,
+                )
+            };
+            let sh = self.shared_mut();
+            let mut nodes_ptr = sh.nodes.as_mut_ptr();
+            let mut masks_ptr = sh.fact_masks.as_mut_ptr();
+            let mut cur_len = sh.nodes.len();
+            let mut cap = sh.nodes.capacity().min(sh.fact_masks.capacity());
+            let mut next_raw = (cur_len - 1) as u32;
+            let mut count = 0usize;
+
+            while p < run_limit {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                {
+                    use core::arch::x86_64::{
+                        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8,
+                    };
+                    let v = _mm_loadu_si128(p as *const __m128i);
+                    if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, prefix)) & 0x3fff) != 0x3fff {
+                        break;
+                    }
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+                if load64(p) != u64::from_le_bytes(*b"{\"app\":{")
+                    || load64(p.add(6)) != u64::from_le_bytes(*b":{\"arg\":")
+                {
+                    break;
+                }
+                let Some((arg_raw, q)) = fast_u32(p.add(14)) else {
+                    break;
+                };
+                if (load64(q) & 0x0000_ffff_ffff_ffff) != u64::from_le_bytes(*b",\"fn\":\0\0") {
+                    break;
+                }
+                let Some((fn_raw, q)) = fast_u32(q.add(6)) else {
+                    break;
+                };
+                if (load64(q) & 0x00ff_ffff_ffff_ffff) != u64::from_le_bytes(*b"},\"ie\":\0") {
+                    break;
+                }
+                let Some((id_raw, q)) = fast_u32(q.add(7)) else {
+                    break;
+                };
+                if (q as *const u16).read_unaligned() != u16::from_ne_bytes(*b"}\n") {
+                    break;
+                }
+                if id_raw != next_raw || fn_raw.max(arg_raw) >= next_raw {
+                    // Sync registers and let the general path handle non-sequential/sparse/error IDs.
+                    sh.nodes.set_len(cur_len);
+                    sh.fact_masks.set_len(cur_len);
+                    self.term_ids.dense_len = next_raw;
+                    let (np, extra) = self.fast_app_run_fallback(p, p.add(1))?;
+                    return Ok((np, count + extra));
+                }
+                if crate::error::unlikely(cur_len == cap) {
+                    sh.nodes.set_len(cur_len);
+                    sh.fact_masks.set_len(cur_len);
+                    Self::grow_node_pair(sh);
+                    nodes_ptr = sh.nodes.as_mut_ptr();
+                    masks_ptr = sh.fact_masks.as_mut_ptr();
+                    cap = sh.nodes.capacity().min(sh.fact_masks.capacity());
+                }
+                let fn_id = fn_raw + 1;
+                let arg_id = arg_raw + 1;
+                let arg_node = *nodes_ptr.add(arg_id as usize);
+                let bound = if arg_node.tag == TermTag::Bound {
+                    arg_node.a + 1
+                } else {
+                    0
+                };
+                let fn_node_ptr = nodes_ptr.add(fn_id as usize);
+                let fn_node = *fn_node_ptr;
+                if fn_node.tag == TermTag::App && fn_node.uses < 2 {
+                    (*fn_node_ptr).uses = fn_node.uses + 1;
+                }
+                let slen = (fn_node.short_spine_len() + 1).min(crate::ast::SPINE_LIMIT);
+                let mask = *masks_ptr.add(fn_id as usize) | *masks_ptr.add(arg_id as usize);
+                let support_sat = fn_node.support_sat.max(arg_node.support_sat);
+                let level_flag = (fn_node.flags | arg_node.flags) & crate::ast::FLAG_LEVELDEP;
+                let flags = (slen << 3)
+                    | level_flag
+                    | (if support_sat == 0 {
+                        crate::ast::FLAG_CLOSED
+                    } else {
+                        0
+                    })
+                    | (if (mask & 1) != 0 {
+                        crate::ast::FLAG_READSZERO
+                    } else {
+                        0
+                    });
+                *nodes_ptr.add(cur_len) = Node {
+                    tag: TermTag::App,
+                    flags,
+                    uses: 0,
+                    support_sat,
+                    a: fn_id,
+                    b: arg_id,
+                    c: bound,
+                };
+                *masks_ptr.add(cur_len) = mask;
+                let new_id = cur_len as u32;
+                cur_len += 1;
+                next_raw += 1;
+                if crate::error::unlikely(support_sat == u8::MAX) {
+                    sh.nodes.set_len(cur_len);
+                    sh.fact_masks.set_len(cur_len);
+                    Self::record_app_deep_support(
+                        sh,
+                        new_id,
+                        fn_id,
+                        arg_id,
+                        fn_node.support_sat,
+                        arg_node.support_sat,
+                    );
+                }
+                p = q.add(2);
+                count += 1;
+                #[cfg(target_arch = "x86_64")]
+                if (count & 3) == 0 {
+                    core::arch::x86_64::_mm_prefetch(
+                        p.wrapping_add(256) as *const i8,
+                        core::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+            sh.nodes.set_len(cur_len);
+            sh.fact_masks.set_len(cur_len);
+            self.term_ids.dense_len = next_raw;
+            return Ok((p, count));
+        }
+        self.fast_app_run_fallback(p, run_limit)
     }
 
     /// `{"ie":ID,"lam":...}` / `{"ie":ID,"letE":...}` / `{"ie":ID,"proj":...}` / `{"ie":ID,"sort":L}` / `natVal` / `strVal` / `mdata`

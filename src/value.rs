@@ -634,7 +634,8 @@ impl Tables {
             return false;
         }
         // `retained()` counts spines + evals + envs + checked + inferred + verdicts + closures.
-        // At reset, envs is ~38% of retained, spines ~26%, evals/closures ~13% each, verdicts ~9%, checked ~4%.
+        // Sizing with headroom keeps every table strictly below its grow threshold until reset,
+        // eliminating mid-cycle 4x reallocs and `recycle_capped` munmap/mmap page-fault churn.
         let envs_cap = ((retention_limit * 2) / 3)
             .next_power_of_two()
             .clamp(1 << 14, 1 << 21);

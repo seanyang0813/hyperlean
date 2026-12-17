@@ -30,6 +30,12 @@ fn hash_closure(r: ValRec) -> u64 {
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline(always)]
 pub(crate) unsafe fn eq_val_slices(a: *const u32, b: *const u32, len: usize) -> bool {
+    if len == 1 {
+        return *a == *b;
+    }
+    if len == 2 {
+        return (a as *const u64).read_unaligned() == (b as *const u64).read_unaligned();
+    }
     use core::arch::x86_64::*;
     let mut i = 0usize;
     while i + 8 <= len {
@@ -60,6 +66,12 @@ pub(crate) unsafe fn eq_val_slices(a: *const u32, b: *const u32, len: usize) -> 
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline(always)]
 pub(crate) unsafe fn eq_val_slices(a: *const u32, b: *const u32, len: usize) -> bool {
+    if len == 1 {
+        return *a == *b;
+    }
+    if len == 2 {
+        return (a as *const u64).read_unaligned() == (b as *const u64).read_unaligned();
+    }
     let mut i = 0usize;
     while i < len {
         if *a.add(i) != *b.add(i) {
@@ -104,6 +116,45 @@ fn hash_spine(head: ValId, args: &[ValId]) -> u64 {
         i += 1;
     }
     let _ = fast_hash_u64(0);
+    h ^ (h >> 32)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+#[inline(always)]
+fn hash_spine1(head: ValId, arg: ValId) -> u64 {
+    use core::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64};
+    unsafe {
+        let h = _mm_crc32_u64(0, (head as u64) | (1u64 << 32));
+        let h = _mm_crc32_u32(h as u32, arg) as u64;
+        fast_hash_u64(h)
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
+#[inline(always)]
+fn hash_spine1(head: ValId, arg: ValId) -> u64 {
+    let h = (((head as u64) << 16) ^ 1u64).wrapping_mul(0x9e3779b97f4a7c15);
+    let h = (h ^ (arg as u64)).wrapping_mul(0x517cc1b727220a95);
+    h ^ (h >> 32)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+#[inline(always)]
+fn hash_spine2(head: ValId, a0: ValId, a1: ValId) -> u64 {
+    use core::arch::x86_64::_mm_crc32_u64;
+    unsafe {
+        let h = _mm_crc32_u64(0, (head as u64) | (2u64 << 32));
+        let h = _mm_crc32_u64(h, (a0 as u64) | ((a1 as u64) << 32));
+        fast_hash_u64(h)
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
+#[inline(always)]
+fn hash_spine2(head: ValId, a0: ValId, a1: ValId) -> u64 {
+    let h = (((head as u64) << 16) ^ 2u64).wrapping_mul(0x9e3779b97f4a7c15);
+    let h = (h ^ (a0 as u64)).wrapping_mul(0x517cc1b727220a95);
+    let h = (h ^ (a1 as u64)).wrapping_mul(0x517cc1b727220a95);
     h ^ (h >> 32)
 }
 
@@ -487,9 +538,120 @@ impl Kernel {
         Ok(v)
     }
 
+    /// Direct hash-consing of 1-argument `App(head, arg)` with zero `val_stack` traffic.
+    pub(crate) fn mk_app1(
+        &mut self,
+        head: ValId,
+        arg: ValId,
+        known_closed: bool,
+    ) -> FResult<ValId> {
+        let h = hash_spine1(head, arg);
+        let tag = h as u32;
+        let store = &mut self.store;
+        let spines = &mut self.tables.spines;
+        if unlikely(spines.needs_grow()) {
+            spines.grow();
+        }
+        let mask = spines.mask;
+        let mut idx = (tag as usize) & mask;
+        loop {
+            let slot = unsafe { *spines.slots.get_unchecked(idx) };
+            if slot.val == 0 {
+                let start = store.args.len();
+                store.args.push(arg);
+                let open = !known_closed && (store.rec(head).is_open() || store.rec(arg).is_open());
+                let flags = if open { META_OPEN } else { 0 };
+                let v = store.push_val(ValRec::pack(ValKind::App, flags, head, start as u32, 0, 1));
+                unsafe {
+                    *spines.slots.get_unchecked_mut(idx) = SpineSlot { tag, val: v };
+                }
+                spines.count += 1;
+                return Ok(v);
+            }
+            if slot.tag == tag {
+                let r = store.rec(slot.val);
+                if r.a == head
+                    && r.d() == 1
+                    && unsafe { *store.args.get_unchecked(r.b as usize) } == arg
+                {
+                    return Ok(slot.val);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Direct hash-consing of 2-argument `App(head, a0, a1)` with zero `val_stack` traffic
+    /// and single 64-bit pair comparison.
+    pub(crate) fn mk_app2(
+        &mut self,
+        head: ValId,
+        a0: ValId,
+        a1: ValId,
+        known_closed: bool,
+    ) -> FResult<ValId> {
+        let h = hash_spine2(head, a0, a1);
+        let tag = h as u32;
+        let pair = (a0 as u64) | ((a1 as u64) << 32);
+        let store = &mut self.store;
+        let spines = &mut self.tables.spines;
+        if unlikely(spines.needs_grow()) {
+            spines.grow();
+        }
+        let mask = spines.mask;
+        let mut idx = (tag as usize) & mask;
+        loop {
+            let slot = unsafe { *spines.slots.get_unchecked(idx) };
+            if slot.val == 0 {
+                let start = store.args.len();
+                store.args.reserve(2);
+                unsafe {
+                    let dst = store.args.as_mut_ptr().add(start);
+                    *dst = a0;
+                    *dst.add(1) = a1;
+                    store.args.set_len(start + 2);
+                }
+                let open = !known_closed
+                    && (store.rec(head).is_open()
+                        || store.rec(a0).is_open()
+                        || store.rec(a1).is_open());
+                let flags = if open { META_OPEN } else { 0 };
+                let v = store.push_val(ValRec::pack(ValKind::App, flags, head, start as u32, 0, 2));
+                unsafe {
+                    *spines.slots.get_unchecked_mut(idx) = SpineSlot { tag, val: v };
+                }
+                spines.count += 1;
+                return Ok(v);
+            }
+            if slot.tag == tag {
+                let r = store.rec(slot.val);
+                if r.a == head
+                    && r.d() == 2
+                    && unsafe {
+                        (store.args.as_ptr().add(r.b as usize) as *const u64).read_unaligned()
+                    } == pair
+                {
+                    return Ok(slot.val);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
     /// Zero-copy hash-consing of `App(head, self.val_stack[vstart..vend])`!
     /// Avoids copying arguments out of `self.val_stack` into temporary stack/heap buffers.
+    #[inline(always)]
     pub fn mk_app_from_stack(&mut self, head: ValId, vstart: usize, vend: usize) -> FResult<ValId> {
+        self.mk_app_from_stack_inner(head, vstart, vend, false)
+    }
+
+    pub(crate) fn mk_app_from_stack_inner(
+        &mut self,
+        head: ValId,
+        vstart: usize,
+        vend: usize,
+        known_closed: bool,
+    ) -> FResult<ValId> {
         let len = vend - vstart;
         debug_assert!(len > 0);
         if unlikely(len > D_MASK as usize) {
@@ -512,22 +674,27 @@ impl Kernel {
             if slot.val == 0 {
                 let start = store.args.len();
                 store.args.reserve(len);
-                let mut open = store.rec(head).is_open();
-                unsafe {
+                let open = unsafe {
                     let dst = store.args.as_mut_ptr().add(start);
                     std::ptr::copy_nonoverlapping(ap, dst, len);
                     store.args.set_len(start + len);
-                    if !open {
+                    if known_closed {
+                        false
+                    } else if store.rec(head).is_open() {
+                        true
+                    } else {
+                        let mut any_open = false;
                         let mut i = len;
                         while i > 0 {
                             i -= 1;
                             if store.rec(*dst.add(i)).is_open() {
-                                open = true;
+                                any_open = true;
                                 break;
                             }
                         }
+                        any_open
                     }
-                }
+                };
                 let flags = if open { META_OPEN } else { 0 };
                 let v = store.push_val(ValRec::pack(
                     ValKind::App,
@@ -1265,6 +1432,63 @@ impl Kernel {
     pub fn eval_spine(&mut self, mut id: u32, env: EnvId, sub: u32) -> FResult<ValId> {
         let mut n = self.node(id);
         let slen = n.short_spine_len();
+        if slen == 1 {
+            let arg = if n.c != 0 {
+                self.env_get(env, n.c - 1)?
+            } else {
+                self.eval(n.b, env, sub)?
+            };
+            let fn_id = n.a;
+            let fn_n = self.node(fn_id);
+            if fn_n.tag == TermTag::Const {
+                let head = self.eval_const_head(fn_id, fn_n, sub)?;
+                let known_closed = !self.env_is_open(env);
+                return self.mk_app1(head, arg, known_closed);
+            }
+            let head = self.eval_with_node(fn_id, fn_n, env, sub)?;
+            return self.apply1(head, arg);
+        }
+        if slen == 2 {
+            let a1 = if n.c != 0 {
+                self.env_get(env, n.c - 1)?
+            } else {
+                self.eval(n.b, env, sub)?
+            };
+            let n1 = self.node(n.a);
+            let a0 = if n1.c != 0 {
+                self.env_get(env, n1.c - 1)?
+            } else {
+                self.eval(n1.b, env, sub)?
+            };
+            let fn_id = n1.a;
+            let fn_n = self.node(fn_id);
+            if fn_n.tag == TermTag::Const {
+                if self.head_class(fn_n.a) == HC_NAT_OP
+                    && !self.is_scratch
+                    && !self.deriving
+                    && self.nat_seq < self.cur_seq
+                {
+                    if let Some(folded) = self.try_fold_u64_nat_op(fn_n.a, a0, a1) {
+                        return Ok(folded);
+                    }
+                }
+                let head = self.eval_const_head(fn_id, fn_n, sub)?;
+                let known_closed = !self.env_is_open(env);
+                return self.mk_app2(head, a0, a1, known_closed);
+            }
+            let head = self.eval_with_node(fn_id, fn_n, env, sub)?;
+            let vbase = self.val_stack.len();
+            self.val_stack.reserve(2);
+            unsafe {
+                let dst = self.val_stack.as_mut_ptr().add(vbase);
+                *dst = a0;
+                *dst.add(1) = a1;
+                self.val_stack.set_len(vbase + 2);
+            }
+            let res = self.apply_from_stack(head, vbase);
+            self.val_stack.truncate(vbase);
+            return res;
+        }
         if unlikely(self.ite_active != 0 && slen == 5) {
             if let Some(v) = self.try_eval_ite(n, env, sub)? {
                 return Ok(v);
@@ -1301,21 +1525,11 @@ impl Kernel {
             n = self.node(id);
         }
         let res = if n.tag == TermTag::Const {
-            if k == 2
-                && self.head_class(n.a) == HC_NAT_OP
-                && !self.is_scratch
-                && !self.deriving
-                && self.nat_seq < self.cur_seq
-            {
-                let va = unsafe { *self.val_stack.get_unchecked(vbase) };
-                let vb = unsafe { *self.val_stack.get_unchecked(vbase + 1) };
-                if let Some(folded) = self.try_fold_u64_nat_op(n.a, va, vb) {
-                    self.val_stack.truncate(vbase);
-                    return Ok(folded);
-                }
-            }
             match self.eval_const_head(id, n, sub) {
-                Ok(head) => self.mk_app_from_stack(head, vbase, vbase + k),
+                Ok(head) => {
+                    let known_closed = !self.env_is_open(env);
+                    self.mk_app_from_stack_inner(head, vbase, vbase + k, known_closed)
+                }
                 Err(e) => Err(e),
             }
         } else {
@@ -1443,6 +1657,12 @@ impl Kernel {
     /// Apply `head` to a single argument `arg`.
     #[inline(always)]
     pub fn apply1(&mut self, head: ValId, arg: ValId) -> FResult<ValId> {
+        let r = self.rec(head);
+        match r.kind() {
+            ValKind::Const => return self.mk_app1(head, arg, false),
+            ValKind::Binder if !r.is_pi() => return self.enter_binder(head, arg),
+            _ => {}
+        }
         let base = self.val_stack.len();
         self.val_stack.push(arg);
         let res = self.apply_from_stack(head, base);

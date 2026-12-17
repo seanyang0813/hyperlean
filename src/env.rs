@@ -817,7 +817,7 @@ impl Kernel {
             let ret = std::env::var("HYPERLEAN_WORKER_RETENTION")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(800_000);
+                .unwrap_or(900_000);
             self.retention_limit = ret;
             if size_hint >= (256 << 10) {
                 let v_hint = (ret / 2).clamp(1 << 12, 1 << 21);
@@ -833,7 +833,7 @@ impl Kernel {
         let ret = std::env::var("HYPERLEAN_RETENTION")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1_200_000);
+            .unwrap_or(1_550_000);
         self.retention_limit = ret;
         if size_hint >= (64 << 10) {
             if ret >= 10_000_000 {
@@ -1082,7 +1082,7 @@ impl Kernel {
 
     #[cold]
     #[inline(never)]
-    fn grow_node_pair(sh: &mut SharedEnv) {
+    pub(crate) fn grow_node_pair(sh: &mut SharedEnv) {
         let new_cap = (sh.nodes.capacity().max(sh.fact_masks.capacity()) * 2).max(4096);
         let len = sh.nodes.len();
         sh.nodes.reserve(new_cap - len);

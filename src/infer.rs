@@ -515,6 +515,21 @@ impl Kernel {
         }
     }
 
+    #[inline(always)]
+    fn expect_pi_rec(&mut self, v: ValId) -> FResult<(ValId, crate::value::ValRec)> {
+        let r = self.rec(v);
+        if r.kind() == ValKind::Binder && r.is_pi() {
+            return Ok((v, r));
+        }
+        let w = self.whnf(v)?;
+        let wr = self.rec(w);
+        if wr.kind() == ValKind::Binder && wr.is_pi() {
+            Ok((w, wr))
+        } else {
+            Err(self.reject("expected function type (Pi)"))
+        }
+    }
+
     /// Infer an application spine `f a1 ... ak` using:
     /// - Shared partial-application stopping (`uses >= 2`)
     /// - Direct beta-redex checking (`infer_redex`) when head is a `Lam`
@@ -522,13 +537,35 @@ impl Kernel {
     /// - Direct bidirectional lambda checking (`check_lambda`) for lambda arguments
     /// - First-use Pi-spine fusion (`cold_pi` + `follow_pis`)
     fn infer_spine(&mut self, mut id: u32, env: EnvId, sub: u32, check: bool) -> FResult<ValId> {
-        let base = self.expr_stack.len();
         let mut n = self.node(id);
-        while n.tag == TermTag::App {
+        let fn_id = n.a;
+        let arg0 = n.b;
+        let fn_n = self.node(fn_id);
+        if fn_n.tag != TermTag::App || fn_n.uses >= 2 {
+            if check && fn_n.tag == TermTag::Lam {
+                return self.infer_redex(fn_id, fn_n, env, sub, arg0);
+            }
+            let t = self.infer_with_node(fn_id, fn_n, env, sub, check)?;
+            let (p, r) = self.expect_pi_rec(t)?;
+            let body = self.node(r.a);
+            let x = self.spine_arg(arg0, env, sub, check, r.b, body)?;
+            if !r.is_typed() && body.tag == TermTag::Bound {
+                return if body.a == 0 {
+                    Ok(x)
+                } else {
+                    self.env_get(r.c, body.a - 1)
+                };
+            }
+            return self.enter_binder(p, x);
+        }
+        let base = self.expr_stack.len();
+        self.expr_stack.push(arg0);
+        n = fn_n;
+        loop {
             self.expr_stack.push(n.b);
             id = n.a;
             n = self.node(id);
-            if n.tag == TermTag::App && n.uses >= 2 {
+            if n.tag != TermTag::App || n.uses >= 2 {
                 break;
             }
         }
@@ -541,13 +578,18 @@ impl Kernel {
             self.infer_with_node(id, n, env, sub, check)?
         };
         while i > base {
-            let p = self.expect_pi(t)?;
-            let r = self.rec(p);
+            let (p, r) = self.expect_pi_rec(t)?;
             let body = self.node(r.a);
             i -= 1;
             let arg_id = unsafe { *self.expr_stack.get_unchecked(i) };
             let x = self.spine_arg(arg_id, env, sub, check, r.b, body)?;
-            if i > base
+            if !r.is_typed() && body.tag == TermTag::Bound {
+                t = if body.a == 0 {
+                    x
+                } else {
+                    self.env_get(r.c, body.a - 1)?
+                };
+            } else if i > base
                 && body.tag == TermTag::Pi
                 && !r.is_typed()
                 && self.probe_fuel < 0

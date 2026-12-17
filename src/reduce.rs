@@ -892,29 +892,57 @@ impl Kernel {
         if self.val_kind(v) == ValKind::Const {
             return self.eval(decl.body, ENV_EMPTY, sub);
         }
-        // Beta-fuse leading lambdas of decl.body directly with v's arguments!
+        // Walk-first lambda telescope fusion: peel leading lambdas before touching `tables.envs`.
+        // - `Bound` bodies (id/const/projection/coercion wrappers) return the argument in O(1) with ZERO env allocation!
+        // - Closed bodies skip `push_env` entirely.
+        // - Open bodies with `support_sat <= 64` push only the exact `fact_mask(body)` live suffix,
+        //   skipping unused type/proof parameters and maximizing `tables.evals` cache sharing!
         let nargs = self.app_nargs(v);
         let mut body = decl.body;
         let mut bn = self.node(body);
-        let mut env = ENV_EMPTY;
         let mut consumed = 0usize;
-        let arg_start = self.rec(v).b as usize;
         while consumed < nargs && bn.tag == crate::ast::TermTag::Lam {
-            self.tick()?;
-            let arg = unsafe { *self.store.args.get_unchecked(arg_start + consumed) };
             consumed += 1;
             body = bn.b;
             bn = self.node(body);
-            let a = if bn.reads_zero() {
-                arg
-            } else {
-                crate::value::VAL_UNUSED
-            };
-            env = self.push_env(env, a);
         }
-        let val = if bn.is_closed() {
+        if consumed > 0 {
+            self.fuel -= consumed as i64;
+            if crate::error::unlikely(self.fuel <= 0) {
+                self.tick()?;
+            }
+        }
+        let arg_start = self.rec(v).b as usize;
+        let val = if bn.tag == crate::ast::TermTag::Bound && (bn.a as usize) < consumed {
+            unsafe {
+                *self
+                    .store
+                    .args
+                    .get_unchecked(arg_start + (consumed - 1 - bn.a as usize))
+            }
+        } else if bn.is_closed() {
             self.eval_with_node(body, bn, ENV_EMPTY, sub)?
         } else {
+            let mut env = ENV_EMPTY;
+            let sup = bn.support_sat as usize;
+            if sup <= consumed && sup <= 64 {
+                let mask = self.fact_mask(body);
+                let first = consumed - sup;
+                for j in first..consumed {
+                    let db = consumed - 1 - j;
+                    let a = if (mask & (1u64 << db)) != 0 {
+                        unsafe { *self.store.args.get_unchecked(arg_start + j) }
+                    } else {
+                        crate::value::VAL_UNUSED
+                    };
+                    env = self.push_env(env, a);
+                }
+            } else {
+                for j in 0..consumed {
+                    let arg = unsafe { *self.store.args.get_unchecked(arg_start + j) };
+                    env = self.push_env(env, arg);
+                }
+            }
             self.eval_with_node(body, bn, env, sub)?
         };
         if consumed == nargs {

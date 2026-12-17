@@ -115,8 +115,11 @@ impl Kernel {
             self.shared_mut().decls.insert(name_id, decl);
             if kind == DeclKind::Def {
                 self.set_head_class(name_id, HC_DEF);
-                // Certify native Nat.<op> / ite in Phase 1 using scratch arena (keeps main tables empty for Phase-2 pre-sizing)
-                self.with_scratch(|k| k.try_certify_def(name_id, seq))?;
+                // Only swap into scratch tables for the ~17 candidate Nat.<op> / ite defs
+                // instead of swapping 21 hash tables on every Def in Phase 1!
+                if self.is_certifiable_def_name(name_id) {
+                    self.with_scratch(|k| k.try_certify_def(name_id, seq))?;
+                }
             }
             self.pending_decls.push(PendingDecl {
                 seq,

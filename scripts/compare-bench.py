@@ -198,7 +198,14 @@ def main() -> int:
             "runs": {},
         }
 
-        # Warm page cache briefly by reading file once into kernel buffer cache if <= 2 GB
+        # Warm OS page cache so neither checker pays asymmetric cold disk I/O
+        if size_mb <= 2048.0:
+            try:
+                with path.open("rb") as fh:
+                    while fh.read(4 << 20):
+                        pass
+            except OSError:
+                pass
         for j in args.jobs:
             h_res = run_timed(build_cmd("hyperlean", args.hyperlean, path, j), args.timeout)
             s_res = run_timed(build_cmd("slean", args.slean, path, j), args.timeout)
