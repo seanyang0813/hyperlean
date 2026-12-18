@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Format, Clippy, Spec Suite & Lean Kernel Arena
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust unit, kernel-spec, and differential fuzz tests
+        run: cargo test --release --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Verify exported NDJSON 3.1.0 kernel-spec vectors (-j 1, 2, 4)
+        run: |
+          SPEC_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SPEC_DIR"' EXIT
+          HYPERLEAN_DUMP_SPEC_DIR="$SPEC_DIR" cargo test --release --locked --test kernel_spec
+          python3 scripts/run-arena-tests.py \
+            --bin target/release/hyperlean \
+            --good-bad-dir "$SPEC_DIR" \
+            --jobs 1 2 4
+
+      - name: Verify all downloadable Lean Kernel Arena tests (-j 1, 2, 4)
+        run: |
+          python3 scripts/run-arena-tests.py \
+            --bin target/release/hyperlean \
+            --tarball-url https://arena.lean-lang.org/lean-arena-tests.tar.gz \
+            --jobs 1 2 4

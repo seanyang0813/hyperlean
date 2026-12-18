@@ -17,6 +17,12 @@ HYPERLEAN_DUMP_SPEC_DIR=/tmp/lean4-kernel-spec cargo test --test kernel_spec
 # Produces:
 #   /tmp/lean4-kernel-spec/good/*.ndjson  (expected exit code 0)
 #   /tmp/lean4-kernel-spec/bad/*.ndjson   (expected exit code 1)
+
+# Run hyperlean (or any other checker via --bin / --no-jobs-flag) over exported spec vectors:
+python3 scripts/run-arena-tests.py --good-bad-dir /tmp/lean4-kernel-spec --jobs 1 2 4
+
+# Download and run all 238 official Lean Kernel Arena tests across -j 1, 2, 4:
+python3 scripts/run-arena-tests.py --tarball-url https://arena.lean-lang.org/lean-arena-tests.tar.gz --jobs 1 2 4
 ```
 
 ---
