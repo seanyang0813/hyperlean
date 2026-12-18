@@ -1424,16 +1424,16 @@ impl Kernel {
     }
 
     /// Execute closure inside isolated scratch store & tables (for inductive/quotient checking).
+    /// Note: `self.is_scratch = true` disables rule derivation (`src/reduce.rs`) without setting
+    /// `self.deriving = true` (which intentionally suppresses structure eta, K-reduction, and
+    /// open-term Nat unfolding during symbolic rule derivation).
     pub fn with_scratch<R>(&mut self, f: impl FnOnce(&mut Self) -> KResult<R>) -> KResult<R> {
         std::mem::swap(&mut self.store, &mut *self.scratch_store);
         std::mem::swap(&mut self.tables, &mut *self.scratch_tables);
         let prev_scratch = self.is_scratch;
-        let prev_deriving = self.deriving;
         self.is_scratch = true;
-        self.deriving = true; // disable rule derivation in scratch store
         let res = f(self);
         self.is_scratch = prev_scratch;
-        self.deriving = prev_deriving;
         self.tables.recycle();
         self.store.clear();
         std::mem::swap(&mut self.store, &mut *self.scratch_store);

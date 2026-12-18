@@ -108,7 +108,9 @@ impl Kernel {
     fn fresh_var(&mut self, fresh: &mut u32, dom: ValId) -> ValId {
         let d = *fresh;
         *fresh += 1;
-        self.mk_var(d, dom)
+        // Disjoint high-bit namespace so inductive parameters/fields/motives can never collide
+        // with canonical `enter_binder_local` `same_key_local_depth` indices (0, 1, 2, ...).
+        self.mk_var(0x8000_0000 | d, dom)
     }
 
     fn telescope(

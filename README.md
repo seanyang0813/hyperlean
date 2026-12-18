@@ -30,9 +30,13 @@ scripts/build-pgo.sh
 # Or train against a local Init export:
 PGO_CORPUS=/path/to/init.ndjson scripts/build-pgo.sh
 
-# Run unit + differential + randomized fuzz suite (ReloadDiff(base, E) == CheckCold(E))
+# Run all 25 unit, spec-by-spec (tests/kernel_spec.rs), and differential fuzz tests
 # Note: run cargo test BEFORE scripts/build-pgo.sh so it does not overwrite the PGO binary!
 cargo test --release
+
+# Export all 25 good/ + bad/ (17 good + 8 bad) NDJSON 3.1.0 spec test cases for reuse by any Lean 4 checker
+# (see tests/README.md for the full spec coverage matrix)
+HYPERLEAN_DUMP_SPEC_DIR=/tmp/lean4-kernel-spec cargo test --test kernel_spec
 
 # Single-threaded Cold Batch CLI (default; optimal for total instruction count & Arena scoring)
 target/release/hyperlean path/to/export.ndjson
@@ -57,11 +61,11 @@ The Lean Kernel Arena ranks checkers by exact single-threaded instruction count 
 
 | Corpus (Size) | Default `hyperlean -j 1` (`1.55M` retention) | Arena Virtual Time (`Ir / 6.0G/s`) | Speedup vs Official Lean C++ Kernel | Peak RSS (`-j 1`) | High-Retention Ablation (`HYPERLEAN_RETENTION=30M`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `init.ndjson` (`332M`) | **`12.146G` Ir** | **`2.02s`** | **`÷33`** (`66.9s` ref) | `322 MB` | `9.527G` Ir (`1.59s`, `÷42`) |
+| `init.ndjson` (`332M`) | **`11.994G` Ir** | **`2.00s`** | **`÷33.5`** (`66.9s` ref) | `322 MB` | `9.527G` Ir (`1.59s`, `÷42`) |
 | `std.ndjson` (`557M`) | **`21.392G` Ir** | **`3.57s`** | **`÷31`** (`111.0s` ref) | `415 MB` | `16.804G` Ir (`2.80s`, `÷40`) |
 | `reachability.ndjson` (`18M`) | **`5.395G` Ir** | **`0.90s`** | **`÷26`** (`23.6s` ref) | `415 MB` | `5.395G` Ir (`0.90s`, `÷26`) |
 
-Soundness verification: **239/239** downloadable Lean Kernel Arena tests pass across `-j 1`, `-j 2`, and `-j 4`, plus all 10 unit and randomized differential fuzz tests (`ReloadDiff(base, E) == CheckCold(E)`).
+Soundness & spec verification: **239/239** downloadable Lean Kernel Arena tests pass across `-j 1`, `-j 2`, and `-j 4`, plus **25** standalone unit, spec-by-spec ([`tests/kernel_spec.rs`](tests/kernel_spec.rs)), and randomized differential fuzz ([`tests/differential_inc.rs`](tests/differential_inc.rs)) tests (`ReloadDiff(base, E) == CheckCold(E)`).
 
 ### 2. Multi-Domain 25-Corpus Suite (20 Standard + 5 Held-Out `openai/math` Proofs)
 

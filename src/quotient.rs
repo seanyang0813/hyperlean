@@ -68,7 +68,7 @@ impl Kernel {
 
         let mut cur = crate::kfast!(self, self.eval(ty_node, ENV_EMPTY, 0));
         let sort_u = self.mk_sort(u);
-        let mut fresh = 0u32;
+        let mut fresh = 0x8000_0000u32;
         let a_var = self.mk_var(fresh, sort_u);
         fresh += 1;
         cur = self.peel_pi_expect(cur, a_var, sort_u)?;
@@ -260,11 +260,11 @@ impl Kernel {
         let esub = self.levels.intern_sub(ed.params_id, u_list);
         let mut eqty = crate::kfast!(self, self.eval(ed.ty, ENV_EMPTY, esub));
         let sort_u = self.mk_sort(u);
-        let a = self.mk_var(1000, sort_u);
+        let a = self.mk_var(0x8001_0000, sort_u);
         eqty = self.peel_pi_expect(eqty, a, sort_u)?;
-        let x = self.mk_var(1001, a);
+        let x = self.mk_var(0x8001_0001, a);
         eqty = self.peel_pi_expect(eqty, x, a)?;
-        let y = self.mk_var(1002, a);
+        let y = self.mk_var(0x8001_0002, a);
         eqty = self.peel_pi_expect(eqty, y, a)?;
         if !crate::kfast!(self, self.rigid(eqty, prop)) {
             return Err(Verdict::reject("invalid Eq return sort"));

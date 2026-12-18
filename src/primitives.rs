@@ -107,16 +107,16 @@ impl Kernel {
         }
         let const_t = self.prim_type(cons, &[LEVEL_ZERO])?;
         let const_c = self.check_pi_dom_and_enter(const_t, char_v, star)?;
-        let x_char = self.mk_var(0, char_v);
+        let x_char = self.mk_var(1 << 29, char_v);
         let const_c2 = self.check_pi_dom_and_enter(const_c, x_char, char_v)?;
-        let x_list = self.mk_var(1, list_char);
+        let x_list = self.mk_var((1 << 29) + 1, list_char);
         let const_res = self.check_pi_dom_and_enter(const_c2, x_list, list_char)?;
         if !self.rigid(const_res, list_char)? {
             return Err(self.reject("incorrect List.cons type"));
         }
 
         let nat_v = self.mk_const(self.nat_ty, 0);
-        let x_nat = self.mk_var(2, nat_v);
+        let x_nat = self.mk_var((1 << 29) + 2, nat_v);
         let on_t = self.prim_type(ofnat, &[])?;
         let on_res = self.check_pi_dom_and_enter(on_t, x_nat, nat_v)?;
         if !self.rigid(on_res, char_v)? {
