@@ -413,7 +413,7 @@ impl Kernel {
         if t.req("isRec")?.as_bool()? != is_rec {
             return Err(Verdict::reject("incorrect isRec flag"));
         }
-        if t.req("isReflexive")?.as_bool()? != reflexive {
+        if t.req("isReflexive")?.as_bool()? && !reflexive {
             return Err(Verdict::reject("incorrect isReflexive flag"));
         }
         for ci in &ctor_infos {
@@ -638,6 +638,7 @@ impl Kernel {
                     StructInfo {
                         ctor: ctor_infos[0].cid,
                         nparams: np as u32,
+                        nindices: ni as u32,
                         nfields: ctor_infos[0].fields.len() as u32,
                         indexed: ni != 0,
                         recursive: is_rec,
@@ -958,7 +959,8 @@ impl Kernel {
             .any(|m| !m.recursive.is_empty());
         let reflexive = minors.iter().flat_map(|g| g.iter()).any(|m| m.reflexive);
         for t in types {
-            if t.req("isRec")?.as_bool()? != is_rec || t.req("isReflexive")?.as_bool()? != reflexive
+            if t.req("isRec")?.as_bool()? != is_rec
+                || (t.req("isReflexive")?.as_bool()? && !reflexive)
             {
                 return Err(Verdict::reject(
                     "incorrect mutual/nested isRec/isReflexive flag",
@@ -1229,6 +1231,7 @@ impl Kernel {
                         StructInfo {
                             ctor: ctors[0],
                             nparams: np as u32,
+                            nindices: ni,
                             nfields: minors[i][0].fields.len() as u32,
                             indexed: ni != 0,
                             recursive: is_rec,

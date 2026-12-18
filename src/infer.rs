@@ -386,7 +386,7 @@ impl Kernel {
         let Some(&st) = self.structures.get(type_name) else {
             return Err(self.reject("projection of non-structure"));
         };
-        if unlikely(st.indexed || field_idx >= st.nfields) {
+        if unlikely(field_idx >= st.nfields) {
             return Err(self.reject("invalid structure projection"));
         }
         let ty_w = self.whnf(struct_ty)?;
@@ -396,7 +396,8 @@ impl Kernel {
             return Err(self.reject("projection struct type mismatch"));
         }
         let np = st.nparams as usize;
-        if unlikely(self.app_nargs(ty_w) != np) {
+        let expected_args = np + st.nindices as usize;
+        if unlikely(self.app_nargs(ty_w) != expected_args) {
             return Err(self.reject("projection parameter count mismatch"));
         }
         let Some(&ctor_decl) = self.decls.get(st.ctor) else {

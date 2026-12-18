@@ -220,11 +220,28 @@ impl SpecBuilder {
         .unwrap();
     }
 
+    fn nat_lit(&mut self, decimal: &str) -> u32 {
+        let id = self.next_expr;
+        self.next_expr += self.expr_stride;
+        writeln!(self.buf, "{{\"ie\":{id},\"natVal\":\"{decimal}\"}}").unwrap();
+        id
+    }
+
     fn add_thm(&mut self, name: u32, lps: &[u32], ty: u32, val: u32) {
         let lps_s: Vec<String> = lps.iter().map(|u| u.to_string()).collect();
         writeln!(
             self.buf,
             "{{\"thm\":{{\"all\":[{name}],\"levelParams\":[{}],\"name\":{name},\"type\":{ty},\"value\":{val}}}}}",
+            lps_s.join(",")
+        )
+        .unwrap();
+    }
+
+    fn add_opaque(&mut self, name: u32, lps: &[u32], ty: u32, val: u32) {
+        let lps_s: Vec<String> = lps.iter().map(|u| u.to_string()).collect();
+        writeln!(
+            self.buf,
+            "{{\"opaque\":{{\"all\":[{name}],\"isUnsafe\":false,\"levelParams\":[{}],\"name\":{name},\"type\":{ty},\"value\":{val}}}}}",
             lps_s.join(",")
         )
         .unwrap();
@@ -1761,6 +1778,999 @@ fn spec_universe_imax_max_normalization_and_undeclared_param_reject() {
     assert_all_modes_exit(
         "spec_undeclared_universe_param_reject",
         &make_undeclared_reject(),
+        1,
+    );
+}
+
+#[test]
+fn spec_inductive_positivity_negative_and_non_strict_reject() {
+    // Spec: inductive constructor fields must be strictly positive in the inductive being defined.
+    //   - Negative occurrence `(BadNeg -> Nat) -> BadNeg` MUST reject (1).
+    //   - Non-strictly-positive `((BadNS -> Nat) -> Nat) -> BadNS` MUST reject (1).
+    //   - Strictly positive higher-order `(Nat -> PosTree) -> PosTree` MUST accept (0).
+    let make_bad_positivity = |double_neg: bool| -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let u_name = b.name_str(0, "u");
+        let u = b.level_param(u_name);
+        let sort_u = b.sort(u);
+        let x_n = b.name_str(0, "x");
+        let m_n = b.name_str(0, "motive");
+        let h_n = b.name_str(0, "h");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv2 = b.bvar(2);
+
+        let ind_n = b.name_str(0, if double_neg { "BadNonStrict" } else { "BadNeg" });
+        let mk_n = b.name_str(ind_n, "mk");
+        let rec_n = b.name_str(ind_n, "rec");
+        let ind_c = b.cnst(ind_n, &[]);
+        let mk_c = b.cnst(mk_n, &[]);
+
+        let ind_to_nat = b.forall_e(x_n, ind_c, p.nat_c);
+        let field_ty = if double_neg {
+            b.forall_e(x_n, ind_to_nat, p.nat_c)
+        } else {
+            ind_to_nat
+        };
+        let mk_ty = b.forall_e(x_n, field_ty, ind_c);
+        let mot_ty = b.forall_e(x_n, ind_c, sort_u);
+        let minor_ty = {
+            let mk_x = b.app(mk_c, bv0);
+            let ret = b.app(bv1, mk_x);
+            b.forall_e(x_n, field_ty, ret)
+        };
+        let rec_ty = {
+            let ret = b.app(bv2, bv0);
+            let p2 = b.forall_e(x_n, ind_c, ret);
+            let p1 = b.forall_e(h_n, minor_ty, p2);
+            b.forall_e(m_n, mot_ty, p1)
+        };
+        let rule_rhs = {
+            let body = b.app(bv1, bv0);
+            let l2 = b.lam(x_n, field_ty, body);
+            let l1 = b.lam(h_n, minor_ty, l2);
+            b.lam(m_n, mot_ty, l1)
+        };
+        writeln!(
+            b.buf,
+            "{{\"inductive\":{{\"ctors\":[{{\"cidx\":0,\"induct\":{ind_n},\"levelParams\":[],\"name\":{mk_n},\"numFields\":1,\"numParams\":0,\"type\":{mk_ty}}}],\"recs\":[{{\"all\":[{ind_n}],\"k\":false,\"levelParams\":[{u_name}],\"name\":{rec_n},\"numIndices\":0,\"numMinors\":1,\"numMotives\":1,\"numParams\":0,\"rules\":[{{\"ctor\":{mk_n},\"nfields\":1,\"rhs\":{rule_rhs}}}],\"type\":{rec_ty}}}],\"types\":[{{\"all\":[{ind_n}],\"ctors\":[{mk_n}],\"isRec\":true,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":{ind_n},\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":{type0}}}]}}}}",
+            type0 = p.type0
+        )
+        .unwrap();
+        b.finish()
+    };
+    assert_all_modes_exit(
+        "spec_inductive_negative_occurrence_reject",
+        &make_bad_positivity(false),
+        1,
+    );
+    assert_all_modes_exit(
+        "spec_inductive_non_strict_positivity_reject",
+        &make_bad_positivity(true),
+        1,
+    );
+
+    // Strictly positive higher-order recursive inductive: `PosTree.leaf : PosTree`,
+    // `PosTree.node : (Nat -> PosTree) -> PosTree` (reflexive / infinitely branching).
+    let make_pos_tree = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let u_name = b.name_str(0, "u");
+        let u = b.level_param(u_name);
+        let sort_u = b.sort(u);
+        let x_n = b.name_str(0, "x");
+        let f_n = b.name_str(0, "f");
+        let m_n = b.name_str(0, "motive");
+        let h_n = b.name_str(0, "h");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv2 = b.bvar(2);
+        let bv3 = b.bvar(3);
+        let bv4 = b.bvar(4);
+
+        let ind_n = b.name_str(0, "PosTree");
+        let leaf_n = b.name_str(ind_n, "leaf");
+        let node_n = b.name_str(ind_n, "node");
+        let rec_n = b.name_str(ind_n, "rec");
+        let ind_c = b.cnst(ind_n, &[]);
+        let leaf_c = b.cnst(leaf_n, &[]);
+        let node_c = b.cnst(node_n, &[]);
+        let rec_u = b.cnst(rec_n, &[u]);
+
+        let nat_to_tree = b.forall_e(x_n, p.nat_c, ind_c);
+        let node_ty = b.forall_e(f_n, nat_to_tree, ind_c);
+        let mot_ty = b.forall_e(x_n, ind_c, sort_u);
+        let minor_leaf = b.app(bv0, leaf_c);
+        let minor_node = {
+            // (f : Nat -> PosTree) -> ((n : Nat) -> motive (f n)) -> motive (node f)
+            let f_n_app = b.app(bv1, bv0);
+            let m_fn = b.app(bv3, f_n_app);
+            let ih_ty = b.forall_e(x_n, p.nat_c, m_fn);
+            let node_f = b.app(node_c, bv1);
+            let ret = b.app(bv3, node_f);
+            let inner = b.forall_e(h_n, ih_ty, ret);
+            b.forall_e(f_n, nat_to_tree, inner)
+        };
+        let rec_ty = {
+            let ret = b.app(bv3, bv0);
+            let p3 = b.forall_e(x_n, ind_c, ret);
+            let p2 = b.forall_e(h_n, minor_node, p3);
+            let p1 = b.forall_e(h_n, minor_leaf, p2);
+            b.forall_e(m_n, mot_ty, p1)
+        };
+        let rule_leaf = {
+            let l2 = b.lam(h_n, minor_node, bv1);
+            let l1 = b.lam(h_n, minor_leaf, l2);
+            b.lam(m_n, mot_ty, l1)
+        };
+        let rule_node = {
+            // fun motive h_leaf h_node f => h_node f (fun n => PosTree.rec motive h_leaf h_node (f n))
+            let f_n_app = b.app(bv1, bv0);
+            let rec_fn = b.apps(rec_u, &[bv4, bv3, bv2, f_n_app]);
+            let ih_lam = b.lam(x_n, p.nat_c, rec_fn);
+            let body = b.apps(bv1, &[bv0, ih_lam]);
+            let l3 = b.lam(f_n, nat_to_tree, body);
+            let l2 = b.lam(h_n, minor_node, l3);
+            let l1 = b.lam(h_n, minor_leaf, l2);
+            b.lam(m_n, mot_ty, l1)
+        };
+        writeln!(
+            b.buf,
+            "{{\"inductive\":{{\"ctors\":[{{\"cidx\":0,\"induct\":{ind_n},\"levelParams\":[],\"name\":{leaf_n},\"numFields\":0,\"numParams\":0,\"type\":{ind_c}}},{{\"cidx\":1,\"induct\":{ind_n},\"levelParams\":[],\"name\":{node_n},\"numFields\":1,\"numParams\":0,\"type\":{node_ty}}}],\"recs\":[{{\"all\":[{ind_n}],\"k\":false,\"levelParams\":[{u_name}],\"name\":{rec_n},\"numIndices\":0,\"numMinors\":2,\"numMotives\":1,\"numParams\":0,\"rules\":[{{\"ctor\":{leaf_n},\"nfields\":0,\"rhs\":{rule_leaf}}},{{\"ctor\":{node_n},\"nfields\":1,\"rhs\":{rule_node}}}],\"type\":{rec_ty}}}],\"types\":[{{\"all\":[{ind_n}],\"ctors\":[{leaf_n},{node_n}],\"isRec\":true,\"isReflexive\":true,\"isUnsafe\":false,\"levelParams\":[],\"name\":{ind_n},\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":{type0}}}]}}}}",
+            type0 = p.type0
+        )
+        .unwrap();
+        b.finish()
+    };
+    assert_all_modes_exit(
+        "spec_inductive_strictly_positive_reflexive_ok",
+        &make_pos_tree(),
+        0,
+    );
+}
+
+#[test]
+fn spec_inductive_large_elim_allowed_vs_or_exists_rejected() {
+    // Spec:
+    //   - 0-ctor Prop inductive (`MyFalse : Prop`) allows large elimination into `Sort u` (accept 0).
+    //   - 2-ctor Prop inductive (`MyOr : Prop -> Prop -> Prop`) MUST reject large elim into `Sort u` (reject 1).
+    //   - 1-ctor Prop inductive with non-Prop field not appearing in indices (`MyExists`) MUST reject large elim (reject 1).
+    let make_my_false = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let u_name = b.name_str(0, "u");
+        let u = b.level_param(u_name);
+        let sort_u = b.sort(u);
+        let x_n = b.name_str(0, "x");
+        let m_n = b.name_str(0, "motive");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+
+        let ind_n = b.name_str(0, "MyFalse");
+        let rec_n = b.name_str(ind_n, "rec");
+        let ind_c = b.cnst(ind_n, &[]);
+        let mot_ty = b.forall_e(x_n, ind_c, sort_u);
+        let rec_ty = {
+            let ret = b.app(bv1, bv0);
+            let p1 = b.forall_e(x_n, ind_c, ret);
+            b.forall_e(m_n, mot_ty, p1)
+        };
+        writeln!(
+            b.buf,
+            "{{\"inductive\":{{\"ctors\":[],\"recs\":[{{\"all\":[{ind_n}],\"k\":false,\"levelParams\":[{u_name}],\"name\":{rec_n},\"numIndices\":0,\"numMinors\":0,\"numMotives\":1,\"numParams\":0,\"rules\":[],\"type\":{rec_ty}}}],\"types\":[{{\"all\":[{ind_n}],\"ctors\":[],\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":{ind_n},\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":{prop}}}]}}}}",
+            prop = p.prop
+        )
+        .unwrap();
+        b.finish()
+    };
+    assert_all_modes_exit("spec_prop_empty_large_elim_ok", &make_my_false(), 0);
+
+    let make_bad_or_large_elim = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let u_name = b.name_str(0, "u");
+        let u = b.level_param(u_name);
+        let sort_u = b.sort(u);
+        let a_n = b.name_str(0, "a");
+        let b_n = b.name_str(0, "b");
+        let x_n = b.name_str(0, "x");
+        let m_n = b.name_str(0, "motive");
+        let h_n = b.name_str(0, "h");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv2 = b.bvar(2);
+        let bv3 = b.bvar(3);
+        let bv4 = b.bvar(4);
+
+        let ind_n = b.name_str(0, "MyOr");
+        let inl_n = b.name_str(ind_n, "inl");
+        let inr_n = b.name_str(ind_n, "inr");
+        let rec_n = b.name_str(ind_n, "rec");
+        let ind_c = b.cnst(ind_n, &[]);
+        let inl_c = b.cnst(inl_n, &[]);
+        let inr_c = b.cnst(inr_n, &[]);
+
+        let ind_ty = {
+            let p1 = b.forall_e(b_n, p.prop, p.prop);
+            b.forall_e(a_n, p.prop, p1)
+        };
+        let inl_ty = {
+            let ret = b.apps(ind_c, &[bv2, bv1]);
+            let p2 = b.forall_e(h_n, bv1, ret);
+            let p1 = b.forall_e(b_n, p.prop, p2);
+            b.forall_e(a_n, p.prop, p1)
+        };
+        let inr_ty = {
+            let ret = b.apps(ind_c, &[bv2, bv1]);
+            let p2 = b.forall_e(h_n, bv0, ret);
+            let p1 = b.forall_e(b_n, p.prop, p2);
+            b.forall_e(a_n, p.prop, p1)
+        };
+        let mot_ty = {
+            let or_ab = b.apps(ind_c, &[bv1, bv0]);
+            b.forall_e(x_n, or_ab, sort_u)
+        };
+        let min_l = {
+            let app_l = b.apps(inl_c, &[bv3, bv2, bv0]);
+            let ret = b.app(bv1, app_l);
+            b.forall_e(h_n, bv2, ret)
+        };
+        let min_r = {
+            let app_r = b.apps(inr_c, &[bv4, bv3, bv0]);
+            let ret = b.app(bv2, app_r);
+            b.forall_e(h_n, bv2, ret)
+        };
+        let rec_ty = {
+            let or_ab = b.apps(ind_c, &[bv4, bv3]);
+            let ret = b.app(bv3, bv0);
+            let p5 = b.forall_e(x_n, or_ab, ret);
+            let p4 = b.forall_e(h_n, min_r, p5);
+            let p3 = b.forall_e(h_n, min_l, p4);
+            let p2 = b.forall_e(m_n, mot_ty, p3);
+            let p1 = b.forall_e(b_n, p.prop, p2);
+            b.forall_e(a_n, p.prop, p1)
+        };
+        let rule_l = {
+            let body = b.app(bv2, bv0);
+            let l5 = b.lam(h_n, bv4, body);
+            let l4 = b.lam(h_n, min_r, l5);
+            let l3 = b.lam(h_n, min_l, l4);
+            let l2 = b.lam(m_n, mot_ty, l3);
+            let l1 = b.lam(b_n, p.prop, l2);
+            b.lam(a_n, p.prop, l1)
+        };
+        let rule_r = {
+            let body = b.app(bv1, bv0);
+            let l5 = b.lam(h_n, bv3, body);
+            let l4 = b.lam(h_n, min_r, l5);
+            let l3 = b.lam(h_n, min_l, l4);
+            let l2 = b.lam(m_n, mot_ty, l3);
+            let l1 = b.lam(b_n, p.prop, l2);
+            b.lam(a_n, p.prop, l1)
+        };
+        writeln!(
+            b.buf,
+            "{{\"inductive\":{{\"ctors\":[{{\"cidx\":0,\"induct\":{ind_n},\"levelParams\":[],\"name\":{inl_n},\"numFields\":1,\"numParams\":2,\"type\":{inl_ty}}},{{\"cidx\":1,\"induct\":{ind_n},\"levelParams\":[],\"name\":{inr_n},\"numFields\":1,\"numParams\":2,\"type\":{inr_ty}}}],\"recs\":[{{\"all\":[{ind_n}],\"k\":false,\"levelParams\":[{u_name}],\"name\":{rec_n},\"numIndices\":0,\"numMinors\":2,\"numMotives\":1,\"numParams\":2,\"rules\":[{{\"ctor\":{inl_n},\"nfields\":1,\"rhs\":{rule_l}}},{{\"ctor\":{inr_n},\"nfields\":1,\"rhs\":{rule_r}}}],\"type\":{rec_ty}}}],\"types\":[{{\"all\":[{ind_n}],\"ctors\":[{inl_n},{inr_n}],\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":{ind_n},\"numIndices\":0,\"numNested\":0,\"numParams\":2,\"type\":{ind_ty}}}]}}}}"
+        )
+        .unwrap();
+        b.finish()
+    };
+    assert_all_modes_exit(
+        "spec_prop_or_large_elim_reject",
+        &make_bad_or_large_elim(),
+        1,
+    );
+
+    let make_bad_exists_large_elim = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let u_name = b.name_str(0, "u");
+        let u = b.level_param(u_name);
+        let sort_u = b.sort(u);
+        let x_n = b.name_str(0, "x");
+        let m_n = b.name_str(0, "motive");
+        let h_n = b.name_str(0, "h");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv2 = b.bvar(2);
+
+        // `BadEx : Prop` with `mk : Nat -> BadEx` (non-Prop field not in indices -> MUST NOT allow large elim!).
+        let ind_n = b.name_str(0, "BadEx");
+        let mk_n = b.name_str(ind_n, "mk");
+        let rec_n = b.name_str(ind_n, "rec");
+        let ind_c = b.cnst(ind_n, &[]);
+        let mk_c = b.cnst(mk_n, &[]);
+        let mk_ty = b.forall_e(x_n, p.nat_c, ind_c);
+        let mot_ty = b.forall_e(x_n, ind_c, sort_u);
+        let minor_ty = {
+            let mk_x = b.app(mk_c, bv0);
+            let ret = b.app(bv1, mk_x);
+            b.forall_e(x_n, p.nat_c, ret)
+        };
+        let rec_ty = {
+            let ret = b.app(bv2, bv0);
+            let p2 = b.forall_e(x_n, ind_c, ret);
+            let p1 = b.forall_e(h_n, minor_ty, p2);
+            b.forall_e(m_n, mot_ty, p1)
+        };
+        let rule_rhs = {
+            let body = b.app(bv1, bv0);
+            let l2 = b.lam(x_n, p.nat_c, body);
+            let l1 = b.lam(h_n, minor_ty, l2);
+            b.lam(m_n, mot_ty, l1)
+        };
+        writeln!(
+            b.buf,
+            "{{\"inductive\":{{\"ctors\":[{{\"cidx\":0,\"induct\":{ind_n},\"levelParams\":[],\"name\":{mk_n},\"numFields\":1,\"numParams\":0,\"type\":{mk_ty}}}],\"recs\":[{{\"all\":[{ind_n}],\"k\":false,\"levelParams\":[{u_name}],\"name\":{rec_n},\"numIndices\":0,\"numMinors\":1,\"numMotives\":1,\"numParams\":0,\"rules\":[{{\"ctor\":{mk_n},\"nfields\":1,\"rhs\":{rule_rhs}}}],\"type\":{rec_ty}}}],\"types\":[{{\"all\":[{ind_n}],\"ctors\":[{mk_n}],\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":{ind_n},\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":{prop}}}]}}}}",
+            prop = p.prop
+        )
+        .unwrap();
+        b.finish()
+    };
+    assert_all_modes_exit(
+        "spec_prop_exists_large_elim_reject",
+        &make_bad_exists_large_elim(),
+        1,
+    );
+}
+
+#[test]
+fn spec_theorem_must_be_prop_and_no_unfold_for_thm_or_opaque() {
+    // 1. Non-Prop Theorem MUST reject (1).
+    let make_non_prop_thm = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let bad_n = b.name_str(0, "not_a_prop_thm");
+        b.add_thm(bad_n, &[], p.nat_c, p.nat_zero_c);
+        b.finish()
+    };
+    assert_all_modes_exit("spec_non_prop_theorem_reject", &make_non_prop_thm(), 1);
+
+    // 2. Opaque body MUST NOT unfold in defeq (reject 1), whereas `@[irreducible]` (`hints: "opaque"`)
+    //    `Def` MUST still unfold in the kernel (accept 0).
+    let make_opacity_case = |use_opaque_decl: bool| -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let c_n = b.name_str(0, "c_val");
+        if use_opaque_decl {
+            b.add_opaque(c_n, &[], p.nat_c, p.nat_zero_c);
+        } else {
+            b.add_def(c_n, &[], p.nat_c, p.nat_zero_c, "\"opaque\"");
+        }
+        let c_c = b.cnst(c_n, &[]);
+        let eq_1 = b.cnst(p.eq_n, &[p.l1]);
+        let eq_refl_1 = b.cnst(p.eq_refl_n, &[p.l1]);
+        let check_n = b.name_str(0, "check_unfold");
+        let check_ty = b.apps(eq_1, &[p.nat_c, c_c, p.nat_zero_c]);
+        let check_pf = b.apps(eq_refl_1, &[p.nat_c, p.nat_zero_c]);
+        b.add_thm(check_n, &[], check_ty, check_pf);
+        b.finish()
+    };
+    assert_all_modes_exit("spec_opaque_no_unfold_reject", &make_opacity_case(true), 1);
+    assert_all_modes_exit(
+        "spec_irreducible_def_unfolds_ok",
+        &make_opacity_case(false),
+        0,
+    );
+}
+
+#[test]
+fn spec_decl_integrity_duplicate_loose_bvar_and_forward_ref_reject() {
+    // 1. Duplicate declaration name MUST reject (1).
+    let make_dup = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let d_n = b.name_str(0, "dup_ax");
+        b.add_axiom(d_n, &[], p.nat_c);
+        b.add_axiom(d_n, &[], p.nat_c);
+        b.finish()
+    };
+    assert_all_modes_exit("spec_duplicate_decl_name_reject", &make_dup(), 1);
+
+    // 2. Loose BVar(0) in top-level declaration MUST reject (1).
+    let make_loose_bvar = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let bv0 = b.bvar(0);
+        let d_n = b.name_str(0, "loose_bvar_def");
+        b.add_def(d_n, &[], p.nat_c, bv0, "\"abbrev\"");
+        b.finish()
+    };
+    assert_all_modes_exit("spec_loose_bvar_reject", &make_loose_bvar(), 1);
+
+    // 3. Forward reference to a not-yet-declared constant MUST reject (1).
+    let make_fwd_ref = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let later_n = b.name_str(0, "declared_later");
+        let later_c = b.cnst(later_n, &[]);
+        let early_n = b.name_str(0, "uses_later");
+        b.add_def(early_n, &[], p.nat_c, later_c, "\"abbrev\"");
+        b.add_axiom(later_n, &[], p.nat_c);
+        b.finish()
+    };
+    assert_all_modes_exit("spec_forward_ref_reject", &make_fwd_ref(), 1);
+}
+
+#[test]
+fn spec_quotient_without_eq_reject() {
+    // Spec: `Quot` requires `Eq` to already be declared in the environment with its exact signature.
+    let make_quot_no_eq = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let u_name = b.name_str(0, "u");
+        let u = b.level_param(u_name);
+        let sort_u = b.sort(u);
+        let prop = b.sort(0);
+        let a_n = b.name_str(0, "a");
+        let r_n = b.name_str(0, "r");
+        let x_n = b.name_str(0, "x");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let quot_n = b.name_str(0, "Quot");
+        let quot_ty = {
+            let rel_ty = {
+                let p1 = b.forall_e(x_n, bv1, prop);
+                b.forall_e(x_n, bv0, p1)
+            };
+            let p1 = b.forall_e(r_n, rel_ty, sort_u);
+            b.forall_e(a_n, sort_u, p1)
+        };
+        writeln!(
+            b.buf,
+            "{{\"quot\":{{\"kind\":\"type\",\"levelParams\":[{u_name}],\"name\":{quot_n},\"type\":{quot_ty}}}}}"
+        )
+        .unwrap();
+        b.finish()
+    };
+    assert_all_modes_exit("spec_quot_without_eq_reject", &make_quot_no_eq(), 1);
+}
+
+#[test]
+fn spec_struct_eta_rejected_on_recursive_and_multi_ctor() {
+    // 1. Recursive single-ctor inductive (`RecBox.mk : RecBox -> RecBox`) MUST NOT allow structure eta
+    //    or projection (reject 1).
+    let make_rec_box_proj_reject = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let u_name = b.name_str(0, "u");
+        let u = b.level_param(u_name);
+        let sort_u = b.sort(u);
+        let x_n = b.name_str(0, "x");
+        let m_n = b.name_str(0, "motive");
+        let h_n = b.name_str(0, "h");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv2 = b.bvar(2);
+        let bv3 = b.bvar(3);
+
+        let ind_n = b.name_str(0, "RecBox");
+        let mk_n = b.name_str(ind_n, "mk");
+        let rec_n = b.name_str(ind_n, "rec");
+        let ind_c = b.cnst(ind_n, &[]);
+        let mk_c = b.cnst(mk_n, &[]);
+        let rec_u = b.cnst(rec_n, &[u]);
+
+        let mk_ty = b.forall_e(x_n, ind_c, ind_c);
+        let mot_ty = b.forall_e(x_n, ind_c, sort_u);
+        let minor_ty = {
+            let mx = b.app(bv1, bv0);
+            let mk_x = b.app(mk_c, bv1);
+            let m_mk = b.app(bv2, mk_x);
+            let inner = b.forall_e(h_n, mx, m_mk);
+            b.forall_e(x_n, ind_c, inner)
+        };
+        let rec_ty = {
+            let ret = b.app(bv2, bv0);
+            let p2 = b.forall_e(x_n, ind_c, ret);
+            let p1 = b.forall_e(h_n, minor_ty, p2);
+            b.forall_e(m_n, mot_ty, p1)
+        };
+        let rule_rhs = {
+            let ih = b.apps(rec_u, &[bv2, bv1, bv0]);
+            let body = b.apps(bv1, &[bv0, ih]);
+            let l2 = b.lam(x_n, ind_c, body);
+            let l1 = b.lam(h_n, minor_ty, l2);
+            b.lam(m_n, mot_ty, l1)
+        };
+        writeln!(
+            b.buf,
+            "{{\"inductive\":{{\"ctors\":[{{\"cidx\":0,\"induct\":{ind_n},\"levelParams\":[],\"name\":{mk_n},\"numFields\":1,\"numParams\":0,\"type\":{mk_ty}}}],\"recs\":[{{\"all\":[{ind_n}],\"k\":false,\"levelParams\":[{u_name}],\"name\":{rec_n},\"numIndices\":0,\"numMinors\":1,\"numMotives\":1,\"numParams\":0,\"rules\":[{{\"ctor\":{mk_n},\"nfields\":1,\"rhs\":{rule_rhs}}}],\"type\":{rec_ty}}}],\"types\":[{{\"all\":[{ind_n}],\"ctors\":[{mk_n}],\"isRec\":true,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":{ind_n},\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":{type0}}}]}}}}",
+            type0 = p.type0
+        )
+        .unwrap();
+
+        let rb_ax = b.name_str(0, "rb");
+        b.add_axiom(rb_ax, &[], ind_c);
+        let rb_c = b.cnst(rb_ax, &[]);
+        // Projection `RecBox.0 rb` is allowed on a 1-ctor inductive in Lean 4,
+        // but structure ETA (`RecBox.mk (RecBox.0 rb) == rb`) is FORBIDDEN because `RecBox` is recursive!
+        let proj_rb = b.proj(ind_n, 0, rb_c);
+        let mk_proj = b.app(mk_c, proj_rb);
+        let eq_1 = b.cnst(p.eq_n, &[p.l1]);
+        let eq_refl_1 = b.cnst(p.eq_refl_n, &[p.l1]);
+        let bad_ty = b.apps(eq_1, &[ind_c, mk_proj, rb_c]);
+        let bad_pf = b.apps(eq_refl_1, &[ind_c, rb_c]);
+        let bad_n = b.name_str(0, "bad_rec_struct_eta");
+        b.add_thm(bad_n, &[], bad_ty, bad_pf);
+        let _ = bv3;
+        b.finish()
+    };
+    assert_all_modes_exit(
+        "spec_recursive_inductive_struct_eta_reject",
+        &make_rec_box_proj_reject(),
+        1,
+    );
+
+    // 2. Multi-constructor inductive (`Nat`) MUST reject `Proj(Nat, 0, n)` (reject 1).
+    let make_multi_ctor_proj_reject = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let bad_proj = b.proj(p.nat_n, 0, p.nat_zero_c);
+        let bad_n = b.name_str(0, "bad_nat_proj");
+        b.add_def(bad_n, &[], p.nat_c, bad_proj, "\"abbrev\"");
+        b.finish()
+    };
+    assert_all_modes_exit(
+        "spec_multi_ctor_proj_reject",
+        &make_multi_ctor_proj_reject(),
+        1,
+    );
+}
+
+#[test]
+fn spec_bignat_large_arith_sub_sat_and_mismatch_reject() {
+    // Spec: > u64::MAX Nat arithmetic (`2^70 + 2^70 == 2^71`, `2^70 * 3 == 3*2^70`,
+    //       `3 - 10 == 0` saturation) must work over certified `Init.Prelude` Nat ops,
+    //       and `2^70 + 1 == 2^70` MUST reject (1).
+    let make_bignat = |wrong_eq: bool| -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let x_n = b.name_str(0, "x");
+        let y_n = b.name_str(0, "y");
+        let h_n = b.name_str(0, "h");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv2 = b.bvar(2);
+        let bv3 = b.bvar(3);
+
+        let nat_rec_1 = b.cnst(p.nat_rec_n, &[p.l1]);
+        let nat_motive = b.lam(x_n, p.nat_c, p.nat_c);
+        let nat2_ty = {
+            let p1 = b.forall_e(y_n, p.nat_c, p.nat_c);
+            b.forall_e(x_n, p.nat_c, p1)
+        };
+
+        // Certified `Nat.add`
+        let add_n = b.name_str(p.nat_n, "add");
+        let add_val = {
+            let step = {
+                let s = b.app(p.nat_succ_c, bv0);
+                let l2 = b.lam(h_n, p.nat_c, s);
+                b.lam(y_n, p.nat_c, l2)
+            };
+            let body = b.apps(nat_rec_1, &[nat_motive, bv1, step, bv0]);
+            let l2 = b.lam(y_n, p.nat_c, body);
+            b.lam(x_n, p.nat_c, l2)
+        };
+        b.add_def(add_n, &[], nat2_ty, add_val, "\"abbrev\"");
+        let add_c = b.cnst(add_n, &[]);
+
+        // Certified `Nat.pred` & `Nat.sub`
+        let pred_n = b.name_str(p.nat_n, "pred");
+        let pred_ty = b.forall_e(x_n, p.nat_c, p.nat_c);
+        let pred_val = {
+            let step = {
+                let l2 = b.lam(h_n, p.nat_c, bv1);
+                b.lam(y_n, p.nat_c, l2)
+            };
+            let body = b.apps(nat_rec_1, &[nat_motive, p.nat_zero_c, step, bv0]);
+            b.lam(x_n, p.nat_c, body)
+        };
+        b.add_def(pred_n, &[], pred_ty, pred_val, "\"abbrev\"");
+        let pred_c = b.cnst(pred_n, &[]);
+
+        let sub_n = b.name_str(p.nat_n, "sub");
+        let sub_val = {
+            let step = {
+                let pr = b.app(pred_c, bv0);
+                let l2 = b.lam(h_n, p.nat_c, pr);
+                b.lam(y_n, p.nat_c, l2)
+            };
+            let body = b.apps(nat_rec_1, &[nat_motive, bv1, step, bv0]);
+            let l2 = b.lam(y_n, p.nat_c, body);
+            b.lam(x_n, p.nat_c, l2)
+        };
+        b.add_def(sub_n, &[], nat2_ty, sub_val, "\"abbrev\"");
+        let sub_c = b.cnst(sub_n, &[]);
+
+        // Certified `Nat.mul`
+        let mul_n = b.name_str(p.nat_n, "mul");
+        let mul_val = {
+            // mul a 0 = 0; mul a (succ b) = add (mul a b) a
+            let step = {
+                // under `a` (bv3), `b` (bv1), `ih` (bv0)
+                let sum = b.apps(add_c, &[bv0, bv3]);
+                let l2 = b.lam(h_n, p.nat_c, sum);
+                b.lam(y_n, p.nat_c, l2)
+            };
+            let body = b.apps(nat_rec_1, &[nat_motive, p.nat_zero_c, step, bv0]);
+            let l2 = b.lam(y_n, p.nat_c, body);
+            b.lam(x_n, p.nat_c, l2)
+        };
+        b.add_def(mul_n, &[], nat2_ty, mul_val, "\"abbrev\"");
+        let mul_c = b.cnst(mul_n, &[]);
+
+        let eq_1 = b.cnst(p.eq_n, &[p.l1]);
+        let eq_refl_1 = b.cnst(p.eq_refl_n, &[p.l1]);
+
+        let n_2_70 = b.nat_lit("1180591620717411303424");
+        let n_2_71 = b.nat_lit("2361183241434822606848");
+        let n_3_2_70 = b.nat_lit("3541774862152233910272");
+        let n_1 = b.nat_lit("1");
+        let n_3 = b.nat_lit("3");
+        let n_10 = b.nat_lit("10");
+        let n_0 = b.nat_lit("0");
+
+        if !wrong_eq {
+            // 2^70 + 2^70 == 2^71
+            let t1 = b.name_str(0, "bignat_add_ok");
+            let lhs1 = b.apps(add_c, &[n_2_70, n_2_70]);
+            let ty1 = b.apps(eq_1, &[p.nat_c, lhs1, n_2_71]);
+            let pf1 = b.apps(eq_refl_1, &[p.nat_c, n_2_71]);
+            b.add_thm(t1, &[], ty1, pf1);
+
+            // 2^70 * 3 == 3 * 2^70
+            let t2 = b.name_str(0, "bignat_mul_ok");
+            let lhs2 = b.apps(mul_c, &[n_2_70, n_3]);
+            let ty2 = b.apps(eq_1, &[p.nat_c, lhs2, n_3_2_70]);
+            let pf2 = b.apps(eq_refl_1, &[p.nat_c, n_3_2_70]);
+            b.add_thm(t2, &[], ty2, pf2);
+
+            // 3 - 10 == 0 (saturating subtraction)
+            let t3 = b.name_str(0, "bignat_sub_sat_ok");
+            let lhs3 = b.apps(sub_c, &[n_3, n_10]);
+            let ty3 = b.apps(eq_1, &[p.nat_c, lhs3, n_0]);
+            let pf3 = b.apps(eq_refl_1, &[p.nat_c, n_0]);
+            b.add_thm(t3, &[], ty3, pf3);
+
+            // 2^71 - 2^70 == 2^70
+            let t4 = b.name_str(0, "bignat_sub_large_ok");
+            let lhs4 = b.apps(sub_c, &[n_2_71, n_2_70]);
+            let ty4 = b.apps(eq_1, &[p.nat_c, lhs4, n_2_70]);
+            let pf4 = b.apps(eq_refl_1, &[p.nat_c, n_2_70]);
+            b.add_thm(t4, &[], ty4, pf4);
+        } else {
+            // 2^70 + 1 == 2^70 MUST reject!
+            let tbad = b.name_str(0, "bignat_add_bad");
+            let lhs = b.apps(add_c, &[n_2_70, n_1]);
+            let ty = b.apps(eq_1, &[p.nat_c, lhs, n_2_70]);
+            let pf = b.apps(eq_refl_1, &[p.nat_c, n_2_70]);
+            b.add_thm(tbad, &[], ty, pf);
+        }
+        let _ = bv2;
+        b.finish()
+    };
+    assert_all_modes_exit("spec_bignat_large_arith_ok", &make_bignat(false), 0);
+    assert_all_modes_exit("spec_bignat_large_arith_bad_reject", &make_bignat(true), 1);
+}
+
+#[test]
+fn spec_inductive_non_k_prop_with_field_forbids_k_flag() {
+    // Spec: A 1-ctor `Prop` inductive with `numFields > 0` (`WrapProp.mk : Nat -> WrapProp`)
+    // MUST NOT have `k = true` on its recursor (reject 1 when `k = true`, accept 0 when `k = false`).
+    let make_wrap_prop = |claim_k: bool| -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let x_n = b.name_str(0, "x");
+        let m_n = b.name_str(0, "motive");
+        let h_n = b.name_str(0, "h");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv2 = b.bvar(2);
+
+        let ind_n = b.name_str(0, "WrapProp");
+        let mk_n = b.name_str(ind_n, "mk");
+        let rec_n = b.name_str(ind_n, "rec");
+        let ind_c = b.cnst(ind_n, &[]);
+        let mk_c = b.cnst(mk_n, &[]);
+
+        let mk_ty = b.forall_e(x_n, p.nat_c, ind_c);
+        let mot_ty = b.forall_e(x_n, ind_c, p.prop);
+        let minor_ty = {
+            let mk_x = b.app(mk_c, bv0);
+            let ret = b.app(bv1, mk_x);
+            b.forall_e(x_n, p.nat_c, ret)
+        };
+        let rec_ty = {
+            let ret = b.app(bv2, bv0);
+            let p2 = b.forall_e(x_n, ind_c, ret);
+            let p1 = b.forall_e(h_n, minor_ty, p2);
+            b.forall_e(m_n, mot_ty, p1)
+        };
+        let rule_rhs = {
+            let body = b.app(bv1, bv0);
+            let l2 = b.lam(x_n, p.nat_c, body);
+            let l1 = b.lam(h_n, minor_ty, l2);
+            b.lam(m_n, mot_ty, l1)
+        };
+        writeln!(
+            b.buf,
+            "{{\"inductive\":{{\"ctors\":[{{\"cidx\":0,\"induct\":{ind_n},\"levelParams\":[],\"name\":{mk_n},\"numFields\":1,\"numParams\":0,\"type\":{mk_ty}}}],\"recs\":[{{\"all\":[{ind_n}],\"k\":{claim_k},\"levelParams\":[],\"name\":{rec_n},\"numIndices\":0,\"numMinors\":1,\"numMotives\":1,\"numParams\":0,\"rules\":[{{\"ctor\":{mk_n},\"nfields\":1,\"rhs\":{rule_rhs}}}],\"type\":{rec_ty}}}],\"types\":[{{\"all\":[{ind_n}],\"ctors\":[{mk_n}],\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":{ind_n},\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":{prop}}}]}}}}",
+            prop = p.prop
+        )
+        .unwrap();
+        b.finish()
+    };
+    assert_all_modes_exit("spec_non_k_prop_with_field_ok", &make_wrap_prop(false), 0);
+    assert_all_modes_exit("spec_non_k_prop_forged_k_reject", &make_wrap_prop(true), 1);
+}
+
+#[test]
+fn spec_tight_retention_eviction_equivalence() {
+    // Spec: Value-store cache eviction (tiny `retention_limit`) MUST NEVER alter verdicts.
+    use hyperlean::core::Kernel;
+
+    let mut b = SpecBuilder::new();
+    let p = b.emit_eq_and_nat();
+    let x_n = b.name_str(0, "x");
+    let y_n = b.name_str(0, "y");
+    let h_n = b.name_str(0, "h");
+    let bv0 = b.bvar(0);
+    let bv1 = b.bvar(1);
+    let nat_rec_1 = b.cnst(p.nat_rec_n, &[p.l1]);
+    let nat_motive = b.lam(x_n, p.nat_c, p.nat_c);
+    let add_n = b.name_str(p.nat_n, "add");
+    let add_ty = {
+        let p1 = b.forall_e(y_n, p.nat_c, p.nat_c);
+        b.forall_e(x_n, p.nat_c, p1)
+    };
+    let add_val = {
+        let step = {
+            let s = b.app(p.nat_succ_c, bv0);
+            let l2 = b.lam(h_n, p.nat_c, s);
+            b.lam(y_n, p.nat_c, l2)
+        };
+        let body = b.apps(nat_rec_1, &[nat_motive, bv1, step, bv0]);
+        let l2 = b.lam(y_n, p.nat_c, body);
+        b.lam(x_n, p.nat_c, l2)
+    };
+    b.add_def(add_n, &[], add_ty, add_val, "\"abbrev\"");
+    let add_c = b.cnst(add_n, &[]);
+    let eq_1 = b.cnst(p.eq_n, &[p.l1]);
+    let eq_refl_1 = b.cnst(p.eq_refl_n, &[p.l1]);
+
+    // Emit 25 sequential theorems so retention_limit=32 triggers eviction repeatedly between decls.
+    for i in 0..25u32 {
+        let a_lit = b.nat_lit(&format!("{}", 1000 + i));
+        let b_lit = b.nat_lit(&format!("{}", 2000 + i));
+        let sum_lit = b.nat_lit(&format!("{}", 3000 + 2 * i));
+        let lhs = b.apps(add_c, &[a_lit, b_lit]);
+        let ty = b.apps(eq_1, &[p.nat_c, lhs, sum_lit]);
+        let pf = b.apps(eq_refl_1, &[p.nat_c, sum_lit]);
+        let tn = b.name_str(0, &format!("evict_thm_{i}"));
+        b.add_thm(tn, &[], ty, pf);
+    }
+    let bytes = b.finish();
+
+    for ret in [32usize, 128, 8_000_000] {
+        let mut k = Kernel::new(1);
+        k.retention_limit = ret;
+        let v = k.check_bytes(&bytes);
+        assert!(
+            v.is_ok(),
+            "retention_limit={ret} unexpectedly failed: {v:?}"
+        );
+    }
+}
+
+#[test]
+fn spec_indexed_one_ctor_proj_and_def_aliased_reflexive() {
+    // Regression tests from running official `leanprover/lean4@v4.36.0/tests/elab/`:
+    // 1. `inductive_rec_proj.lean`: numeric `Proj` is allowed on indexed 1-ctor inductives
+    //    (passing the first `nparams` args to ctor type and validating `nargs == nparams + nindices`),
+    //    even though structure eta remains forbidden on indexed inductives.
+    let make_indexed_proj = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let u_name = b.name_str(0, "u");
+        let u = b.level_param(u_name);
+        let sort_u = b.sort(u);
+        let x_n = b.name_str(0, "x");
+        let v_n = b.name_str(0, "v");
+        let m_n = b.name_str(0, "motive");
+        let h_n = b.name_str(0, "h");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv2 = b.bvar(2);
+        let bv3 = b.bvar(3);
+
+        // `IdxBox : Nat -> Type 0` with `IdxBox.mk : (x : Nat) -> IdxBox x` (nparams=0, nindices=1, nfields=1)
+        let ind_n = b.name_str(0, "IdxBox");
+        let mk_n = b.name_str(ind_n, "mk");
+        let rec_n = b.name_str(ind_n, "rec");
+        let ind_c = b.cnst(ind_n, &[]);
+        let mk_c = b.cnst(mk_n, &[]);
+        let ind_ty = b.forall_e(x_n, p.nat_c, p.type0);
+        let mk_ty = {
+            let ret = b.app(ind_c, bv0);
+            b.forall_e(x_n, p.nat_c, ret)
+        };
+        let mot_ty = {
+            let idx_x = b.app(ind_c, bv0);
+            let p1 = b.forall_e(v_n, idx_x, sort_u);
+            b.forall_e(x_n, p.nat_c, p1)
+        };
+        let minor_ty = {
+            let mk_x = b.app(mk_c, bv0);
+            let ret = b.apps(bv1, &[bv0, mk_x]);
+            b.forall_e(x_n, p.nat_c, ret)
+        };
+        let rec_ty = {
+            let idx_n = b.app(ind_c, bv0);
+            let ret = b.apps(bv3, &[bv1, bv0]);
+            let p3 = b.forall_e(v_n, idx_n, ret);
+            let p2 = b.forall_e(x_n, p.nat_c, p3);
+            let p1 = b.forall_e(h_n, minor_ty, p2);
+            b.forall_e(m_n, mot_ty, p1)
+        };
+        let rule_rhs = {
+            let body = b.app(bv1, bv0);
+            let l2 = b.lam(x_n, p.nat_c, body);
+            let l1 = b.lam(h_n, minor_ty, l2);
+            b.lam(m_n, mot_ty, l1)
+        };
+        writeln!(
+            b.buf,
+            "{{\"inductive\":{{\"ctors\":[{{\"cidx\":0,\"induct\":{ind_n},\"levelParams\":[],\"name\":{mk_n},\"numFields\":1,\"numParams\":0,\"type\":{mk_ty}}}],\"recs\":[{{\"all\":[{ind_n}],\"k\":false,\"levelParams\":[{u_name}],\"name\":{rec_n},\"numIndices\":1,\"numMinors\":1,\"numMotives\":1,\"numParams\":0,\"rules\":[{{\"ctor\":{mk_n},\"nfields\":1,\"rhs\":{rule_rhs}}}],\"type\":{rec_ty}}}],\"types\":[{{\"all\":[{ind_n}],\"ctors\":[{mk_n}],\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":{ind_n},\"numIndices\":1,\"numNested\":0,\"numParams\":0,\"type\":{ind_ty}}}]}}}}"
+        )
+        .unwrap();
+
+        // `def proj_idx (n : Nat) (v : IdxBox n) : Nat := IdxBox.0 v`
+        let proj_fn_n = b.name_str(0, "proj_idx");
+        let idx_n_ty = b.app(ind_c, bv0);
+        let proj_fn_ty = {
+            let p1 = b.forall_e(v_n, idx_n_ty, p.nat_c);
+            b.forall_e(x_n, p.nat_c, p1)
+        };
+        let proj_fn_val = {
+            let pr = b.proj(ind_n, 0, bv0);
+            let l1 = b.lam(v_n, idx_n_ty, pr);
+            b.lam(x_n, p.nat_c, l1)
+        };
+        b.add_def(proj_fn_n, &[], proj_fn_ty, proj_fn_val, "\"abbrev\"");
+
+        // `theorem proj_idx_red : Eq (IdxBox.0 (IdxBox.mk Nat.zero)) Nat.zero := rfl`
+        let eq_1 = b.cnst(p.eq_n, &[p.l1]);
+        let eq_refl_1 = b.cnst(p.eq_refl_n, &[p.l1]);
+        let mk_0 = b.app(mk_c, p.nat_zero_c);
+        let pr_0 = b.proj(ind_n, 0, mk_0);
+        let t_n = b.name_str(0, "proj_idx_red");
+        let t_ty = b.apps(eq_1, &[p.nat_c, pr_0, p.nat_zero_c]);
+        let t_pf = b.apps(eq_refl_1, &[p.nat_c, p.nat_zero_c]);
+        b.add_thm(t_n, &[], t_ty, t_pf);
+        let _ = bv2;
+        b.finish()
+    };
+    assert_all_modes_exit("spec_indexed_one_ctor_proj_ok", &make_indexed_proj(), 0);
+
+    // 2. `nestedInductiveUniverse.lean`: Lean 4's `inductive.cpp` computes `isReflexive` syntactically
+    //    without unfolding Def aliases / nested container beta-redexes, so a reflexive inductive whose
+    //    function field is hidden behind a `Def` exports `isReflexive: false` and MUST be accepted (0),
+    //    whereas a forged `isReflexive: true` on a non-reflexive inductive MUST still reject (1).
+    let make_def_aliased_reflexive = |forged_true_on_nonrec: bool| -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let u_name = b.name_str(0, "u");
+        let u = b.level_param(u_name);
+        let sort_u = b.sort(u);
+        let t_n = b.name_str(0, "T");
+        let x_n = b.name_str(0, "x");
+        let f_n = b.name_str(0, "f");
+        let m_n = b.name_str(0, "motive");
+        let h_n = b.name_str(0, "h");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv2 = b.bvar(2);
+        let bv3 = b.bvar(3);
+        let bv4 = b.bvar(4);
+
+        if forged_true_on_nonrec {
+            let ind_n = b.name_str(0, "BadRefFlag");
+            let mk_n = b.name_str(ind_n, "mk");
+            let rec_n = b.name_str(ind_n, "rec");
+            let ind_c = b.cnst(ind_n, &[]);
+            let mk_c = b.cnst(mk_n, &[]);
+            let mot_ty = b.forall_e(x_n, ind_c, sort_u);
+            let min_ty = b.app(bv0, mk_c);
+            let rec_ty = {
+                let ret = b.app(bv2, bv0);
+                let p2 = b.forall_e(x_n, ind_c, ret);
+                let p1 = b.forall_e(h_n, min_ty, p2);
+                b.forall_e(m_n, mot_ty, p1)
+            };
+            let rule_rhs = {
+                let l1 = b.lam(h_n, min_ty, bv0);
+                b.lam(m_n, mot_ty, l1)
+            };
+            writeln!(
+                b.buf,
+                "{{\"inductive\":{{\"ctors\":[{{\"cidx\":0,\"induct\":{ind_n},\"levelParams\":[],\"name\":{mk_n},\"numFields\":0,\"numParams\":0,\"type\":{ind_c}}}],\"recs\":[{{\"all\":[{ind_n}],\"k\":false,\"levelParams\":[{u_name}],\"name\":{rec_n},\"numIndices\":0,\"numMinors\":1,\"numMotives\":1,\"numParams\":0,\"rules\":[{{\"ctor\":{mk_n},\"nfields\":0,\"rhs\":{rule_rhs}}}],\"type\":{rec_ty}}}],\"types\":[{{\"all\":[{ind_n}],\"ctors\":[{mk_n}],\"isRec\":false,\"isReflexive\":true,\"isUnsafe\":false,\"levelParams\":[],\"name\":{ind_n},\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":{type0}}}]}}}}",
+                type0 = p.type0
+            )
+            .unwrap();
+            return b.finish();
+        }
+
+        // `def FunNat (T : Type 0) : Type 0 := Nat -> T`
+        let fn_n = b.name_str(0, "FunNat");
+        let fn_ty = b.forall_e(t_n, p.type0, p.type0);
+        let fn_body = b.forall_e(x_n, p.nat_c, bv1);
+        let fn_val = b.lam(t_n, p.type0, fn_body);
+        b.add_def(fn_n, &[], fn_ty, fn_val, "\"abbrev\"");
+        let fn_c = b.cnst(fn_n, &[]);
+
+        let ind_n = b.name_str(0, "AliasedTree");
+        let leaf_n = b.name_str(ind_n, "leaf");
+        let node_n = b.name_str(ind_n, "node");
+        let rec_n = b.name_str(ind_n, "rec");
+        let ind_c = b.cnst(ind_n, &[]);
+        let leaf_c = b.cnst(leaf_n, &[]);
+        let node_c = b.cnst(node_n, &[]);
+        let rec_u = b.cnst(rec_n, &[u]);
+
+        let fn_ind = b.app(fn_c, ind_c);
+        let node_ty = b.forall_e(f_n, fn_ind, ind_c);
+        let mot_ty = b.forall_e(x_n, ind_c, sort_u);
+        let minor_leaf = b.app(bv0, leaf_c);
+        let minor_node = {
+            let f_n_app = b.app(bv1, bv0);
+            let m_fn = b.app(bv3, f_n_app);
+            let ih_ty = b.forall_e(x_n, p.nat_c, m_fn);
+            let node_f = b.app(node_c, bv1);
+            let ret = b.app(bv3, node_f);
+            let inner = b.forall_e(h_n, ih_ty, ret);
+            b.forall_e(f_n, fn_ind, inner)
+        };
+        let rec_ty = {
+            let ret = b.app(bv3, bv0);
+            let p3 = b.forall_e(x_n, ind_c, ret);
+            let p2 = b.forall_e(h_n, minor_node, p3);
+            let p1 = b.forall_e(h_n, minor_leaf, p2);
+            b.forall_e(m_n, mot_ty, p1)
+        };
+        let rule_leaf = {
+            let l2 = b.lam(h_n, minor_node, bv1);
+            let l1 = b.lam(h_n, minor_leaf, l2);
+            b.lam(m_n, mot_ty, l1)
+        };
+        let rule_node = {
+            let f_n_app = b.app(bv1, bv0);
+            let rec_fn = b.apps(rec_u, &[bv4, bv3, bv2, f_n_app]);
+            let ih_lam = b.lam(x_n, p.nat_c, rec_fn);
+            let body = b.apps(bv1, &[bv0, ih_lam]);
+            let l3 = b.lam(f_n, fn_ind, body);
+            let l2 = b.lam(h_n, minor_node, l3);
+            let l1 = b.lam(h_n, minor_leaf, l2);
+            b.lam(m_n, mot_ty, l1)
+        };
+        // Note: `isReflexive: false` matches Lean 4's syntactic `is_reflexive()` on `FunNat AliasedTree`!
+        writeln!(
+            b.buf,
+            "{{\"inductive\":{{\"ctors\":[{{\"cidx\":0,\"induct\":{ind_n},\"levelParams\":[],\"name\":{leaf_n},\"numFields\":0,\"numParams\":0,\"type\":{ind_c}}},{{\"cidx\":1,\"induct\":{ind_n},\"levelParams\":[],\"name\":{node_n},\"numFields\":1,\"numParams\":0,\"type\":{node_ty}}}],\"recs\":[{{\"all\":[{ind_n}],\"k\":false,\"levelParams\":[{u_name}],\"name\":{rec_n},\"numIndices\":0,\"numMinors\":2,\"numMotives\":1,\"numParams\":0,\"rules\":[{{\"ctor\":{leaf_n},\"nfields\":0,\"rhs\":{rule_leaf}}},{{\"ctor\":{node_n},\"nfields\":1,\"rhs\":{rule_node}}}],\"type\":{rec_ty}}}],\"types\":[{{\"all\":[{ind_n}],\"ctors\":[{leaf_n},{node_n}],\"isRec\":true,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":{ind_n},\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":{type0}}}]}}}}",
+            type0 = p.type0
+        )
+        .unwrap();
+        b.finish()
+    };
+    assert_all_modes_exit(
+        "spec_def_aliased_reflexive_syntactic_false_ok",
+        &make_def_aliased_reflexive(false),
+        0,
+    );
+    assert_all_modes_exit(
+        "spec_forged_is_reflexive_true_reject",
+        &make_def_aliased_reflexive(true),
         1,
     );
 }

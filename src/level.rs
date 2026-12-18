@@ -666,3 +666,261 @@ impl LevelStore {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    enum RawLevel {
+        Zero,
+        Param(usize),
+        Succ(Box<RawLevel>),
+        Max(Box<RawLevel>, Box<RawLevel>),
+        IMax(Box<RawLevel>, Box<RawLevel>),
+    }
+
+    fn eval_raw(l: &RawLevel, env: &[u32; 3]) -> u32 {
+        match l {
+            RawLevel::Zero => 0,
+            RawLevel::Param(i) => env[*i],
+            RawLevel::Succ(x) => eval_raw(x, env) + 1,
+            RawLevel::Max(a, b) => eval_raw(a, env).max(eval_raw(b, env)),
+            RawLevel::IMax(a, b) => {
+                let vb = eval_raw(b, env);
+                if vb == 0 {
+                    0
+                } else {
+                    eval_raw(a, env).max(vb)
+                }
+            }
+        }
+    }
+
+    fn intern_raw(store: &mut LevelStore, l: &RawLevel) -> u32 {
+        match l {
+            RawLevel::Zero => LEVEL_ZERO,
+            RawLevel::Param(i) => store.mk_param((*i as u32) + 1),
+            RawLevel::Succ(x) => {
+                let ix = intern_raw(store, x);
+                store.mk_succ(ix)
+            }
+            RawLevel::Max(a, b) => {
+                let ia = intern_raw(store, a);
+                let ib = intern_raw(store, b);
+                store.mk_max(ia, ib)
+            }
+            RawLevel::IMax(a, b) => {
+                let ia = intern_raw(store, a);
+                let ib = intern_raw(store, b);
+                store.mk_imax(ia, ib)
+            }
+        }
+    }
+
+    fn sem_sig(l: &RawLevel) -> Vec<u32> {
+        // Domain must contain 0 (for imax collapse), >=1, and a value strictly greater than max
+        // possible constant offset (depth <= 3 => max constant is 3, so 6 witnesses any param > const).
+        const VALS: [u32; 4] = [0, 1, 2, 6];
+        let mut out = Vec::with_capacity(64);
+        for &v0 in &VALS {
+            for &v1 in &VALS {
+                for &v2 in &VALS {
+                    out.push(eval_raw(l, &[v0, v1, v2]));
+                }
+            }
+        }
+        out
+    }
+
+    fn next_rng(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn gen_raw(rng: &mut u64, depth: u32) -> RawLevel {
+        if depth == 0 {
+            match next_rng(rng) % 4 {
+                0 => RawLevel::Zero,
+                1 => RawLevel::Param(0),
+                2 => RawLevel::Param(1),
+                _ => RawLevel::Param(2),
+            }
+        } else {
+            match next_rng(rng) % 7 {
+                0 => RawLevel::Zero,
+                1 => RawLevel::Param((next_rng(rng) % 3) as usize),
+                2 => RawLevel::Succ(Box::new(gen_raw(rng, depth - 1))),
+                3 | 4 => RawLevel::Max(
+                    Box::new(gen_raw(rng, depth - 1)),
+                    Box::new(gen_raw(rng, depth - 1)),
+                ),
+                _ => RawLevel::IMax(
+                    Box::new(gen_raw(rng, depth - 1)),
+                    Box::new(gen_raw(rng, depth - 1)),
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn level_store_semantic_soundness_and_completeness() {
+        let mut store = LevelStore::new();
+        let mut rng = 0x5EED_CAFE_BABE_1234u64;
+
+        // Adversarial tricky corner cases first (including classic imax/max/succ pitfalls).
+        let p0 = || RawLevel::Param(0);
+        let p1 = || RawLevel::Param(1);
+        let p2 = || RawLevel::Param(2);
+        let s = |x: RawLevel| RawLevel::Succ(Box::new(x));
+        let mx = |a: RawLevel, b: RawLevel| RawLevel::Max(Box::new(a), Box::new(b));
+        let imx = |a: RawLevel, b: RawLevel| RawLevel::IMax(Box::new(a), Box::new(b));
+
+        let mut corpus: Vec<RawLevel> = vec![
+            RawLevel::Zero,
+            s(RawLevel::Zero),
+            p0(),
+            p1(),
+            s(p0()),
+            imx(s(p0()), p1()),
+            mx(s(p0()), p1()),
+            imx(p0(), imx(p1(), p2())),
+            imx(mx(p0(), p1()), p2()),
+            imx(p0(), mx(p1(), p2())),
+            mx(imx(p0(), p1()), imx(p0(), p2())),
+            imx(mx(p0(), s(RawLevel::Zero)), p0()),
+            mx(p0(), imx(p1(), p0())),
+            imx(p0(), s(p1())),
+            mx(p0(), s(p1())),
+            s(mx(p0(), p1())),
+            mx(s(p0()), s(p1())),
+            imx(imx(p0(), p1()), p1()),
+            imx(p0(), p1()),
+        ];
+
+        for _ in 0..800 {
+            let depth = (next_rng(&mut rng) % 4) as u32;
+            corpus.push(gen_raw(&mut rng, depth));
+        }
+
+        let compiled: Vec<(u32, Vec<u32>)> = corpus
+            .iter()
+            .map(|r| (intern_raw(&mut store, r), sem_sig(r)))
+            .collect();
+
+        // 1. Check `is_definitely_nonzero` soundness on every generated level.
+        for (i, &(id, ref sig)) in compiled.iter().enumerate() {
+            let sem_always_nz = sig.iter().all(|&v| v > 0);
+            if store.is_definitely_nonzero(id) {
+                assert!(
+                    sem_always_nz,
+                    "is_definitely_nonzero falsely true on {:?}",
+                    corpus[i]
+                );
+            }
+            // Check canonicalization vs LEVEL_ZERO.
+            let sem_always_zero = sig.iter().all(|&v| v == 0);
+            assert_eq!(
+                id == LEVEL_ZERO,
+                sem_always_zero,
+                "zero canonicalization mismatch on {:?}",
+                corpus[i]
+            );
+        }
+
+        // 2. Check `ueq` and `leq` (`ueq(max(a,b), b)`) on all adversarial pairs + 8,000 random pairs.
+        let adv_n = 19;
+        for i in 0..adv_n {
+            for j in 0..adv_n {
+                let (ia, ref sa) = compiled[i];
+                let (ib, ref sb) = compiled[j];
+                let sem_eq = sa == sb;
+                assert_eq!(
+                    store.ueq(ia, ib),
+                    sem_eq,
+                    "ueq mismatch on {:?} vs {:?}",
+                    corpus[i],
+                    corpus[j]
+                );
+                let m = store.mk_max(ia, ib);
+                let sem_leq = sa.iter().zip(sb.iter()).all(|(x, y)| x <= y);
+                assert_eq!(
+                    store.ueq(m, ib),
+                    sem_leq,
+                    "leq mismatch on {:?} <= {:?}",
+                    corpus[i],
+                    corpus[j]
+                );
+            }
+        }
+
+        for _ in 0..8000 {
+            let i = (next_rng(&mut rng) as usize) % compiled.len();
+            let j = (next_rng(&mut rng) as usize) % compiled.len();
+            let (ia, ref sa) = compiled[i];
+            let (ib, ref sb) = compiled[j];
+            let sem_eq = sa == sb;
+            assert_eq!(
+                store.ueq(ia, ib),
+                sem_eq,
+                "random ueq mismatch on {:?} vs {:?}",
+                corpus[i],
+                corpus[j]
+            );
+            let m = store.mk_max(ia, ib);
+            let sem_leq = sa.iter().zip(sb.iter()).all(|(x, y)| x <= y);
+            assert_eq!(
+                store.ueq(m, ib),
+                sem_leq,
+                "random leq mismatch on {:?} <= {:?}",
+                corpus[i],
+                corpus[j]
+            );
+        }
+
+        // 3. Check `inst_level` agrees with semantic substitution on 300 random cases.
+        let params_id = store.intern_list(&[1, 2, 3]);
+        for _ in 0..300 {
+            let t_idx = (next_rng(&mut rng) as usize) % compiled.len();
+            let s0_idx = (next_rng(&mut rng) as usize) % compiled.len();
+            let s1_idx = (next_rng(&mut rng) as usize) % compiled.len();
+            let s2_idx = (next_rng(&mut rng) as usize) % compiled.len();
+            let levels_id =
+                store.intern_list(&[compiled[s0_idx].0, compiled[s1_idx].0, compiled[s2_idx].0]);
+            let sub_id = store.intern_sub(params_id, levels_id);
+            let inst_id = store.inst_level(compiled[t_idx].0, sub_id);
+
+            // Evaluate directly at 16 concrete assignments and compare with instantiating to concrete constants.
+            for v0 in 0..2u32 {
+                for v1 in 0..2u32 {
+                    for v2 in 0..2u32 {
+                        let env = [v0, v1, v2];
+                        let sub_env = [
+                            eval_raw(&corpus[s0_idx], &env),
+                            eval_raw(&corpus[s1_idx], &env),
+                            eval_raw(&corpus[s2_idx], &env),
+                        ];
+                        let expected_val = eval_raw(&corpus[t_idx], &sub_env);
+                        let c0 = store.add_offset(LEVEL_ZERO, v0);
+                        let c1 = store.add_offset(LEVEL_ZERO, v1);
+                        let c2 = store.add_offset(LEVEL_ZERO, v2);
+                        let c_list = store.intern_list(&[c0, c1, c2]);
+                        let c_sub = store.intern_sub(params_id, c_list);
+                        let actual_id = store.inst_level(inst_id, c_sub);
+                        let expected_id = store.add_offset(LEVEL_ZERO, expected_val);
+                        assert!(
+                            store.ueq(actual_id, expected_id),
+                            "inst_level mismatch on {:?} with env {:?}",
+                            corpus[t_idx],
+                            env
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -153,6 +153,7 @@ impl RecInfo {
 pub struct StructInfo {
     pub ctor: u32,
     pub nparams: u32,
+    pub nindices: u32,
     pub nfields: u32,
     pub indexed: bool,
     pub recursive: bool,

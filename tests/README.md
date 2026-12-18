@@ -5,14 +5,14 @@ This directory contains `hyperlean`'s standalone correctness, specification, and
 ## Running & Reusing the Suite
 
 ```bash
-# Run all 25 unit, kernel-spec, and differential fuzz tests in release mode
+# Run all 36 unit, semantic-level, kernel-spec, and differential fuzz tests in release mode
 # (Run BEFORE scripts/build-pgo.sh so cargo test does not overwrite the PGO binary)
 cargo test --release
 
-# Run only the 15 spec-by-spec Lean 4 kernel tests (< 0.2s)
+# Run only the 25 spec-by-spec Lean 4 kernel tests (< 0.2s)
 cargo test --test kernel_spec
 
-# Export all 25 good/ + bad/ (17 good + 8 bad) NDJSON 3.1.0 spec test cases for ANY external Lean 4 checker:
+# Export all 47 good/ + bad/ (24 good + 23 bad) NDJSON 3.1.0 spec test cases for ANY external Lean 4 checker:
 HYPERLEAN_DUMP_SPEC_DIR=/tmp/lean4-kernel-spec cargo test --test kernel_spec
 # Produces:
 #   /tmp/lean4-kernel-spec/good/*.ndjson  (expected exit code 0)
@@ -23,13 +23,18 @@ python3 scripts/run-arena-tests.py --good-bad-dir /tmp/lean4-kernel-spec --jobs 
 
 # Download and run all 238 official Lean Kernel Arena tests across -j 1, 2, 4:
 python3 scripts/run-arena-tests.py --tarball-url https://arena.lean-lang.org/lean-arena-tests.tar.gz --jobs 1 2 4
+
+# Run official leanprover/lean4 tests/elab/*.lean through lean -> leanexport -> hyperlean:
+python3 scripts/run-lean4-tests.py --sparse-git-ref v4.36.0 --workers 2 --jobs 1 2
+# Or sweep ALL ~3,400 tests/elab/*.lean files:
+python3 scripts/run-lean4-tests.py --sparse-git-ref v4.36.0 --all --workers 2 --jobs 1 2
 ```
 
 ---
 
 ## 1. Spec-by-Spec Lean 4 Kernel Suite ([`kernel_spec.rs`](kernel_spec.rs))
 
-Designed to eliminate subtle blind spots that aggregate corpora miss — especially **rules that work in theorems/defs (`Phase 2`) but silently break inside inductive/quotient validation (`Phase 1` / scratch stores)**, and **fast-path optimization boundaries**:
+Designed to eliminate subtle blind spots that aggregate corpora miss — especially **rules that work in theorems/defs (`Phase 2`) but silently break inside inductive/quotient validation (`Phase 1` / scratch stores)**, **inductive soundness rules**, and **fast-path optimization boundaries**:
 
 | # | Test | Expected | Kernel Rule / Pitfall Caught |
 | ---: | --- | :---: | --- |
@@ -48,10 +53,26 @@ Designed to eliminate subtle blind spots that aggregate corpora miss — especia
 | 13 | `spec_mutual_inductive_even_odd_iota_and_corrupted_rec` | accept (`0`) + reject (`1`) | Mutual inductive block (`Even`/`Odd`) recursor validation and mutual iota reduction (`Even.rec` on `Even.succ (Odd.succ Even.zero)`), plus rejection of a corrupted mutual recursor rule. |
 | 14 | `spec_reader_fast_app_run_dense_vs_sparse_and_mdata_equivalence` | accept (`0`) | Equivalence between dense sequential `fast_app_run` (`stride=1`), sparse `fast_app_run_fallback` (`stride=7`), and `mdata` annotations over a 64-deep `App` run. |
 | 15 | `spec_universe_imax_max_normalization_and_undeclared_param_reject` | accept (`0`) + reject (`1`) | Universe normalization (`imax u 0 == 0`, `imax 0 u == u`, `max u (succ u) == succ u`) and rejection of undeclared universe parameters in `Sort`. |
+| 16 | `spec_inductive_positivity_negative_and_non_strict_reject` | accept (`0`) + reject (`1`) | Rejects negative (`(I -> Nat) -> I`) and non-strictly-positive (`((I -> Nat) -> Nat) -> I`) inductives; accepts strictly positive reflexive higher-order `PosTree`. |
+| 17 | `spec_inductive_large_elim_allowed_vs_or_exists_rejected` | accept (`0`) + reject (`1`) | Accepts large elimination on empty `Prop` (`MyFalse`), rejects large elimination on 2-ctor `MyOr` and non-`Prop`-field `MyExists`. |
+| 18 | `spec_theorem_must_be_prop_and_no_unfold_for_thm_or_opaque` | accept (`0`) + reject (`1`) | Rejects non-`Prop` `Theorem` and unfolding of `Opaque` declarations; accepts kernel unfolding of `@[irreducible]` (`hints: "opaque"`) `Def`s. |
+| 19 | `spec_decl_integrity_duplicate_loose_bvar_and_forward_ref_reject` | reject (`1`) | Rejects duplicate declaration names, loose `BVar(0)` in top-level declarations, and forward constant references. |
+| 20 | `spec_quotient_without_eq_reject` | reject (`1`) | Rejects `Quot` declarations when `Eq` has not been validly declared first. |
+| 21 | `spec_struct_eta_rejected_on_recursive_and_multi_ctor` | reject (`1`) | Rejects structure eta (`RecBox.mk (RecBox.0 rb) == rb`) on recursive single-ctor inductives and `Proj` on multi-ctor inductives (`Nat`). |
+| 22 | `spec_bignat_large_arith_sub_sat_and_mismatch_reject` | accept (`0`) + reject (`1`) | Verifies `> u64::MAX` `BigNat` arithmetic (`2^70 + 2^70 == 2^71`, `2^70 * 3`, `3 - 10 == 0` saturation, `2^71 - 2^70 == 2^70`) and rejects `2^70 + 1 == 2^70`. |
+| 23 | `spec_inductive_non_k_prop_with_field_forbids_k_flag` | accept (`0`) + reject (`1`) | Accepts a 1-ctor `Prop` inductive with `numFields = 1` when `k = false` and rejects a forged `k = true` recursor flag. |
+| 24 | `spec_tight_retention_eviction_equivalence` | accept (`0`) | Verifies value-store eviction (`retention_limit = 32`, `128`, `8_000_000`) produces identical verdicts across 25 sequential declarations. |
+| 25 | `spec_indexed_one_ctor_proj_and_def_aliased_reflexive` | accept (`0`) + reject (`1`) | Regressions from upstream `leanprover/lean4@v4.36.0` (`inductive_rec_proj.lean`, `nestedInductiveUniverse.lean`): allows numeric `Proj` on indexed 1-ctor inductives (`nargs == nparams + nindices`), matches syntactic `isReflexive: false` on `Def`-aliased/nested reflexive inductives, and rejects forged `isReflexive: true`. |
 
 ---
 
-## 2. Incremental & Differential Fuzz Suite ([`differential_inc.rs`](differential_inc.rs))
+## 2. Semantic Universe-Level Property Fuzzer ([`src/level.rs`](../src/level.rs))
+
+`level::tests::level_store_semantic_soundness_and_completeness` tests `LevelStore::ueq`, `mk_max`, `mk_imax`, `is_definitely_nonzero`, and `inst_level` against brute-force semantic evaluation over `[0, 1, 2, 6]^3` across adversarial `imax`/`max`/`succ` identities and 8,000+ randomized level expression pairs.
+
+---
+
+## 3. Incremental & Differential Fuzz Suite ([`differential_inc.rs`](differential_inc.rs))
 
 9 tests asserting `ReloadDiff(base, E) == CheckCold(E)` (exact Arena exit code, verified signatures, and transitive axioms) across:
 - `Theorem`/`Opaque` proof-only edits (early cutoff with hot caches) vs. `Def`/`@[irreducible]` `Def` edits (mandatory downstream invalidation + `env_epoch` bump + cache flush).
@@ -64,7 +85,8 @@ Designed to eliminate subtle blind spots that aggregate corpora miss — especia
 
 ---
 
-## 3. Additional Verification Layers
+## 4. Upstream Lean 4 & Arena Verification Layers
 
-- **Lean Kernel Arena suite**: 239/239 downloadable Arena tests (`bugs`, `corner-cases`, `other`, `perf`, `tutorial`, `init-prelude`, `init`, `std`) verified across `-j 1`, `-j 2`, and `-j 4`.
+- **Lean Kernel Arena suite (`scripts/run-arena-tests.py`)**: 238/238 downloadable Arena tests (`lean-arena-tests.tar.gz`) run automatically on every push/PR in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) across `-j 1`, `-j 2`, and `-j 4` (239/239 including local `init`).
+- **Official `leanprover/lean4` test adapter (`scripts/run-lean4-tests.py`)**: compiles upstream `leanprover/lean4/tests/elab/*.lean` files with `lean -o`, exports them via bundled `leanexport` (Lean 4.35+), and replays them through `hyperlean` across `-j 1` and `-j 2`.
 - **Multi-domain Mathlib & real-world sweep**: [`benchmarks/README.md`](../benchmarks/README.md) documents our 21-workload catalog (`con-leche`, `reachability`, `lean-bench`, custom stress suites), multi-domain Mathlib sweeps (`FieldTheory`, `Galois`, `CategoryTheory.Limits`, `ModelTheory.Syntax`, `Topology.MetricSpace`, `RingTheory.Localization`, `Combinatorics.SimpleGraph`, `MeasureTheory`, `Analysis`, `LinearAlgebra`), and random unseen [`openai/math`](https://github.com/openai/math) snapshot polling (`scripts/sample-public-bench.py`).
