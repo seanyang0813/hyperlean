@@ -2916,3 +2916,294 @@ fn spec_poly_struct_derive_parametricity_and_egraph_transitivity() {
         1,
     );
 }
+
+#[test]
+fn spec_deep_recursion_stack_safety_nat_ops_proj_let() {
+    // Spec #27: Deep recursion stack safety across:
+    //  1. 2^19 = 524,288-deep left-nested `Nat.add` (`g 19 0`, matching Arena `slowA`) — accept & reject
+    //  2. 2^17 = 131,072-deep right-nested `Nat.add` (`h 17 0`) — accept & reject
+    //  3. Open-child native Nat fallback (`Nat.add (Nat.mul x 0) 1 == 1` with free axiom `x : Nat`)
+    //  4. 20,000-deep `Proj` chain — accept & reject
+    //  5. 20,000-deep `Let` telescope — accept & reject
+    let make_deep_nat_add = |depth_pow: u32, right_nested: bool, corrupt: bool| -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let x_n = b.name_str(0, "x");
+        let y_n = b.name_str(0, "y");
+        let a_n = b.name_str(0, "a");
+        let ih_n = b.name_str(0, "ih");
+        let n_n = b.name_str(0, "n");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+
+        // def Nat.add (a b : Nat) : Nat := Nat.rec.{1} (fun _ => Nat) a (fun _ ih => Nat.succ ih) b
+        let nat_add_n = b.name_str(p.nat_n, "add");
+        let nat_add_ty = {
+            let inner = b.forall_e(y_n, p.nat_c, p.nat_c);
+            b.forall_e(x_n, p.nat_c, inner)
+        };
+        let nat_rec_1 = b.cnst(p.nat_rec_n, &[p.l1]);
+        let nat_add_val = {
+            let mot = b.lam(x_n, p.nat_c, p.nat_c);
+            let step_body = b.app(p.nat_succ_c, bv0);
+            let step1 = b.lam(y_n, p.nat_c, step_body);
+            let step = b.lam(x_n, p.nat_c, step1);
+            let body = b.apps(nat_rec_1, &[mot, bv1, step, bv0]);
+            let l2 = b.lam(y_n, p.nat_c, body);
+            b.lam(x_n, p.nat_c, l2)
+        };
+        b.add_def(nat_add_n, &[], nat_add_ty, nat_add_val, "{\"regular\":1}");
+        let nat_add_c = b.cnst(nat_add_n, &[]);
+
+        // def g (n : Nat) : Nat -> Nat :=
+        //   Nat.rec.{1} (fun _ => Nat -> Nat) (fun a => a + 1 / 1 + a) (fun _ ih a => ih (ih a)) n
+        let nat_to_nat = b.forall_e(a_n, p.nat_c, p.nat_c);
+        let lit1 = b.nat_lit("1");
+        let g_n = b.name_str(0, "g");
+        let g_ty = b.forall_e(n_n, p.nat_c, nat_to_nat);
+        let g_val = {
+            let mot = b.lam(n_n, p.nat_c, nat_to_nat);
+            let base_body = if right_nested {
+                b.apps(nat_add_c, &[lit1, bv0])
+            } else {
+                b.apps(nat_add_c, &[bv0, lit1])
+            };
+            let base = b.lam(a_n, p.nat_c, base_body);
+            let ih_a = b.app(bv1, bv0);
+            let ih_ih_a = b.app(bv1, ih_a);
+            let s3 = b.lam(a_n, p.nat_c, ih_ih_a);
+            let s2 = b.lam(ih_n, nat_to_nat, s3);
+            let s1 = b.lam(n_n, p.nat_c, s2);
+            let body = b.apps(nat_rec_1, &[mot, base, s1, bv0]);
+            b.lam(n_n, p.nat_c, body)
+        };
+        b.add_def(g_n, &[], g_ty, g_val, "{\"regular\":2}");
+        let g_c = b.cnst(g_n, &[]);
+
+        let lit_pow = b.nat_lit(&depth_pow.to_string());
+        let lit0 = b.nat_lit("0");
+        let slow_n = b.name_str(0, "slow");
+        let slow_val = b.apps(g_c, &[lit_pow, lit0]);
+        b.add_def(slow_n, &[], p.nat_c, slow_val, "{\"regular\":3}");
+        let slow_c = b.cnst(slow_n, &[]);
+
+        let expected_u64 = (1u64 << depth_pow) - u64::from(corrupt);
+        let expected_lit = b.nat_lit(&expected_u64.to_string());
+        let eq_1 = b.cnst(p.eq_n, &[p.l1]);
+        let eq_refl_1 = b.cnst(p.eq_refl_n, &[p.l1]);
+        let thm_n = b.name_str(0, "check_deep_add");
+        let thm_ty = b.apps(eq_1, &[p.nat_c, slow_c, expected_lit]);
+        let thm_pf = b.apps(eq_refl_1, &[p.nat_c, expected_lit]);
+        b.add_thm(thm_n, &[], thm_ty, thm_pf);
+        b.finish()
+    };
+
+    assert_all_modes_exit(
+        "spec_deep_nat_add_left_nested_ok",
+        &make_deep_nat_add(19, false, false),
+        0,
+    );
+    assert_all_modes_exit(
+        "spec_deep_nat_add_left_nested_reject",
+        &make_deep_nat_add(19, false, true),
+        1,
+    );
+    assert_all_modes_exit(
+        "spec_deep_nat_add_right_nested_ok",
+        &make_deep_nat_add(17, true, false),
+        0,
+    );
+    assert_all_modes_exit(
+        "spec_deep_nat_add_right_nested_reject",
+        &make_deep_nat_add(17, true, true),
+        1,
+    );
+
+    // Open-child fallback inside iterative `reduce_nat_binop`:
+    // `Nat.add (Nat.mul x 0) 1 == 1` where `x : Nat` is an opaque axiom!
+    let make_open_child_mul_zero = || -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let x_n = b.name_str(0, "x");
+        let y_n = b.name_str(0, "y");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv3 = b.bvar(3);
+        let nat_rec_1 = b.cnst(p.nat_rec_n, &[p.l1]);
+
+        let nat_add_n = b.name_str(p.nat_n, "add");
+        let nat_bin_ty = {
+            let inner = b.forall_e(y_n, p.nat_c, p.nat_c);
+            b.forall_e(x_n, p.nat_c, inner)
+        };
+        let nat_add_val = {
+            let mot = b.lam(x_n, p.nat_c, p.nat_c);
+            let step_body = b.app(p.nat_succ_c, bv0);
+            let step1 = b.lam(y_n, p.nat_c, step_body);
+            let step = b.lam(x_n, p.nat_c, step1);
+            let body = b.apps(nat_rec_1, &[mot, bv1, step, bv0]);
+            let l2 = b.lam(y_n, p.nat_c, body);
+            b.lam(x_n, p.nat_c, l2)
+        };
+        b.add_def(nat_add_n, &[], nat_bin_ty, nat_add_val, "{\"regular\":1}");
+        let nat_add_c = b.cnst(nat_add_n, &[]);
+
+        // def Nat.mul (a b : Nat) : Nat := Nat.rec.{1} (fun _ => Nat) 0 (fun _ ih => Nat.add ih a) b
+        let nat_mul_n = b.name_str(p.nat_n, "mul");
+        let nat_mul_val = {
+            let mot = b.lam(x_n, p.nat_c, p.nat_c);
+            let step_body = b.apps(nat_add_c, &[bv0, bv3]);
+            let step1 = b.lam(y_n, p.nat_c, step_body);
+            let step = b.lam(x_n, p.nat_c, step1);
+            let body = b.apps(nat_rec_1, &[mot, p.nat_zero_c, step, bv0]);
+            let l2 = b.lam(y_n, p.nat_c, body);
+            b.lam(x_n, p.nat_c, l2)
+        };
+        b.add_def(nat_mul_n, &[], nat_bin_ty, nat_mul_val, "{\"regular\":2}");
+        let nat_mul_c = b.cnst(nat_mul_n, &[]);
+
+        let ax_n = b.name_str(0, "free_x");
+        b.add_axiom(ax_n, &[], p.nat_c);
+        let ax_c = b.cnst(ax_n, &[]);
+        let lit0 = b.nat_lit("0");
+        let lit1 = b.nat_lit("1");
+        let mul_x_0 = b.apps(nat_mul_c, &[ax_c, lit0]);
+        let lhs = b.apps(nat_add_c, &[mul_x_0, lit1]);
+        let eq_1 = b.cnst(p.eq_n, &[p.l1]);
+        let eq_refl_1 = b.cnst(p.eq_refl_n, &[p.l1]);
+        let thm_n = b.name_str(0, "open_mul_zero_child");
+        let thm_ty = b.apps(eq_1, &[p.nat_c, lhs, lit1]);
+        let thm_pf = b.apps(eq_refl_1, &[p.nat_c, lit1]);
+        b.add_thm(thm_n, &[], thm_ty, thm_pf);
+        b.finish()
+    };
+    assert_all_modes_exit(
+        "spec_nat_binop_open_child_unfold_ok",
+        &make_open_child_mul_zero(),
+        0,
+    );
+
+    // Deep `Proj` chain (20,000 nested `RecWrap.0` projections over a `def` built via 20,000 `let`s —
+    // exercises iterative `eval_node(Let/Proj)`, `infer_let`, `infer_proj`, and `proj_core` in O(1) C-stack!)
+    let make_deep_proj = |depth: usize, corrupt: bool| -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let u_name = b.name_str(0, "u");
+        let u = b.level_param(u_name);
+        let sort_u = b.sort(u);
+        let x_n = b.name_str(0, "x");
+        let m_n = b.name_str(0, "motive");
+        let h_n = b.name_str(0, "h");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv2 = b.bvar(2);
+
+        // `inductive RecWrap : Type 0 | mk : RecWrap -> RecWrap` (1-ctor inductive allows `.0` projections!)
+        let wrap_n = b.name_str(0, "RecWrap");
+        let mk_n = b.name_str(wrap_n, "mk");
+        let rec_n = b.name_str(wrap_n, "rec");
+        let wrap_c = b.cnst(wrap_n, &[]);
+        let mk_c = b.cnst(mk_n, &[]);
+        let rec_u = b.cnst(rec_n, &[u]);
+        let mk_ty = b.forall_e(x_n, wrap_c, wrap_c);
+        let mot_ty = b.forall_e(x_n, wrap_c, sort_u);
+        let minor_ty = {
+            let mx = b.app(bv1, bv0);
+            let mk_x = b.app(mk_c, bv1);
+            let m_mk = b.app(bv2, mk_x);
+            let inner = b.forall_e(h_n, mx, m_mk);
+            b.forall_e(x_n, wrap_c, inner)
+        };
+        let rec_ty = {
+            let ret = b.app(bv2, bv0);
+            let p2 = b.forall_e(x_n, wrap_c, ret);
+            let p1 = b.forall_e(h_n, minor_ty, p2);
+            b.forall_e(m_n, mot_ty, p1)
+        };
+        let rule_rhs = {
+            let ih = b.apps(rec_u, &[bv2, bv1, bv0]);
+            let body = b.apps(bv1, &[bv0, ih]);
+            let l2 = b.lam(x_n, wrap_c, body);
+            let l1 = b.lam(h_n, minor_ty, l2);
+            b.lam(m_n, mot_ty, l1)
+        };
+        writeln!(
+            b.buf,
+            "{{\"inductive\":{{\"ctors\":[{{\"cidx\":0,\"induct\":{wrap_n},\"levelParams\":[],\"name\":{mk_n},\"numFields\":1,\"numParams\":0,\"type\":{mk_ty}}}],\"recs\":[{{\"all\":[{wrap_n}],\"k\":false,\"levelParams\":[{u_name}],\"name\":{rec_n},\"numIndices\":0,\"numMinors\":1,\"numMotives\":1,\"numParams\":0,\"rules\":[{{\"ctor\":{mk_n},\"nfields\":1,\"rhs\":{rule_rhs}}}],\"type\":{rec_ty}}}],\"types\":[{{\"all\":[{wrap_n}],\"ctors\":[{mk_n}],\"isRec\":true,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":{wrap_n},\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":{type0}}}]}}}}",
+            type0 = p.type0
+        )
+        .unwrap();
+
+        let ax0_n = b.name_str(0, "rw0");
+        let ax1_n = b.name_str(0, "rw1");
+        b.add_axiom(ax0_n, &[], wrap_c);
+        b.add_axiom(ax1_n, &[], wrap_c);
+        let ax0_c = b.cnst(ax0_n, &[]);
+        let ax1_c = b.cnst(ax1_n, &[]);
+
+        // Build `RecWrap.mk^depth rw0` via a `let` telescope (O(1) RHS depth per step!)
+        let mk_bv0 = b.app(mk_c, bv0);
+        let mk_ax0 = b.app(mk_c, ax0_c);
+        let mut let_body = bv0;
+        for _ in 1..depth {
+            let_body = b.let_e(x_n, wrap_c, mk_bv0, let_body);
+        }
+        let_body = b.let_e(x_n, wrap_c, mk_ax0, let_body);
+
+        let w_n = b.name_str(0, "deep_wrapped");
+        b.add_def(w_n, &[], wrap_c, let_body, "{\"regular\":1}");
+        let mut proj_expr = b.cnst(w_n, &[]);
+        for _ in 0..depth {
+            proj_expr = b.proj(wrap_n, 0, proj_expr);
+        }
+        let target = if corrupt { ax1_c } else { ax0_c };
+        let eq_1 = b.cnst(p.eq_n, &[p.l1]);
+        let eq_refl_1 = b.cnst(p.eq_refl_n, &[p.l1]);
+        let thm_n = b.name_str(0, "check_deep_proj");
+        let thm_ty = b.apps(eq_1, &[wrap_c, proj_expr, target]);
+        let thm_pf = b.apps(eq_refl_1, &[wrap_c, target]);
+        b.add_thm(thm_n, &[], thm_ty, thm_pf);
+        b.finish()
+    };
+
+    assert_all_modes_exit("spec_deep_proj_chain_ok", &make_deep_proj(20_000, false), 0);
+    assert_all_modes_exit(
+        "spec_deep_proj_chain_reject",
+        &make_deep_proj(20_000, true),
+        1,
+    );
+
+    // Deep `Let` telescope (20,000 nested lets — tests iterative `eval_node`/`infer_let`)
+    let make_deep_let = |depth: usize, corrupt: bool| -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let x_n = b.name_str(0, "x");
+        let bv0 = b.bvar(0);
+        let lit0 = b.nat_lit("0");
+        let lit1 = b.nat_lit("1");
+        let mut expr = bv0;
+        for _ in 1..depth {
+            expr = b.let_e(x_n, p.nat_c, bv0, expr);
+        }
+        expr = b.let_e(x_n, p.nat_c, lit0, expr);
+        let target = if corrupt { lit1 } else { lit0 };
+        let eq_1 = b.cnst(p.eq_n, &[p.l1]);
+        let eq_refl_1 = b.cnst(p.eq_refl_n, &[p.l1]);
+        let thm_n = b.name_str(0, "check_deep_let");
+        let thm_ty = b.apps(eq_1, &[p.nat_c, expr, target]);
+        let thm_pf = b.apps(eq_refl_1, &[p.nat_c, target]);
+        b.add_thm(thm_n, &[], thm_ty, thm_pf);
+        b.finish()
+    };
+
+    assert_all_modes_exit(
+        "spec_deep_let_telescope_ok",
+        &make_deep_let(20_000, false),
+        0,
+    );
+    assert_all_modes_exit(
+        "spec_deep_let_telescope_reject",
+        &make_deep_let(20_000, true),
+        1,
+    );
+}

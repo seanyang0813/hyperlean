@@ -30,11 +30,11 @@ scripts/build-pgo.sh
 # Or train against a local Init export:
 PGO_CORPUS=/path/to/init.ndjson scripts/build-pgo.sh
 
-# Run all 25 unit, spec-by-spec (tests/kernel_spec.rs), and differential fuzz tests
+# Run all 38 unit, spec-by-spec (tests/kernel_spec.rs), and differential fuzz tests
 # Note: run cargo test BEFORE scripts/build-pgo.sh so it does not overwrite the PGO binary!
 cargo test --release
 
-# Export all 25 good/ + bad/ (17 good + 8 bad) NDJSON 3.1.0 spec test cases for reuse by any Lean 4 checker
+# Export all 58 good/ + bad/ (30 good + 28 bad) NDJSON 3.1.0 spec test cases for reuse by any Lean 4 checker
 # (see tests/README.md for the full spec coverage matrix)
 HYPERLEAN_DUMP_SPEC_DIR=/tmp/lean4-kernel-spec cargo test --test kernel_spec
 
@@ -65,7 +65,7 @@ The Lean Kernel Arena ranks checkers by exact single-threaded instruction count 
 | `std.ndjson` (`557M`) | **`21.392G` Ir** | **`3.57s`** | **`÷31`** (`111.0s` ref) | `415 MB` | `16.804G` Ir (`2.80s`, `÷40`) |
 | `reachability.ndjson` (`18M`) | **`5.395G` Ir** | **`0.90s`** | **`÷26`** (`23.6s` ref) | `415 MB` | `5.395G` Ir (`0.90s`, `÷26`) |
 
-Soundness & spec verification: **239/239** downloadable Lean Kernel Arena tests pass across `-j 1`, `-j 2`, and `-j 4`, plus **25** standalone unit, spec-by-spec ([`tests/kernel_spec.rs`](tests/kernel_spec.rs)), and randomized differential fuzz ([`tests/differential_inc.rs`](tests/differential_inc.rs)) tests (`ReloadDiff(base, E) == CheckCold(E)`).
+Soundness & spec verification: **239/239** downloadable Lean Kernel Arena tests pass across `-j 1`, `-j 2`, and `-j 4` (verified on both non-PGO and PGO binaries under tight stack limits), plus **38** standalone unit, spec-by-spec ([`tests/kernel_spec.rs`](tests/kernel_spec.rs), exporting **58** reusable NDJSON 3.1.0 vectors), and randomized differential fuzz ([`tests/differential_inc.rs`](tests/differential_inc.rs)) tests (`ReloadDiff(base, E) == CheckCold(E)`).
 
 ### 2. Multi-Domain 25-Corpus Suite (20 Standard + 5 Held-Out `openai/math` Proofs)
 
@@ -119,6 +119,23 @@ See [`benchmarks/README.md`](benchmarks/README.md), [`benchmarks/workloads.json`
 - **BigNat slab arena, power-of-2 bitops & outlined `u64` folding (`src/bignat.rs`, `src/eval.rs`, `src/reduce.rs`)**: Slab storage with O(1) limb-sampled hashing, power-of-2 `BigNat` `div`/`mod`, fused `Nat.land`/`Nat.mod` extraction over `Nat.shiftRight`, and `#[inline(never)] try_fold_u64_nat_op` keeping WHNF hot code compact.
 - **Register-hoisted SWAR NDJSON reader (`src/reader.rs`, `src/main.rs`)**: Single-pass Lemire SWAR pointer loop with register-hoisted dense sequential `fast_app_run`, `nus == 0` constant paths, inline `natVal`/`strVal`/`mdata` handling, outlined cold sparse/error/deep-support paths, `DenseIdMap` sequential fast paths, and periodic 32 MiB `MADV_DONTNEED` `mmap` eviction.
 - **Parallel verification (`-j N`, `src/decl.rs`, `src/level.rs`)**: Read-only `Arc<SharedEnv>`, shared `LevelStore::clone_for_worker()`, strict topological visibility (`d.seq < cur_seq`), proof-carrying `has_forward_const` Forward Factoring + Reverse-Tail LPT (Graham 1969; Hummel, Schonberg & Flynn CACM 1992), deterministic file-order first-error reporting (`earliest_reject_seq`), and Phase-2 `4–32 MiB` `ThpAlloc` hints.
+
+## Roadmap & Ecosystem Feature Checklist
+
+Beyond raw batch speed, scaling AI proof search and interactive Lean 4 verification requires a shared stack of reliability, latency, and grounding primitives across the Lean 4 tooling ecosystem. Below is the ranked priority checklist we use to guide `hyperlean`'s Persistent Incremental Layer (outside the Cold Batch TCB) and that we advocate adopting more widely across Lean 4 checkers, verifiers, and proof servers:
+
+| Rank | Feature | Category | Why It Sits Here | Status in `hyperlean` / Ecosystem |
+| ---: | --- | --- | --- | --- |
+| **1** | **Kernel Soundness & Anti-Cheat Auditing** | Gate | Without airtight checking, agents reward-hack proofs. | - [x] Zero-overhead TCB batch core, 239/239 Arena + 58 spec vectors + PGO tight-stack CI, transitive axiom tracking in `hyperlean::inc`<br>- [ ] Standalone community conformance & bug-regression suite + CLI anti-cheat axiom audit report (`sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, custom axioms) |
+| **2** | **Multi-Tier Caching & Proof-State Snapshotting** | Latency | 10×–50× speedup; eliminates dominant Mathlib startup cost. | - [x] Content-addressed slabs, `CheckAppend`, `ReloadDiff` BLAKE3 early cutoff, `ForkSnapshot` / `DropSnapshot` in `hyperlean::inc`<br>- [ ] Cross-process warm snapshot sharing & Mathlib-scale base-snapshot preloading |
+| **3** | **Structured Goal Feedback & InfoTree Access** | Sample Efficiency | Turns blind trial-and-error into guided search/repair. | - [ ] Elaborator/tactic-layer integration (rich JSON goal states, hypothesis diffs, InfoTree spans alongside kernel diagnostics) |
+| **4** | **Deterministic Budgets, Timeouts & Sandboxing** | Stability | Stops one runaway tactic or OOM from killing the worker pool. | - [x] Iterative O(1)-C-stack `Nat`/proj/`let` evaluators, exact thread stack headroom guard (`Verdict::decline`), `HYPERLEAN_STACK_MB`, bounded retention caps<br>- [ ] Explicit per-declaration step, wall-time, and RSS budget flags with structured JSON `Decline` diagnostics |
+| **5** | **Concurrency (Worker Pools + Task Parallelism)** | Throughput | Scales search—after caching and isolation are solved. | - [x] Deterministic `-j N` parallel checking (`Arc<SharedEnv>`, Forward Factoring + Reverse-Tail LPT)<br>- [ ] Persistent snapshot-backed worker pool for concurrent agent proof branches |
+| **6** | **Machine-to-Machine Stateful REPL / RPC** | Architecture | Human-centric LSP adds friction for non-linear tree search. | - [ ] Lightweight newline-delimited JSON-RPC daemon wrapping `hyperlean::inc` (`load_base`, `fork`, `check_append`, `reload_diff`, `audit_axioms`, `drop`) |
+| **7** | **Memory Sharing & Leak Control** | Cost / Density | 2–4 GB per Mathlib Environment bottlenecks cores by RAM. | - [x] Read-only `Arc<SharedEnv>`, zero-churn `recycle_capped` / `Store::clear_and_cap`, `MADV_DONTNEED` streaming `mmap` eviction<br>- [ ] Cross-process read-only mmap'd base environment slabs for dense multi-agent worker nodes |
+| **8** | **Fast Built-in Automation & Decision Procedures** | Proof Depth | Offloads mechanical algebra/SMT steps from LLM tokens. | - [ ] Ecosystem/elaborator-side certified tactics (`grind`, `omega`, `bv_decide`, `ring`) paired with fast kernel replay verification |
+| **9** | **Fast Premise Retrieval & Symbol Indexing** | Grounding | Prevents hallucinated names across 300k+ Mathlib declarations. | - [ ] Read-only symbol, type-signature, and reverse-dependency index over `hyperlean::inc`'s content-addressed `NamePool` / `SharedEnv` |
+| **10** | **Toolchain & Artifact Reproducibility** | Reliability | Prevents silent proof breakage across rapid Lean 4 releases. | - [x] Pinned `lean4export 3.1.0` schema validation, SHA-256 verified PGO corpus, locked `Cargo.lock` builds<br>- [ ] Export manifest + Lean toolchain version pinning & multi-version Lean 4 conformance matrix |
 
 ## Inspirations, Papers & Acknowledgments
 

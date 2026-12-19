@@ -45,6 +45,8 @@ impl Kernel {
         self.val_stack.clear();
         self.expr_stack.clear();
         self.succ_stack.clear();
+        self.nat_stack.clear();
+        self.proj_stack.clear();
     }
 
     /// Fast path for compact safe `def`/`thm`/`axiom`/`opaque` records parsed by SWAR reader!
@@ -371,7 +373,7 @@ impl Kernel {
                 let f = &run_worker_loop;
                 handles.push(
                     std::thread::Builder::new()
-                        .stack_size(256 * 1024 * 1024)
+                        .stack_size(crate::sys::worker_stack_size())
                         .spawn_scoped(scope, move || {
                             let mut worker =
                                 Kernel::spawn_worker(sh, lv, per_worker_hint, nthreads);
@@ -552,7 +554,7 @@ impl Kernel {
                 let f = &run_worker;
                 handles.push(
                     std::thread::Builder::new()
-                        .stack_size(256 * 1024 * 1024)
+                        .stack_size(crate::sys::worker_stack_size())
                         .spawn_scoped(scope, move || {
                             let mut worker =
                                 Kernel::spawn_worker(sh, lv, per_worker_hint, nthreads);

@@ -14,7 +14,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -28,19 +28,34 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Verify exported NDJSON 3.1.0 kernel-spec vectors (-j 1, 2, 4)
+      - name: Verify exported NDJSON 3.1.0 kernel-spec vectors (-j 1, 2, 4, 4 MiB stack)
         run: |
           SPEC_DIR="$(mktemp -d)"
           trap 'rm -rf "$SPEC_DIR"' EXIT
           HYPERLEAN_DUMP_SPEC_DIR="$SPEC_DIR" cargo test --release --locked --test kernel_spec
-          python3 scripts/run-arena-tests.py \
+          HYPERLEAN_STACK_MB=4 python3 scripts/run-arena-tests.py \
             --bin target/release/hyperlean \
             --good-bad-dir "$SPEC_DIR" \
             --jobs 1 2 4
 
-      - name: Verify all downloadable Lean Kernel Arena tests (-j 1, 2, 4)
+      - name: Verify all downloadable Lean Kernel Arena tests (non-PGO, -j 1, 2, 4, 8 MiB stack)
         run: |
-          python3 scripts/run-arena-tests.py \
+          HYPERLEAN_STACK_MB=8 python3 scripts/run-arena-tests.py \
             --bin target/release/hyperlean \
             --tarball-url https://arena.lean-lang.org/lean-arena-tests.tar.gz \
             --jobs 1 2 4
+
+      - name: Build PGO binary and verify spec vectors + Arena tests (4 MiB stack)
+        run: |
+          SPEC_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SPEC_DIR"' EXIT
+          HYPERLEAN_DUMP_SPEC_DIR="$SPEC_DIR" cargo test --release --locked --test kernel_spec
+          bash scripts/build-pgo.sh
+          HYPERLEAN_STACK_MB=4 python3 scripts/run-arena-tests.py \
+            --bin target/release/hyperlean \
+            --good-bad-dir "$SPEC_DIR" \
+            --jobs 1 2 4
+          HYPERLEAN_STACK_MB=8 python3 scripts/run-arena-tests.py \
+            --bin target/release/hyperlean \
+            --tarball-url https://arena.lean-lang.org/lean-arena-tests.tar.gz \
+            --jobs 1 2

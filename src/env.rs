@@ -57,6 +57,15 @@ pub enum NatOp {
     ShiftRight = 14,
 }
 
+/// Heap stack frame for iterative O(1)-C-stack evaluation of deeply nested `Nat` binary op trees.
+#[derive(Clone, Copy, Debug)]
+pub struct NatOpFrame {
+    pub node: ValId,
+    pub lhs_val: ValId,
+    pub rhs: ValId,
+    pub op: NatOp,
+}
+
 #[derive(Clone, Debug)]
 pub enum CachedNat {
     Small(u64),
@@ -559,6 +568,10 @@ pub struct Kernel {
     pub levels: LevelStore,
 
     pub succ_stack: Vec<ValId>,
+    pub nat_stack: Vec<NatOpFrame>,
+    pub proj_stack: Vec<ValId>,
+    /// Thread OS stack bottom + headroom margin for graceful `Verdict::decline` before guard page.
+    pub stack_limit: usize,
     /// Canonical binder key stack `pack_u64(dom, let_val_opt)` in lockstep with `self.depth`.
     /// Enables canonical `(type_id, let_val_opt_id, same_key_local_depth)` local identity.
     pub binder_keys: Vec<u64>,
@@ -653,6 +666,9 @@ impl Kernel {
             tables: Tables::new(true),
             levels: LevelStore::new(),
             succ_stack: Vec::with_capacity(256),
+            nat_stack: Vec::with_capacity(256),
+            proj_stack: Vec::with_capacity(64),
+            stack_limit: crate::sys::current_thread_stack_limit(),
             binder_keys: Vec::with_capacity(64),
             cur_params: Vec::new(),
             nat_lit_cache,
@@ -741,6 +757,9 @@ impl Kernel {
             tables: Tables::new(true),
             levels,
             succ_stack: Vec::with_capacity(256),
+            nat_stack: Vec::with_capacity(256),
+            proj_stack: Vec::with_capacity(64),
+            stack_limit: crate::sys::current_thread_stack_limit(),
             binder_keys: Vec::with_capacity(64),
             cur_params: Vec::new(),
             nat_lit_cache: vec![None; lit_len],
@@ -1372,6 +1391,26 @@ impl Kernel {
         self.fuel -= 1;
         if unlikely(self.fuel <= 0) {
             self.out_of_fuel()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn refresh_stack_limit(&mut self) {
+        self.stack_limit = crate::sys::current_thread_stack_limit();
+    }
+
+    /// Cheap stack headroom check (~2 cycles, branch-predicted not-taken) to return a graceful
+    /// `Verdict::decline` instead of `SIGABRT` on adversarial mutual recursion.
+    #[inline(always)]
+    pub fn check_stack(&mut self) -> FResult<()> {
+        let limit = self.stack_limit;
+        if limit != 0 {
+            let marker = 0u8;
+            let sp = std::hint::black_box(&marker as *const u8 as usize);
+            if unlikely(sp < limit) {
+                return Err(self.decline("stack limit exceeded"));
+            }
         }
         Ok(())
     }

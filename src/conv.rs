@@ -41,6 +41,7 @@ impl Kernel {
 
     #[inline(never)]
     fn def_eq_slow(&mut self, t: ValId, s: ValId) -> FResult<bool> {
+        self.check_stack()?;
         self.tick()?;
         let t = self.force(t)?;
         let s = self.force(s)?;
@@ -719,6 +720,8 @@ impl Kernel {
         let saved_vstack = self.val_stack.len();
         let saved_estack = self.expr_stack.len();
         let saved_sstack = self.succ_stack.len();
+        let saved_nstack = self.nat_stack.len();
+        let saved_pstack = self.proj_stack.len();
         self.fuel = budget;
         self.probe_fuel = outer_fuel;
         self.probe_exhausted = false;
@@ -736,6 +739,8 @@ impl Kernel {
                 self.val_stack.truncate(saved_vstack);
                 self.expr_stack.truncate(saved_estack);
                 self.succ_stack.truncate(saved_sstack);
+                self.nat_stack.truncate(saved_nstack);
+                self.proj_stack.truncate(saved_pstack);
                 Ok(-1)
             }
             Err(e) => Err(e),

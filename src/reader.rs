@@ -218,6 +218,7 @@ impl Kernel {
     /// Import and check an mmap'd NDJSON file, periodically evicting already-parsed pages
     /// via `MADV_DONTNEED` and unmapping the file before Phase-2 verification.
     pub fn check_mmap(&mut self, guard: crate::sys::MmapGuard) -> KResult<()> {
+        self.refresh_stack_limit();
         self.defer_decls = true;
         let data = unsafe { std::slice::from_raw_parts(guard.ptr, guard.len) };
         let parse_res = self.parse_bytes_stream(data, true);
@@ -229,6 +230,7 @@ impl Kernel {
 
     /// Import and check an in-memory NDJSON byte buffer (e.g. from stdin or fallback read).
     pub fn check_bytes(&mut self, data: &[u8]) -> KResult<()> {
+        self.refresh_stack_limit();
         self.defer_decls = true;
         let res = self
             .parse_bytes_stream(data, false)

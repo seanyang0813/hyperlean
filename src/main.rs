@@ -153,7 +153,7 @@ fn main() {
         }
     }
 
-    let builder = std::thread::Builder::new().stack_size(256 * 1024 * 1024);
+    let builder = std::thread::Builder::new().stack_size(hyperlean::sys::worker_stack_size());
     let handle = builder
         .spawn(move || run_checker(path, threads))
         .expect("failed to spawn checker thread");

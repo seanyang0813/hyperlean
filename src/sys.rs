@@ -77,3 +77,55 @@ impl Drop for MmapGuard {
         }
     }
 }
+
+/// Configured worker/checker thread stack size in bytes (default 256 MiB).
+/// Override with `HYPERLEAN_STACK_MB=<N>` (clamped to >= 2 MiB) for stack-safety testing.
+pub fn worker_stack_size() -> usize {
+    static STACK_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STACK_BYTES.get_or_init(|| {
+        let mb = std::env::var("HYPERLEAN_STACK_MB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(256)
+            .max(2);
+        mb.saturating_mul(1024 * 1024)
+    })
+}
+
+/// Query the current thread's OS stack bottom + safety headroom margin so recursive slow paths
+/// can return `Verdict::decline("stack limit exceeded")` before hitting the guard page.
+/// Returns `0` if unavailable on the target platform.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn current_thread_stack_limit() -> usize {
+    extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_getattr_np(thread: usize, attr: *mut [u64; 16]) -> i32;
+        fn pthread_attr_getstack(
+            attr: *const [u64; 16],
+            stackaddr: *mut *mut u8,
+            stacksize: *mut usize,
+        ) -> i32;
+        fn pthread_attr_destroy(attr: *mut [u64; 16]) -> i32;
+    }
+    unsafe {
+        let mut attr = [0u64; 16];
+        if pthread_getattr_np(pthread_self(), &mut attr) != 0 {
+            return 0;
+        }
+        let mut addr: *mut u8 = std::ptr::null_mut();
+        let mut size: usize = 0;
+        let rc = pthread_attr_getstack(&attr, &mut addr, &mut size);
+        pthread_attr_destroy(&mut attr);
+        if rc != 0 || addr.is_null() || size < 512 * 1024 {
+            return 0;
+        }
+        // Leave 12.5% headroom clamped to [256 KiB, 2 MiB] above stack bottom guard page.
+        let margin = (size / 8).clamp(256 * 1024, 2 * 1024 * 1024);
+        (addr as usize).saturating_add(margin)
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn current_thread_stack_limit() -> usize {
+    0
+}

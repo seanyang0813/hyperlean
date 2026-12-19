@@ -105,6 +105,7 @@ impl Kernel {
         k0: u64,
         h: u64,
     ) -> FResult<ValId> {
+        self.check_stack()?;
         if !check && (!n.is_level_dep() || sub == 0) {
             // Reuse checked type if already checked under identity substitution!
             let cs = self.infer_sub(n, 0, true);
@@ -195,6 +196,7 @@ impl Kernel {
         key: u64,
         h: u64,
     ) -> FResult<ValId> {
+        self.check_stack()?;
         if unlikely(self.alpha_on && self.probe_fuel < 0) {
             let mode = if check { ALPHA_CHECK } else { ALPHA_INFER };
             if let Some((handle, known)) = self.alpha_lookup(id, env, s, mode)? {
@@ -264,7 +266,15 @@ impl Kernel {
                 };
                 Ok(self.mk_const(ops[0], 0))
             }
-            TermTag::Annot => self.infer(n.a, env, sub, check),
+            TermTag::Annot => {
+                let mut cur_id = n.a;
+                let mut cur_n = self.node(cur_id);
+                while cur_n.tag == TermTag::Annot {
+                    cur_id = cur_n.a;
+                    cur_n = self.node(cur_id);
+                }
+                self.infer_with_node(cur_id, cur_n, env, sub, check)
+            }
             TermTag::Bound => {
                 let v = self.env_get(env, n.a)?;
                 self.bound_type(v)
@@ -375,42 +385,95 @@ impl Kernel {
     }
 
     fn infer_let(&mut self, n: Node, env: EnvId, sub: u32, check: bool) -> FResult<ValId> {
-        if check {
-            self.sort_of(n.a, env, sub, true)?;
-            let expected = self.eval(n.a, env, sub)?;
-            let bn = self.node(n.b);
-            let handled = if bn.tag == TermTag::Lam {
-                let er = self.rec(expected);
-                if er.kind() == ValKind::Binder && er.is_pi() {
-                    if unlikely(!self.check_lambda(n.b, env, sub, expected)?) {
-                        return Err(self.reject("let value type mismatch"));
+        let mut cur_n = n;
+        let mut cur_env = env;
+        loop {
+            if check {
+                self.sort_of(cur_n.a, cur_env, sub, true)?;
+                let expected = self.eval(cur_n.a, cur_env, sub)?;
+                let bn = self.node(cur_n.b);
+                let handled = if bn.tag == TermTag::Lam {
+                    let er = self.rec(expected);
+                    if er.kind() == ValKind::Binder && er.is_pi() {
+                        if unlikely(!self.check_lambda(cur_n.b, cur_env, sub, expected)?) {
+                            return Err(self.reject("let value type mismatch"));
+                        }
+                        true
+                    } else {
+                        false
                     }
-                    true
                 } else {
                     false
-                }
-            } else {
-                false
-            };
-            if !handled {
-                let actual = self.infer_with_node(n.b, bn, env, sub, true)?;
-                if unlikely(!self.def_eq(actual, expected)?) {
-                    return Err(self.reject("let value type mismatch"));
+                };
+                if !handled {
+                    let actual = self.infer_with_node(cur_n.b, bn, cur_env, sub, true)?;
+                    if unlikely(!self.def_eq(actual, expected)?) {
+                        return Err(self.reject("let value type mismatch"));
+                    }
                 }
             }
+            let val = if self.node(cur_n.c).reads_zero() {
+                self.eval(cur_n.b, cur_env, sub)?
+            } else {
+                VAL_UNUSED
+            };
+            cur_env = self.push_env(cur_env, val);
+            let next_id = cur_n.c;
+            let next_n = self.node(next_id);
+            if next_n.tag != TermTag::Let {
+                return self.infer_with_node(next_id, next_n, cur_env, sub, check);
+            }
+            self.tick()?;
+            cur_n = next_n;
         }
-        let val = if self.node(n.c).reads_zero() {
-            self.eval(n.b, env, sub)?
-        } else {
-            VAL_UNUSED
-        };
-        let next_env = self.push_env(env, val);
-        self.infer(n.c, next_env, sub, check)
     }
 
     fn infer_proj(&mut self, n: Node, env: EnvId, sub: u32, check: bool) -> FResult<ValId> {
-        let struct_ty = self.infer(n.c, env, sub, check)?;
-        let src_val = self.eval(n.c, env, sub)?;
+        if self.node(n.c).tag != TermTag::Proj {
+            let struct_ty = self.infer(n.c, env, sub, check)?;
+            let src_val = self.eval(n.c, env, sub)?;
+            return self.proj_type(n.a, n.b, src_val, struct_ty);
+        }
+        let ebase = self.expr_stack.len();
+        let mut cur_id = n.c;
+        let mut cur_n = self.node(cur_id);
+        while cur_n.tag == TermTag::Proj {
+            self.expr_stack.push(cur_id);
+            cur_id = cur_n.c;
+            cur_n = self.node(cur_id);
+        }
+        let mut struct_ty = match self.infer_with_node(cur_id, cur_n, env, sub, check) {
+            Ok(t) => t,
+            Err(e) => {
+                self.expr_stack.truncate(ebase);
+                return Err(e);
+            }
+        };
+        let mut src_val = match self.eval_with_node(cur_id, cur_n, env, sub) {
+            Ok(v) => v,
+            Err(e) => {
+                self.expr_stack.truncate(ebase);
+                return Err(e);
+            }
+        };
+        while self.expr_stack.len() > ebase {
+            let pid = self.expr_stack.pop().unwrap();
+            let pn = self.node(pid);
+            struct_ty = match self.proj_type(pn.a, pn.b, src_val, struct_ty) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.expr_stack.truncate(ebase);
+                    return Err(e);
+                }
+            };
+            src_val = match self.mk_proj(pn.a, pn.b, src_val) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.expr_stack.truncate(ebase);
+                    return Err(e);
+                }
+            };
+        }
         self.proj_type(n.a, n.b, src_val, struct_ty)
     }
 
@@ -745,6 +808,7 @@ impl Kernel {
         sub: u32,
         mut want: ValId,
     ) -> FResult<bool> {
+        self.check_stack()?;
         let saved_depth = self.depth;
         let res = (|| -> FResult<bool> {
             let mut n = self.node(id);

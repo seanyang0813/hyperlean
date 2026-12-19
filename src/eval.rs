@@ -1199,6 +1199,7 @@ impl Kernel {
         key: u64,
         h: u64,
     ) -> FResult<ValId> {
+        self.check_stack()?;
         if unlikely(self.alpha_on && self.probe_fuel < 0) {
             if let Some(v) = self.eval_open_alpha(id, env, sub)? {
                 self.tables.agrees.put(key, h, pack_u64(env, v));
@@ -1221,6 +1222,7 @@ impl Kernel {
         k0: u64,
         h: u64,
     ) -> FResult<ValId> {
+        self.check_stack()?;
         if !n.is_closed() && n.tag == TermTag::Lam {
             if unlikely(self.alpha_on && self.probe_fuel < 0) {
                 if let Some(v) = self.eval_lambda_alpha(id, n, env, sub)? {
@@ -1280,19 +1282,66 @@ impl Kernel {
                 self.mk_binder(true, false, n.b, dom, parent, sub)
             }
             TermTag::Proj => {
-                let src = self.eval(n.c, env, sub)?;
+                if self.node(n.c).tag != TermTag::Proj {
+                    let src = self.eval(n.c, env, sub)?;
+                    return self.mk_proj(n.a, n.b, src);
+                }
+                let ebase = self.expr_stack.len();
+                let mut cur_id = n.c;
+                let mut cur_n = self.node(cur_id);
+                while cur_n.tag == TermTag::Proj {
+                    self.expr_stack.push(cur_id);
+                    cur_id = cur_n.c;
+                    cur_n = self.node(cur_id);
+                }
+                let mut src = match self.eval_with_node(cur_id, cur_n, env, sub) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.expr_stack.truncate(ebase);
+                        return Err(e);
+                    }
+                };
+                while self.expr_stack.len() > ebase {
+                    let pid = self.expr_stack.pop().unwrap();
+                    let pn = self.node(pid);
+                    src = match self.mk_proj(pn.a, pn.b, src) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.expr_stack.truncate(ebase);
+                            return Err(e);
+                        }
+                    };
+                }
                 self.mk_proj(n.a, n.b, src)
             }
             TermTag::Let => {
-                let val = if self.node(n.c).reads_zero() {
-                    self.eval(n.b, env, sub)?
-                } else {
-                    VAL_UNUSED
-                };
-                let next_env = self.push_env(env, val);
-                self.eval(n.c, next_env, sub)
+                let mut cur_n = n;
+                let mut cur_env = env;
+                loop {
+                    let val = if self.node(cur_n.c).reads_zero() {
+                        self.eval(cur_n.b, cur_env, sub)?
+                    } else {
+                        VAL_UNUSED
+                    };
+                    cur_env = self.push_env(cur_env, val);
+                    let next_id = cur_n.c;
+                    let next_n = self.node(next_id);
+                    if next_n.tag != TermTag::Let {
+                        return self.eval_with_node(next_id, next_n, cur_env, sub);
+                    }
+                    self.tick()?;
+                    cur_n = next_n;
+                }
             }
-            TermTag::Annot => self.eval(n.a, env, sub),
+            TermTag::Annot => {
+                let mut cur_id = n.a;
+                let mut cur_n = self.node(cur_id);
+                while cur_n.tag == TermTag::Annot {
+                    cur_id = cur_n.a;
+                    cur_n = self.node(cur_id);
+                }
+                self.eval_with_node(cur_id, cur_n, env, sub)
+            }
             TermTag::Const => {
                 let ls = self.levels.inst_list(n.b, sub);
                 Ok(self.mk_const(n.a, ls))
