@@ -20,6 +20,7 @@ pub enum TermTag {
     NatLit = 8,
     StrLit = 9,
     Annot = 10,
+    ByteArrayLit = 11,
 }
 
 pub const FLAG_CLOSED: u8 = 0x01;
@@ -138,6 +139,8 @@ pub struct RecInfo {
     pub nindices: u32,
     pub nminors: u32,
     pub k: bool,
+    pub has_large_elim: bool,
+    pub major_family: u32,
     pub rules: Vec<ComputationRule>,
 }
 
@@ -159,6 +162,12 @@ pub struct StructInfo {
     pub recursive: bool,
     /// A Prop structure that eliminates into every sort (all fields are proofs/params).
     pub proof_eta: bool,
+    /// Export format 3.2.0 explicit `hasProjections` flag (always true for 1-ctor in 3.1.0).
+    pub has_projections: bool,
+    /// Export format 3.2.0 explicit `hasEta` flag (`!recursive && !indexed` in 3.1.0).
+    pub has_eta: bool,
+    /// True when declared with explicit export format 3.2.0 feature flags.
+    pub flagged: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

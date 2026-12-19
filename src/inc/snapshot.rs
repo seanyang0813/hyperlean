@@ -45,6 +45,8 @@ pub struct VerifiedEnvDelta {
     pub families: Vec<(NameId, FamilyMeta)>,
     pub cert_nat: Option<(NameId, NameId, NameId)>,
     pub cert_bool: Option<(NameId, NameId, NameId)>,
+    pub cert_string: Option<NameId>,
+    pub cert_byte_array: Option<NameId>,
     pub cert_dec: Option<(NameId, NameId)>,
     pub cert_quot: Option<(u8, NameId)>,
     pub cert_nat_op: Option<(NameId, NatOp)>,
@@ -57,6 +59,8 @@ pub struct VerifiedEnvDelta {
 pub struct PrimSnapshot {
     pub nat_ty: u32,
     pub bool_ty: u32,
+    pub string_ty: u32,
+    pub byte_array_ty: u32,
     pub dec_is_true: u32,
     pub quot_ty: u32,
     pub quot_mk: u32,
@@ -70,6 +74,8 @@ impl PrimSnapshot {
         Self {
             nat_ty: k.nat_ty,
             bool_ty: k.bool_ty,
+            string_ty: k.string_ty,
+            byte_array_ty: k.byte_array_ty,
             dec_is_true: k.dec_is_true,
             quot_ty: k.quot_ty,
             quot_mk: k.quot_mk,
@@ -111,6 +117,12 @@ impl VerifiedEnvDelta {
         }
         if before.bool_ty == 0 && k.bool_ty != 0 {
             delta.cert_bool = Some((k.bool_ty, k.bool_false, k.bool_true));
+        }
+        if before.string_ty == 0 && k.string_ty != 0 {
+            delta.cert_string = Some(k.string_ty);
+        }
+        if before.byte_array_ty == 0 && k.byte_array_ty != 0 {
+            delta.cert_byte_array = Some(k.byte_array_ty);
         }
         if before.dec_is_true == 0 && k.dec_is_true != 0 {
             delta.cert_dec = Some((k.dec_is_true, k.dec_is_false));
@@ -163,6 +175,14 @@ impl VerifiedEnvDelta {
             sh.bool_ty = bty;
             sh.bool_false = bf;
             sh.bool_true = bt;
+        }
+        if let Some(sty) = self.cert_string {
+            sh.string_ty = sty;
+            sh.string_seq = seq;
+        }
+        if let Some(bty) = self.cert_byte_array {
+            sh.byte_array_ty = bty;
+            sh.byte_array_seq = seq;
         }
         if let Some((dt, df)) = self.cert_dec {
             sh.dec_is_true = dt;

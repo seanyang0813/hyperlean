@@ -345,9 +345,26 @@ impl Kernel {
             }
         }
         let one = self.levels.mk_succ(LEVEL_ZERO);
-        let max_one = self.levels.mk_max(one, term_level);
-        let nonzero = self.levels.ueq(max_one, term_level);
+        let nonzero = self.levels.is_never_zero(term_level);
         let is_zero = self.levels.ueq(term_level, LEVEL_ZERO);
+        let flagged = self.export_version >= (3, 2) || t.get("isImpredicative").is_some();
+        let (is_impredicative, is_k_flag, has_projections_flag, has_eta_flag, has_large_elim_flag) =
+            if flagged {
+                (
+                    t.req("isImpredicative")?.as_bool()?,
+                    t.req("isK")?.as_bool()?,
+                    t.req("hasProjections")?.as_bool()?,
+                    t.req("hasEta")?.as_bool()?,
+                    t.req("hasLargeElim")?.as_bool()?,
+                )
+            } else {
+                (false, false, true, false, false)
+            };
+        if flagged && is_impredicative && !is_zero {
+            return Err(Verdict::reject(
+                "inductive marked as impredicative must live in Prop",
+            ));
+        }
         let mut singleton = ctors_json.len() <= 1;
         let mut is_rec = false;
         let mut reflexive = false;
@@ -377,11 +394,9 @@ impl Kernel {
             for &x in &fields {
                 let x_ty = self.rec(x).b;
                 let flev = crate::kfast!(self, self.value_sort_level(x_ty));
-                if !is_zero {
-                    let m = self.levels.mk_max(flev, term_level);
-                    if !self.levels.ueq(m, term_level) {
-                        return Err(Verdict::reject("constructor field universe too large"));
-                    }
+                let check_field_univ = if flagged { !is_impredicative } else { !is_zero };
+                if check_field_univ && !self.levels.ule(flev, term_level) {
+                    return Err(Verdict::reject("constructor field universe too large"));
                 }
                 if self.mentions(x_ty, id)? {
                     let (binders, rec_args) = self.check_single_rec_field(
@@ -395,11 +410,13 @@ impl Kernel {
                     reflexive |= !binders.is_empty();
                     recursive.push((x, binders, rec_args));
                 }
-                let flev_is_zero = self.levels.ueq(flev, LEVEL_ZERO);
-                let in_out = out_indices
-                    .iter()
-                    .any(|&y| self.force(y).map(|fy| fy == x).unwrap_or(false));
-                singleton &= flev_is_zero || in_out;
+                if !flagged {
+                    let flev_is_zero = self.levels.ueq(flev, LEVEL_ZERO);
+                    let in_out = out_indices
+                        .iter()
+                        .any(|&y| self.force(y).map(|fy| fy == x).unwrap_or(false));
+                    singleton &= flev_is_zero || in_out;
+                }
             }
             is_rec |= !recursive.is_empty();
             ctor_infos.push(SingleCtor {
@@ -414,9 +431,45 @@ impl Kernel {
         if t.req("isRec")?.as_bool()? != is_rec {
             return Err(Verdict::reject("incorrect isRec flag"));
         }
-        if t.req("isReflexive")?.as_bool()? && !reflexive {
+        if flagged {
+            if let Some(v) = t.get("isReflexive") {
+                if v.as_bool()? && !reflexive {
+                    return Err(Verdict::reject("incorrect isReflexive flag"));
+                }
+            }
+        } else if t.req("isReflexive")?.as_bool()? && !reflexive {
             return Err(Verdict::reject("incorrect isReflexive flag"));
         }
+
+        // Validate 3.2.0 feature flags
+        if flagged {
+            if is_k_flag && !(is_zero && ctor_infos.len() == 1 && ctor_infos[0].fields.is_empty()) {
+                return Err(Verdict::reject("incorrect isK flag"));
+            }
+            if has_eta_flag && !has_projections_flag {
+                return Err(Verdict::reject("type cannot have eta without projections"));
+            }
+            if has_projections_flag && (ctor_infos.len() != 1 || ni != 0 || is_impredicative) {
+                return Err(Verdict::reject("incorrect hasProjections flag"));
+            }
+            if has_eta_flag && is_rec {
+                return Err(Verdict::reject("recursive type cannot have eta"));
+            }
+            if has_large_elim_flag {
+                if is_impredicative {
+                    return Err(Verdict::reject(
+                        "impredicative type cannot have large elimination",
+                    ));
+                }
+                let ok = nonzero
+                    || ctor_infos.is_empty()
+                    || (ctor_infos.len() == 1 && (has_eta_flag || is_k_flag));
+                if !ok {
+                    return Err(Verdict::reject("incorrect hasLargeElim flag"));
+                }
+            }
+        }
+
         for ci in &ctor_infos {
             self.shared_mut().decls.insert(ci.cid, ci.decl);
             self.classify_and_set_sort_class(ci.cid, ci.decl.ty);
@@ -439,11 +492,20 @@ impl Kernel {
         {
             return Err(Verdict::reject("incorrect recursor metadata"));
         }
-        let is_k = is_zero && ctor_infos.len() == 1 && ctor_infos[0].fields.is_empty();
+        let is_k = if flagged {
+            is_k_flag
+        } else {
+            is_zero && ctor_infos.len() == 1 && ctor_infos[0].fields.is_empty()
+        };
         if r.req("k")?.as_bool()? != is_k {
             return Err(Verdict::reject("incorrect K flag"));
         }
-        let target_sort = if nonzero || singleton {
+        let large_elim = if flagged {
+            has_large_elim_flag
+        } else {
+            nonzero || singleton
+        };
+        let target_sort = if large_elim {
             if rps.len() != ps.len() + 1 || rps[1..] != ps[..] {
                 return Err(Verdict::reject("incorrect large elimination universe"));
             }
@@ -517,91 +579,103 @@ impl Kernel {
         self.classify_and_set_sort_class(rid, rd.ty);
 
         // Computation rules
-        let rus = self.param_levels(&rps);
-        let rus_id = self.levels.intern_list(&rus);
-        let mut prefix = Vec::with_capacity(np + 1 + minors.len());
-        prefix.extend_from_slice(&params);
-        prefix.push(motive);
-        prefix.extend_from_slice(&minors);
-        let rec_const = self.mk_const(rid, rus_id);
-        let rec_applied = crate::kfast!(self, self.apply_slice(rec_const, &prefix));
-
         let rules_json = r.req("rules")?.as_arr()?;
-        if rules_json.len() != ctor_infos.len() {
-            return Err(Verdict::reject("computation rule count mismatch"));
-        }
-        let mut rules_out = Vec::with_capacity(rules_json.len());
-        let mut seen_ctors = HashSet::new();
-        for rule in rules_json {
-            let cid = self.lookup_exp_name(rule.req("ctor")?.as_u32()?)?;
-            if !seen_ctors.insert(cid) {
-                return Err(Verdict::reject("duplicate computation rule"));
+        let rules_out = if flagged && !has_large_elim_flag {
+            if !rules_json.is_empty() {
+                return Err(Verdict::reject(
+                    "recursor without large elimination must have empty rules",
+                ));
             }
-            let Some(cidx) = ctor_infos.iter().position(|ci| ci.cid == cid) else {
-                return Err(Verdict::reject("computation rule for unknown constructor"));
-            };
-            let ci = &ctor_infos[cidx];
-            let nf = rule.req("nfields")?.as_u32()? as usize;
-            if nf != ci.fields.len() {
-                return Err(Verdict::reject("computation rule nfields mismatch"));
-            }
-            let rhs = self.lookup_exp_term(rule.req("rhs")?.as_u32()?)?;
-            self.enter_params(&rps);
-            crate::kfast!(self, self.infer(rhs, ENV_EMPTY, 0, true));
-            let mut body = crate::kfast!(self, self.eval(rhs, ENV_EMPTY, 0));
-            for &x in &prefix {
-                body = self.peel_binder(body, x, false)?;
-            }
-            for &x in &ci.fields {
-                body = self.peel_binder(body, x, false)?;
-            }
-            let (bh, bargs) = self.spine_of(body);
-            if !crate::kfast!(self, self.rigid(bh, minors[cidx]))
-                || bargs.len() != nf + ci.recursive.len()
-            {
-                return Err(Verdict::reject("incorrect computation rule body"));
-            }
-            for (a, &f) in bargs[..nf].iter().zip(ci.fields.iter()) {
-                if !crate::kfast!(self, self.rigid(*a, f)) {
-                    return Err(Verdict::reject("incorrect computation rule field arg"));
-                }
-            }
-            for ((x, binders, rec_args), &hyp_arg) in ci.recursive.iter().zip(bargs[nf..].iter()) {
-                let mut hyp = hyp_arg;
-                for &y in binders {
-                    hyp = self.peel_binder(hyp, y, false)?;
-                }
-                let rec_at = crate::kfast!(self, self.apply_slice(rec_applied, rec_args));
-                let x_at = crate::kfast!(self, self.apply_slice(*x, binders));
-                let expected_call = crate::kfast!(self, self.apply1(rec_at, x_at));
-                if !crate::kfast!(self, self.rigid(hyp, expected_call)) {
-                    return Err(Verdict::reject(
-                        "incorrect recursive call in computation rule",
-                    ));
-                }
-            }
-            let direct = ci
-                .recursive
-                .iter()
-                .map(|(x, binders, rec_args)| {
-                    if !binders.is_empty() || !rec_args.is_empty() {
-                        return None;
-                    }
-                    let fi = ci.fields.iter().position(|f| *f == *x)?;
-                    Some((fi as u32, rid))
-                })
-                .collect::<Option<Vec<(u32, u32)>>>();
-            rules_out.push(ComputationRule {
-                ctor_id: cid,
-                nfields: nf as u32,
-                rhs,
-                ctor_params: np as u32,
-                minor: (np + 1 + cidx) as u32,
-                direct_rec_fields: direct,
-            });
-        }
+            Vec::new()
+        } else {
+            let rus = self.param_levels(&rps);
+            let rus_id = self.levels.intern_list(&rus);
+            let mut prefix = Vec::with_capacity(np + 1 + minors.len());
+            prefix.extend_from_slice(&params);
+            prefix.push(motive);
+            prefix.extend_from_slice(&minors);
+            let rec_const = self.mk_const(rid, rus_id);
+            let rec_applied = crate::kfast!(self, self.apply_slice(rec_const, &prefix));
 
-        // Install recursor, family, constructors, structure, and Nat/Bool primitives!
+            if rules_json.len() != ctor_infos.len() {
+                return Err(Verdict::reject("computation rule count mismatch"));
+            }
+            let mut rules_out = Vec::with_capacity(rules_json.len());
+            let mut seen_ctors = HashSet::new();
+            for rule in rules_json {
+                let cid = self.lookup_exp_name(rule.req("ctor")?.as_u32()?)?;
+                if !seen_ctors.insert(cid) {
+                    return Err(Verdict::reject("duplicate computation rule"));
+                }
+                let Some(cidx) = ctor_infos.iter().position(|ci| ci.cid == cid) else {
+                    return Err(Verdict::reject("computation rule for unknown constructor"));
+                };
+                let ci = &ctor_infos[cidx];
+                let nf = rule.req("nfields")?.as_u32()? as usize;
+                if nf != ci.fields.len() {
+                    return Err(Verdict::reject("computation rule nfields mismatch"));
+                }
+                let rhs = self.lookup_exp_term(rule.req("rhs")?.as_u32()?)?;
+                self.enter_params(&rps);
+                crate::kfast!(self, self.infer(rhs, ENV_EMPTY, 0, true));
+                let mut body = crate::kfast!(self, self.eval(rhs, ENV_EMPTY, 0));
+                for &x in &prefix {
+                    body = self.peel_binder(body, x, false)?;
+                }
+                for &x in &ci.fields {
+                    body = self.peel_binder(body, x, false)?;
+                }
+                let (bh, bargs) = self.spine_of(body);
+                if !crate::kfast!(self, self.rigid(bh, minors[cidx]))
+                    || bargs.len() != nf + ci.recursive.len()
+                {
+                    return Err(Verdict::reject("incorrect computation rule body"));
+                }
+                for (a, &f) in bargs[..nf].iter().zip(ci.fields.iter()) {
+                    if !crate::kfast!(self, self.rigid(*a, f)) {
+                        return Err(Verdict::reject("incorrect computation rule field arg"));
+                    }
+                }
+                for ((x, binders, rec_args), &hyp_arg) in
+                    ci.recursive.iter().zip(bargs[nf..].iter())
+                {
+                    let mut hyp = hyp_arg;
+                    for &y in binders {
+                        hyp = self.peel_binder(hyp, y, false)?;
+                    }
+                    let rec_at = crate::kfast!(self, self.apply_slice(rec_applied, rec_args));
+                    let x_at = crate::kfast!(self, self.apply_slice(*x, binders));
+                    let expected_call = crate::kfast!(self, self.apply1(rec_at, x_at));
+                    if !crate::kfast!(self, self.rigid(hyp, expected_call)) {
+                        return Err(Verdict::reject(
+                            "incorrect recursive call in computation rule",
+                        ));
+                    }
+                }
+                let direct = ci
+                    .recursive
+                    .iter()
+                    .map(|(x, binders, rec_args)| {
+                        if !binders.is_empty() || !rec_args.is_empty() {
+                            return None;
+                        }
+                        let fi = ci.fields.iter().position(|f| *f == *x)?;
+                        Some((fi as u32, rid))
+                    })
+                    .collect::<Option<Vec<(u32, u32)>>>();
+                rules_out.push(ComputationRule {
+                    ctor_id: cid,
+                    nfields: nf as u32,
+                    rhs,
+                    ctor_params: np as u32,
+                    minor: (np + 1 + cidx) as u32,
+                    direct_rec_fields: direct,
+                });
+            }
+            rules_out
+        };
+
+        // Install recursor, family, constructors, structure, and Nat/Bool/String/ByteArray primitives!
         let ind_seq = self.alloc_seq();
         {
             let sh = self.shared_mut();
@@ -613,6 +687,8 @@ impl Kernel {
                     nindices: ni as u32,
                     nminors: ctor_infos.len() as u32,
                     k: is_k,
+                    has_large_elim: !flagged || has_large_elim_flag,
+                    major_family: id,
                     rules: rules_out,
                 },
             );
@@ -645,47 +721,65 @@ impl Kernel {
                         nfields: ctor_infos[0].fields.len() as u32,
                         indexed: ni != 0,
                         recursive: is_rec,
-                        proof_eta: !nonzero && singleton,
+                        proof_eta: if flagged {
+                            has_eta_flag
+                        } else {
+                            !nonzero && singleton
+                        },
+                        has_projections: if flagged { has_projections_flag } else { true },
+                        has_eta: if flagged {
+                            has_eta_flag
+                        } else {
+                            !is_rec && ni == 0
+                        },
+                        flagged,
                     },
                 );
             }
         }
         self.set_head_class(rid, crate::env::HC_REC);
 
-        // Recognize exact Nat & Bool inductive shapes!
-        if ps.is_empty()
-            && np == 0
-            && ni == 0
-            && ctor_infos.len() == 2
-            && self.levels.ueq(term_level, one)
-        {
-            if self.names.lookup_str(0, b"Nat") == Some(id)
-                && !reflexive
-                && ctor_infos[0].fields.is_empty()
-                && ctor_infos[1].fields.len() == 1
-                && ctor_infos[1].recursive.len() == 1
-                && self.names.lookup_str(id, b"zero") == Some(ctor_ids[0])
-                && self.names.lookup_str(id, b"succ") == Some(ctor_ids[1])
-            {
+        // Recognize exact Nat, Bool, String, and ByteArray inductive shapes!
+        if ps.is_empty() && np == 0 && ni == 0 && self.levels.ueq(term_level, one) {
+            if ctor_infos.len() == 2 {
+                if self.names.lookup_str(0, b"Nat") == Some(id)
+                    && !reflexive
+                    && ctor_infos[0].fields.is_empty()
+                    && ctor_infos[1].fields.len() == 1
+                    && ctor_infos[1].recursive.len() == 1
+                    && self.names.lookup_str(id, b"zero") == Some(ctor_ids[0])
+                    && self.names.lookup_str(id, b"succ") == Some(ctor_ids[1])
+                {
+                    {
+                        let sh = self.shared_mut();
+                        sh.nat_ty = id;
+                        sh.nat_seq = ind_seq;
+                        sh.nat_zero = ctor_ids[0];
+                        sh.nat_succ = ctor_ids[1];
+                    }
+                    self.set_head_class(ctor_ids[0], crate::env::HC_NAT_ZERO);
+                    self.set_head_class(ctor_ids[1], crate::env::HC_NAT_SUCC);
+                } else if self.names.lookup_str(0, b"Bool") == Some(id)
+                    && ctor_infos[0].fields.is_empty()
+                    && ctor_infos[1].fields.is_empty()
+                    && self.names.lookup_str(id, b"false") == Some(ctor_ids[0])
+                    && self.names.lookup_str(id, b"true") == Some(ctor_ids[1])
                 {
                     let sh = self.shared_mut();
-                    sh.nat_ty = id;
-                    sh.nat_seq = ind_seq;
-                    sh.nat_zero = ctor_ids[0];
-                    sh.nat_succ = ctor_ids[1];
+                    sh.bool_ty = id;
+                    sh.bool_false = ctor_ids[0];
+                    sh.bool_true = ctor_ids[1];
                 }
-                self.set_head_class(ctor_ids[0], crate::env::HC_NAT_ZERO);
-                self.set_head_class(ctor_ids[1], crate::env::HC_NAT_SUCC);
-            } else if self.names.lookup_str(0, b"Bool") == Some(id)
-                && ctor_infos[0].fields.is_empty()
-                && ctor_infos[1].fields.is_empty()
-                && self.names.lookup_str(id, b"false") == Some(ctor_ids[0])
-                && self.names.lookup_str(id, b"true") == Some(ctor_ids[1])
-            {
-                let sh = self.shared_mut();
-                sh.bool_ty = id;
-                sh.bool_false = ctor_ids[0];
-                sh.bool_true = ctor_ids[1];
+            } else if ctor_infos.len() == 1 {
+                if self.names.lookup_str(0, b"String") == Some(id) {
+                    let sh = self.shared_mut();
+                    sh.string_ty = id;
+                    sh.string_seq = ind_seq;
+                } else if self.names.lookup_str(0, b"ByteArray") == Some(id) {
+                    let sh = self.shared_mut();
+                    sh.byte_array_ty = id;
+                    sh.byte_array_seq = ind_seq;
+                }
             }
         }
         Ok(())
@@ -818,9 +912,67 @@ impl Kernel {
                 return Err(Verdict::reject("mutual inductives must share universe"));
             }
         }
-        let max_one = self.levels.mk_max(one, base_sort);
-        let prop_rec = !self.levels.ueq(max_one, base_sort);
+        let flagged = self.export_version >= (3, 2) || types[0].get("isImpredicative").is_some();
+        let base_nonzero = self.levels.is_never_zero(base_sort);
         let sort_is_zero = self.levels.ueq(base_sort, LEVEL_ZERO);
+        let mut is_impredicative = false;
+        let mut has_large_elim_flag = false;
+        let mut has_projs_flags = Vec::with_capacity(types.len());
+        let mut has_eta_flags = Vec::with_capacity(types.len());
+        if flagged {
+            for (j, t) in types.iter().enumerate() {
+                let imp = t.req("isImpredicative")?.as_bool()?;
+                let k_f = t.req("isK")?.as_bool()?;
+                let proj = t.req("hasProjections")?.as_bool()?;
+                let eta = t.req("hasEta")?.as_bool()?;
+                let le = t.req("hasLargeElim")?.as_bool()?;
+                if k_f {
+                    return Err(Verdict::reject(
+                        "mutual or nested inductive cannot be marked isK",
+                    ));
+                }
+                if j == 0 {
+                    is_impredicative = imp;
+                    has_large_elim_flag = le;
+                } else {
+                    if imp != is_impredicative {
+                        return Err(Verdict::reject(
+                            "mutual inductives must agree on isImpredicative",
+                        ));
+                    }
+                    if le != has_large_elim_flag {
+                        return Err(Verdict::reject(
+                            "mutual inductives must agree on hasLargeElim",
+                        ));
+                    }
+                }
+                has_projs_flags.push(proj);
+                has_eta_flags.push(eta);
+            }
+            if is_impredicative && !sort_is_zero {
+                return Err(Verdict::reject(
+                    "impredicative mutual/nested inductive must live in Prop",
+                ));
+            }
+            if has_large_elim_flag {
+                if is_impredicative {
+                    return Err(Verdict::reject(
+                        "impredicative mutual/nested inductive cannot have large elimination",
+                    ));
+                }
+                if !base_nonzero {
+                    return Err(Verdict::reject(
+                        "mutual/nested inductive predicate cannot have large elimination",
+                    ));
+                }
+            }
+        }
+        let prop_rec = if flagged {
+            !has_large_elim_flag
+        } else {
+            !base_nonzero
+        };
+        let _ = one;
 
         for &(fid, fd) in &outer_decls {
             self.shared_mut().decls.insert(fid, fd);
@@ -898,10 +1050,14 @@ impl Kernel {
                     let fty = self.rec(cur).b;
                     let x = self.fresh_var(&mut fresh, fty);
                     fields.push(x);
-                    if index < nouter && !sort_is_zero {
+                    let check_field_univ = if flagged {
+                        !is_impredicative
+                    } else {
+                        !sort_is_zero
+                    };
+                    if index < nouter && check_field_univ {
                         let flev = crate::kfast!(self, self.value_sort_level(fty));
-                        let m = self.levels.mk_max(flev, sorts[index]);
-                        if !self.levels.ueq(m, sorts[index]) {
+                        if !self.levels.ule(flev, sorts[index]) {
                             return Err(Verdict::reject(
                                 "nested constructor field universe too large",
                             ));
@@ -921,6 +1077,8 @@ impl Kernel {
                             &outer_params,
                             &outer_families,
                             naux,
+                            base_sort,
+                            flagged && is_impredicative,
                             &mut families,
                             &mut ctor_lists,
                             &mut fam_indices,
@@ -962,13 +1120,37 @@ impl Kernel {
             .flat_map(|g| g.iter())
             .any(|m| !m.recursive.is_empty());
         let reflexive = minors.iter().flat_map(|g| g.iter()).any(|m| m.reflexive);
-        for t in types {
-            if t.req("isRec")?.as_bool()? != is_rec
-                || (t.req("isReflexive")?.as_bool()? && !reflexive)
-            {
-                return Err(Verdict::reject(
-                    "incorrect mutual/nested isRec/isReflexive flag",
-                ));
+        for (j, t) in types.iter().enumerate() {
+            if t.req("isRec")?.as_bool()? != is_rec {
+                return Err(Verdict::reject("incorrect mutual/nested isRec flag"));
+            }
+            if flagged {
+                if let Some(v) = t.get("isReflexive") {
+                    if v.as_bool()? && !reflexive {
+                        return Err(Verdict::reject("incorrect mutual/nested isReflexive flag"));
+                    }
+                }
+                let proj = has_projs_flags[j];
+                let eta = has_eta_flags[j];
+                if eta && !proj {
+                    return Err(Verdict::reject(
+                        "mutual/nested type cannot have eta without projections",
+                    ));
+                }
+                if proj
+                    && (ctor_lists[j].len() != 1 || !fam_indices[j].is_empty() || is_impredicative)
+                {
+                    return Err(Verdict::reject(
+                        "incorrect mutual/nested hasProjections flag",
+                    ));
+                }
+                if eta && is_rec {
+                    return Err(Verdict::reject(
+                        "recursive mutual/nested type cannot have eta",
+                    ));
+                }
+            } else if t.req("isReflexive")?.as_bool()? && !reflexive {
+                return Err(Verdict::reject("incorrect mutual/nested isReflexive flag"));
             }
         }
         for (&cid, &(cd, _)) in &ctor_meta_map {
@@ -1102,94 +1284,104 @@ impl Kernel {
         // Check computation rules for all recursors
         for (i, &(rid, rd, ref rps)) in rec_decls.iter().enumerate() {
             let rj = recs_by_name[&rid];
-            self.enter_params(rps);
-            let rus = self.param_levels(rps);
-            let rus_id = self.levels.intern_list(&rus);
-            let rty = crate::kfast!(self, self.eval(rd.ty, ENV_EMPTY, 0));
-            let c1 = self.open_params(rty, &outer_params)?;
-            let (rest, _) = self.telescope(c1, nm + total_minors, &mut fresh)?;
-            let mut prefix = Vec::with_capacity(np + rest.len());
-            prefix.extend_from_slice(&outer_params);
-            prefix.extend_from_slice(&rest);
-            let mut rec_vals = Vec::with_capacity(nm);
-            for &rn in &rec_names {
-                let rc = self.mk_const(rn, rus_id);
-                rec_vals.push(crate::kfast!(self, self.apply_slice(rc, &prefix)));
-            }
-            let minor_offset = np + nm + minors[..i].iter().map(|g| g.len()).sum::<usize>();
             let rules_json = rj.req("rules")?.as_arr()?;
-            if rules_json.len() != ctor_lists[i].len() {
-                return Err(Verdict::reject("nested computation rule count mismatch"));
-            }
-            let mut rules_out = Vec::with_capacity(rules_json.len());
-            let mut seen = HashSet::new();
-            for rule in rules_json {
-                let cid = self.lookup_exp_name(rule.req("ctor")?.as_u32()?)?;
-                if !seen.insert(cid) {
-                    return Err(Verdict::reject("duplicate nested rule"));
+            let rules_out = if flagged && !has_large_elim_flag {
+                if !rules_json.is_empty() {
+                    return Err(Verdict::reject(
+                        "nested recursor without large elimination must have empty rules",
+                    ));
                 }
-                let Some(j) = ctor_lists[i].iter().position(|&c| c == cid) else {
-                    return Err(Verdict::reject("invalid nested rule constructor"));
-                };
-                let spec = &minors[i][j];
-                let nf = rule.req("nfields")?.as_u32()? as usize;
-                if nf != spec.fields.len() {
-                    return Err(Verdict::reject("incorrect nested rule nfields"));
+                Vec::new()
+            } else {
+                self.enter_params(rps);
+                let rus = self.param_levels(rps);
+                let rus_id = self.levels.intern_list(&rus);
+                let rty = crate::kfast!(self, self.eval(rd.ty, ENV_EMPTY, 0));
+                let c1 = self.open_params(rty, &outer_params)?;
+                let (rest, _) = self.telescope(c1, nm + total_minors, &mut fresh)?;
+                let mut prefix = Vec::with_capacity(np + rest.len());
+                prefix.extend_from_slice(&outer_params);
+                prefix.extend_from_slice(&rest);
+                let mut rec_vals = Vec::with_capacity(nm);
+                for &rn in &rec_names {
+                    let rc = self.mk_const(rn, rus_id);
+                    rec_vals.push(crate::kfast!(self, self.apply_slice(rc, &prefix)));
                 }
-                let rhs = self.lookup_exp_term(rule.req("rhs")?.as_u32()?)?;
-                crate::kfast!(self, self.infer(rhs, ENV_EMPTY, 0, true));
-                let mut body = crate::kfast!(self, self.eval(rhs, ENV_EMPTY, 0));
-                for &x in &prefix {
-                    body = self.peel_binder(body, x, false)?;
+                let minor_offset = np + nm + minors[..i].iter().map(|g| g.len()).sum::<usize>();
+                if rules_json.len() != ctor_lists[i].len() {
+                    return Err(Verdict::reject("nested computation rule count mismatch"));
                 }
-                for &x in &spec.fields {
-                    body = self.peel_binder(body, x, false)?;
-                }
-                let (bh, bargs) = self.spine_of(body);
-                if !crate::kfast!(self, self.rigid(bh, prefix[minor_offset + j]))
-                    || bargs.len() != nf + spec.recursive.len()
-                {
-                    return Err(Verdict::reject("incorrect nested computation rule body"));
-                }
-                for (a, &f) in bargs[..nf].iter().zip(spec.fields.iter()) {
-                    if !crate::kfast!(self, self.rigid(*a, f)) {
-                        return Err(Verdict::reject("incorrect nested rule field arg"));
+                let mut rules_out = Vec::with_capacity(rules_json.len());
+                let mut seen = HashSet::new();
+                for rule in rules_json {
+                    let cid = self.lookup_exp_name(rule.req("ctor")?.as_u32()?)?;
+                    if !seen.insert(cid) {
+                        return Err(Verdict::reject("duplicate nested rule"));
                     }
-                }
-                for (rf, &hyp_arg) in spec.recursive.iter().zip(bargs[nf..].iter()) {
-                    let mut hyp = hyp_arg;
-                    for &y in &rf.binders {
-                        hyp = self.peel_binder(hyp, y, false)?;
+                    let Some(j) = ctor_lists[i].iter().position(|&c| c == cid) else {
+                        return Err(Verdict::reject("invalid nested rule constructor"));
+                    };
+                    let spec = &minors[i][j];
+                    let nf = rule.req("nfields")?.as_u32()? as usize;
+                    if nf != spec.fields.len() {
+                        return Err(Verdict::reject("incorrect nested rule nfields"));
                     }
-                    let rv_at =
-                        crate::kfast!(self, self.apply_slice(rec_vals[rf.target], &rf.indices));
-                    let f_at = crate::kfast!(self, self.apply_slice(rf.field, &rf.binders));
-                    let expected_call = crate::kfast!(self, self.apply1(rv_at, f_at));
-                    if !crate::kfast!(self, self.rigid(hyp, expected_call)) {
-                        return Err(Verdict::reject("incorrect nested recursive call"));
+                    let rhs = self.lookup_exp_term(rule.req("rhs")?.as_u32()?)?;
+                    crate::kfast!(self, self.infer(rhs, ENV_EMPTY, 0, true));
+                    let mut body = crate::kfast!(self, self.eval(rhs, ENV_EMPTY, 0));
+                    for &x in &prefix {
+                        body = self.peel_binder(body, x, false)?;
                     }
-                }
-                let direct = spec
-                    .recursive
-                    .iter()
-                    .map(|rf| {
-                        if !rf.binders.is_empty() || !rf.indices.is_empty() {
-                            return None;
+                    for &x in &spec.fields {
+                        body = self.peel_binder(body, x, false)?;
+                    }
+                    let (bh, bargs) = self.spine_of(body);
+                    if !crate::kfast!(self, self.rigid(bh, prefix[minor_offset + j]))
+                        || bargs.len() != nf + spec.recursive.len()
+                    {
+                        return Err(Verdict::reject("incorrect nested computation rule body"));
+                    }
+                    for (a, &f) in bargs[..nf].iter().zip(spec.fields.iter()) {
+                        if !crate::kfast!(self, self.rigid(*a, f)) {
+                            return Err(Verdict::reject("incorrect nested rule field arg"));
                         }
-                        let fi = spec.fields.iter().position(|&f| f == rf.field)?;
-                        let target_rec = *rec_names.get(rf.target)?;
-                        Some((fi as u32, target_rec))
-                    })
-                    .collect::<Option<Vec<(u32, u32)>>>();
-                rules_out.push(ComputationRule {
-                    ctor_id: cid,
-                    nfields: nf as u32,
-                    rhs,
-                    ctor_params: spec.ctor_params,
-                    minor: (minor_offset + j) as u32,
-                    direct_rec_fields: direct,
-                });
-            }
+                    }
+                    for (rf, &hyp_arg) in spec.recursive.iter().zip(bargs[nf..].iter()) {
+                        let mut hyp = hyp_arg;
+                        for &y in &rf.binders {
+                            hyp = self.peel_binder(hyp, y, false)?;
+                        }
+                        let rv_at =
+                            crate::kfast!(self, self.apply_slice(rec_vals[rf.target], &rf.indices));
+                        let f_at = crate::kfast!(self, self.apply_slice(rf.field, &rf.binders));
+                        let expected_call = crate::kfast!(self, self.apply1(rv_at, f_at));
+                        if !crate::kfast!(self, self.rigid(hyp, expected_call)) {
+                            return Err(Verdict::reject("incorrect nested recursive call"));
+                        }
+                    }
+                    let direct = spec
+                        .recursive
+                        .iter()
+                        .map(|rf| {
+                            if !rf.binders.is_empty() || !rf.indices.is_empty() {
+                                return None;
+                            }
+                            let fi = spec.fields.iter().position(|&f| f == rf.field)?;
+                            let target_rec = *rec_names.get(rf.target)?;
+                            Some((fi as u32, target_rec))
+                        })
+                        .collect::<Option<Vec<(u32, u32)>>>();
+                    rules_out.push(ComputationRule {
+                        ctor_id: cid,
+                        nfields: nf as u32,
+                        rhs,
+                        ctor_params: spec.ctor_params,
+                        minor: (minor_offset + j) as u32,
+                        direct_rec_fields: direct,
+                    });
+                }
+                rules_out
+            };
             self.shared_mut().recursors.insert(
                 rid,
                 RecInfo {
@@ -1198,6 +1390,8 @@ impl Kernel {
                     nindices: fam_indices[i].len() as u32,
                     nminors: total_minors as u32,
                     k: false,
+                    has_large_elim: !flagged || has_large_elim_flag,
+                    major_family: if i < ids.len() { ids[i] } else { 0 },
                     rules: rules_out,
                 },
             );
@@ -1205,7 +1399,6 @@ impl Kernel {
         }
 
         // Install outer families, constructors, and structures
-        let base_nonzero = self.levels.is_definitely_nonzero(base_sort);
         let _ind_seq = self.alloc_seq();
         {
             let sh = self.shared_mut();
@@ -1241,7 +1434,14 @@ impl Kernel {
                             nfields: minors[i][0].fields.len() as u32,
                             indexed: ni != 0,
                             recursive: is_rec,
-                            proof_eta: false,
+                            proof_eta: if flagged { has_eta_flags[i] } else { false },
+                            has_projections: if flagged { has_projs_flags[i] } else { true },
+                            has_eta: if flagged {
+                                has_eta_flags[i]
+                            } else {
+                                !is_rec && ni == 0
+                            },
+                            flagged,
                         },
                     );
                 }
@@ -1313,6 +1513,8 @@ impl Kernel {
         outer_params: &[ValId],
         outer_families: &[ValId],
         naux: usize,
+        base_sort: u32,
+        forbid_proj_container: bool,
         families: &mut Vec<ValId>,
         ctor_lists: &mut Vec<Vec<u32>>,
         fam_indices: &mut Vec<Vec<ValId>>,
@@ -1328,6 +1530,16 @@ impl Kernel {
         }
         // Nested container specialization
         let container_name = hr.a;
+        if forbid_proj_container
+            && self
+                .structures
+                .get(container_name)
+                .is_some_and(|st| st.has_projections)
+        {
+            return Err(Verdict::reject(
+                "impredicative nested inductive cannot nest through container with projections",
+            ));
+        }
         let (c_np, c_ni, c_ctors) = {
             let fm = self
                 .families
@@ -1369,7 +1581,21 @@ impl Kernel {
             let pi = crate::kfast!(self, self.expect_pi(cur));
             cur = crate::kfast!(self, self.enter_binder(pi, p));
         }
-        let (c_idx_vars, _) = self.telescope(cur, c_ni, fresh)?;
+        let (c_idx_vars, aux_res) = self.telescope(cur, c_ni, fresh)?;
+        for &iv in &c_idx_vars {
+            let iv_ty = self.rec(iv).b;
+            if self.mentions_any(iv_ty, ids)? {
+                return Err(Verdict::reject(
+                    "nested auxiliary index type mentions inductive being declared",
+                ));
+            }
+        }
+        let aux_res_w = crate::kfast!(self, self.whnf(aux_res));
+        if self.val_kind(aux_res_w) != ValKind::Sort
+            || !self.levels.ueq(self.rec(aux_res_w).a, base_sort)
+        {
+            return Err(Verdict::reject("nested container universe mismatch"));
+        }
         families.push(key);
         ctor_lists.push(c_ctors);
         fam_indices.push(c_idx_vars);
@@ -1424,9 +1650,12 @@ impl Kernel {
                 }
                 Ok(true)
             }
-            ValKind::Sort | ValKind::Const | ValKind::Nat | ValKind::BigNat | ValKind::Str => {
-                Ok(true)
-            }
+            ValKind::Sort
+            | ValKind::Const
+            | ValKind::Nat
+            | ValKind::BigNat
+            | ValKind::Str
+            | ValKind::ByteArray => Ok(true),
             _ => Ok(false),
         }
     }

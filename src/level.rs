@@ -566,6 +566,26 @@ impl LevelStore {
         r
     }
 
+    /// Complete universe level comparison `a <= b`, i.e. `max(a, b) == b`.
+    #[inline]
+    pub fn ule(&mut self, a: u32, b: u32) -> bool {
+        if a == LEVEL_ZERO || a == b {
+            return true;
+        }
+        let m = self.mk_max(a, b);
+        self.ueq(m, b)
+    }
+
+    /// Complete check for whether level `id` is strictly positive (`>= 1`) under all assignments.
+    #[inline]
+    pub fn is_never_zero(&mut self, id: u32) -> bool {
+        if self.is_definitely_nonzero(id) {
+            return true;
+        }
+        let one = self.mk_succ(LEVEL_ZERO);
+        self.ule(one, id)
+    }
+
     pub fn lists_eq(&mut self, a: u32, b: u32) -> bool {
         if a == b {
             return true;
@@ -956,5 +976,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn renovation_level_identities() {
+        let mut s = LevelStore::new();
+        let u = s.mk_param(1);
+        let v = s.mk_param(2);
+        let w = s.mk_param(3);
+        let one = s.mk_succ(LEVEL_ZERO);
+        let su = s.mk_succ(u);
+        let sv = s.mk_succ(v);
+        let sw = s.mk_succ(w);
+
+        // imax whose right operand is nonzero
+        let im_u_1 = s.mk_imax(u, one);
+        let mx_u_1 = s.mk_max(u, one);
+        assert!(s.ueq(mx_u_1, im_u_1));
+        assert!(s.is_never_zero(im_u_1));
+        let im_u_sv = s.mk_imax(u, sv);
+        let mx_u_sv = s.mk_max(u, sv);
+        assert!(s.ueq(mx_u_sv, im_u_sv));
+        assert!(s.is_never_zero(im_u_sv));
+        let mx_v_sw = s.mk_max(v, sw);
+        let im_u_mvsw = s.mk_imax(u, mx_v_sw);
+        let mx_u_mvsw = s.mk_max(u, mx_v_sw);
+        assert!(s.ueq(mx_u_mvsw, im_u_mvsw));
+
+        // absorption
+        let im_uv = s.mk_imax(u, v);
+        let im_imuv_v = s.mk_imax(im_uv, v);
+        let im_v_imuv = s.mk_imax(v, im_uv);
+        let im_u_imuv = s.mk_imax(u, im_uv);
+        assert!(s.ueq(im_uv, im_imuv_v));
+        assert!(s.ueq(im_uv, im_v_imuv));
+        assert!(s.ueq(im_u_imuv, im_uv));
+
+        // Bas pair: basU = max (imax (u + 1) u) 1, basV = max basU (u + 1)
+        let im_su_u = s.mk_imax(su, u);
+        let bas_u = s.mk_max(im_su_u, one);
+        let bas_v = s.mk_max(bas_u, su);
+        assert!(s.ueq(bas_u, su));
+        assert!(s.ueq(bas_u, bas_v));
+        assert!(s.ule(bas_v, bas_u));
+        assert!(s.ule(bas_u, bas_v));
+        assert!(s.is_never_zero(bas_u));
+        assert!(!s.ueq(im_su_u, su));
+        assert!(!s.ueq(bas_u, u));
+        assert!(!s.is_never_zero(im_su_u));
+
+        // Negative cases
+        let im_vu = s.mk_imax(v, u);
+        assert!(!s.ueq(im_uv, im_vu));
+        let im_vw = s.mk_imax(v, w);
+        let im_u_imvw = s.mk_imax(u, im_vw);
+        let im_imuv_w = s.mk_imax(im_uv, w);
+        assert!(!s.ueq(im_u_imvw, im_imuv_w));
+        let mx_imuv_v = s.mk_max(im_uv, v);
+        let mx_uv = s.mk_max(u, v);
+        assert!(!s.ueq(mx_imuv_v, mx_uv));
+        assert!(!s.ueq(im_uv, v));
+        assert!(!s.ule(u, im_uv));
     }
 }

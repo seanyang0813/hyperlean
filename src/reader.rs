@@ -9,6 +9,56 @@ use crate::env::Kernel;
 use crate::error::{KResult, Verdict};
 use crate::json::{parse_json, JsonVal};
 
+/// Validate that a `natVal` JSON string matches `0|[1-9][0-9]*` strictly (lean4#16877).
+#[inline]
+pub fn is_valid_nat_decimal(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    if b.len() == 1 {
+        return b[0].is_ascii_digit();
+    }
+    if !matches!(b[0], b'1'..=b'9') {
+        return false;
+    }
+    b[1..].iter().all(|c| c.is_ascii_digit())
+}
+
+/// Decode a lowercase hexadecimal `byteArrayVal` string into bytes (lean4#16917).
+/// Rejects odd lengths, uppercase hex digits, `0x` prefixes, and any non-hex characters.
+pub fn decode_lowercase_hex(s: &str) -> KResult<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() & 1 != 0 {
+        return Err(Verdict::reject("byteArrayVal has odd hex length"));
+    }
+    let mut out = Vec::with_capacity(b.len() / 2);
+    let mut i = 0usize;
+    while i < b.len() {
+        let hi = match b[i] {
+            b'0'..=b'9' => b[i] - b'0',
+            b'a'..=b'f' => b[i] - b'a' + 10,
+            _ => {
+                return Err(Verdict::reject(
+                    "invalid lowercase hex digit in byteArrayVal",
+                ))
+            }
+        };
+        let lo = match b[i + 1] {
+            b'0'..=b'9' => b[i + 1] - b'0',
+            b'a'..=b'f' => b[i + 1] - b'a' + 10,
+            _ => {
+                return Err(Verdict::reject(
+                    "invalid lowercase hex digit in byteArrayVal",
+                ))
+            }
+        };
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(out)
+}
+
 /// Read a little-endian `u64` from `ptr` (unaligned).
 #[inline(always)]
 unsafe fn load64(ptr: *const u8) -> u64 {
@@ -437,16 +487,21 @@ impl Kernel {
         Ok(())
     }
 
-    fn check_header(&self, line: &[u8]) -> KResult<()> {
+    fn check_header(&mut self, line: &[u8]) -> KResult<()> {
         let obj = parse_json(line)?;
         let meta = obj.req("meta")?;
         let fmt = meta.req("format")?;
         let ver = fmt.req("version")?.as_str()?;
-        if ver != "3.1.0" {
-            return Err(Verdict::decline(format!(
-                "unsupported export format version {ver}"
-            )));
-        }
+        let parsed = match ver {
+            "3.1.0" => (3, 1),
+            "3.2.0" => (3, 2),
+            _ => {
+                return Err(Verdict::decline(format!(
+                    "unsupported export format version {ver}"
+                )));
+            }
+        };
+        self.shared_mut().export_version = parsed;
         Ok(())
     }
 
@@ -1179,9 +1234,32 @@ impl Kernel {
                 if *q != b'}' || *q.add(1) != b'\n' {
                     return Ok(None);
                 }
-                let txt = std::str::from_utf8_unchecked(s_bytes).to_owned();
-                let idx = self.intern_literal(txt);
+                let txt = std::str::from_utf8_unchecked(s_bytes);
+                if !is_valid_nat_decimal(txt) {
+                    return Err(Verdict::reject("invalid natVal decimal string"));
+                }
+                let idx = self.intern_literal(txt.to_owned());
                 self.add_node(id_raw, Node::new(TermTag::NatLit, idx, 0, 0))?;
+                Ok(Some(q.add(2)))
+            }
+            b'b' => {
+                // `byteArrayVal":"<lowercase hex>"}\n`
+                let Some(q) = match_bytes(q2, b"byteArrayVal\":\"") else {
+                    return Ok(None);
+                };
+                if q >= end.sub(3) {
+                    return Ok(None);
+                }
+                let Some((s_bytes, q)) = scan_simple_ascii_str(q, end.sub(3)) else {
+                    return Ok(None);
+                };
+                if *q != b'}' || *q.add(1) != b'\n' {
+                    return Ok(None);
+                }
+                let txt = std::str::from_utf8_unchecked(s_bytes);
+                let bytes = decode_lowercase_hex(txt)?;
+                let idx = self.intern_byte_literal(bytes);
+                self.add_node(id_raw, Node::new(TermTag::ByteArrayLit, idx, 0, 0))?;
                 Ok(Some(q.add(2)))
             }
             b'm' => {
@@ -1692,12 +1770,22 @@ impl Kernel {
             return Ok(Node::new(TermTag::Proj, tn, idx, s));
         }
         if let Some(v) = obj.get("natVal") {
-            let idx = self.intern_literal(v.as_str()?.to_owned());
+            let s = v.as_str()?;
+            if !is_valid_nat_decimal(s) {
+                return Err(Verdict::reject("invalid natVal decimal string"));
+            }
+            let idx = self.intern_literal(s.to_owned());
             return Ok(Node::new(TermTag::NatLit, idx, 0, 0));
         }
         if let Some(v) = obj.get("strVal") {
             let idx = self.intern_literal(v.as_str()?.to_owned());
             return Ok(Node::new(TermTag::StrLit, idx, 0, 0));
+        }
+        if let Some(v) = obj.get("byteArrayVal") {
+            let s = v.as_str()?;
+            let bytes = decode_lowercase_hex(s)?;
+            let idx = self.intern_byte_literal(bytes);
+            return Ok(Node::new(TermTag::ByteArrayLit, idx, 0, 0));
         }
         if let Some(d) = obj.get("mdata") {
             let e = self.lookup_exp_term(d.req("expr")?.as_u32()?)?;

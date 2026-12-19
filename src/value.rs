@@ -24,6 +24,7 @@ pub enum ValKind {
     App = 8,
     Binder = 9,
     Delayed = 10,
+    ByteArray = 11,
 }
 
 pub const META_OPEN: u32 = 1 << 28;

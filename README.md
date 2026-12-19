@@ -1,8 +1,8 @@
 # hyperlean
 
-A zero-dependency Lean 4 external kernel checker written from scratch in Rust for `lean4export` NDJSON (`3.1.0`) exports, organized around a strict **two-layer architecture**:
+A zero-dependency Lean 4 external kernel checker written from scratch in Rust for `lean4export` NDJSON (`3.2.0` — Lean `v4.38.0-rc1` kernel logic renovation — and `3.1.0` backward-compatible) exports, organized around a strict **two-layer architecture**:
 
-- **Layer 1 — Cold Batch Core (`hyperlean::core`, inside TCB)**: Zero-overhead Arena batch CLI (`0` accept, `1` reject, `2` decline) with single-threaded (`-j 1`, default) and multi-threaded (`-j N`) NbE verification, linear backward-only ref order enforcement, kernel-derived inductive recursors/iota rules matching exported recursors, and `Init.Prelude` structural checks before enabling `Nat`/`String` literal shortcuts.
+- **Layer 1 — Cold Batch Core (`hyperlean::core`, inside TCB)**: Zero-overhead Arena batch CLI (`0` accept, `1` reject, `2` decline) with single-threaded (`-j 1`, default) and multi-threaded (`-j N`) NbE verification, full Lean `v4.38.0-rc1` kernel renovation (`lean4#14977` / export `3.2.0`: per-inductive feature flags `#16595`, `byteArrayVal` literals & `ByteArray.size`/`getAsNat!`/`data` + `String.toByteArray` `#16917`, strict Unicode/`natVal` validation `#16877`, complete universe level comparison `#15198`, extended eta rules `#15371`–`#15374`/`#16896`, proof-irrelevance before `whnf_core` `#15103`, and `Quot` in `Sort (max 1 u)` `#15023`) alongside 100% `3.1.0` compatibility.
 - **Layer 2 — Persistent Incremental Layer (`hyperlean::inc`, outside TCB)**: Orchestration wrapper for progressive AI and interactive proof loops exposing `check_append` / `check_append_verdict`, `reload_diff` / `reload_diff_verdict`, `fork_snapshot`, `switch_snapshot`, and `drop_snapshot` over content-addressed `NameId`/`LevelId`/`ExprId`/`LitId` slabs and pure-Rust BLAKE3-256 early-cutoff hashing (`sig_hash`/`body_hash`).
 
 ## What Makes `hyperlean` Distinct
@@ -10,10 +10,10 @@ A zero-dependency Lean 4 external kernel checker written from scratch in Rust fo
 `hyperlean` is a **zero-external-dependency** Rust kernel checker designed to stay fast across single-thread instruction count, multi-thread wall time, peak memory, and interactive proof loops:
 
 - **Two-Layer Architecture (Batch + Persistent Incremental Cache)**: Separates a zero-overhead Cold Batch Core (inside the TCB) from a Persistent Incremental Layer (`CheckAppend`, `ReloadDiff`, `ForkSnapshot`/`DropSnapshot`) using content-addressed slabs and pure-Rust BLAKE3 `sig_hash`/`body_hash` early cutoff (`27.5×` faster on 1-theorem proof edits; `9,935×–21,777×` on theorem appends).
-- **Strong Single-Thread Performance & Bounded Memory**: Combines hash-consed NbE, static `sort_class` Prop-stratification, L3-matched zero-churn table recycling, zero-stack hot-path specialization, and `Init`-only PGO to reach **`÷25–÷35`** Arena instruction speedups (**`1.93s` / `11.606G Ir`** on `Init`, `3.57s` on `Std`, `0.93s` on `reachability`) within `~325 MB` Peak RSS on `Init`.
+- **Strong Single-Thread Performance & Bounded Memory**: Combines hash-consed NbE, static `sort_class` Prop-stratification, L3-matched zero-churn table recycling, zero-stack hot-path specialization, and `Init`-only PGO to reach **`÷25–÷35`** Arena instruction speedups (**`1.92s` / `11.513G Ir`** on `Init`, `3.57s` on `Std`, `0.93s` on `reachability`) within `~288 MB` Peak RSS on `Init`.
 - **Deterministic Multi-Threading (`-j N`) + Windowed Parallel NDJSON Parsing**: Combines a **`64 MiB` windowed parallel NDJSON parser** (`-15% to -18.5%` Phase-1 wall time at `-j 2` with bounded RSS) with shared `Arc<SharedEnv>` + proof-carrying Forward Factoring + Reverse-Tail LPT scheduling, reaching **`81–86 MB/s`** on 2 vCPUs (`init -j 2 = 4.01s`, `std -j 2 = 7.07s`, `con-leche -j 2 = 7.79s`) while preserving exact file-order first-error verdicts.
 - **Grounded in PL & Systems Literature**: Independently integrates compiled bytecode reduction with TCO (Grégoire & Leroy), hash-tagged consing (Filliâtre & Conchon), uncurried telescope fusion & decision-tree splitting (Maranget; Boespflug), canonical constructor mismatch rejection (Courant & Leroy), Union-Find E-graph congruence closure, static `Prop`-stratification, dependent regularity (Carneiro), and factoring/LPT scheduling (Hummel et al.; Graham).
-- **Anti-Overfitting & 4-Gate Verification**: Guarded by deterministic `callgrind Ir`, **74/74 (100.0%, ALL 4 GATES GREEN)** on [`lean4-kernel-conformance`](https://github.com/seanyang0813/lean4-kernel-conformance), **240/240** local Arena tests (`-j 1` & `-j 2`, non-PGO & PGO under 8 MiB stack), **42** unit/spec/differential/roadmap Rust tests, and held-out randomly sampled public [`openai/math`](https://github.com/openai/math) proofs (`scripts/sample-public-bench.py`), with `Init`-only PGO and documented negative ablations.
+- **Anti-Overfitting & 4-Gate Verification**: Guarded by deterministic `callgrind Ir`, **74/74 (100.0%, ALL 4 GATES GREEN)** on [`lean4-kernel-conformance`](https://github.com/seanyang0813/lean4-kernel-conformance), **90/90** upstream `lean-kernel-arena` (`master` / `3.2.0`) static `.ndjson` runs (`-j 1` & `-j 2`), **240/240** local Arena `3.1.0` tests (`-j 1` & `-j 2`, non-PGO & PGO under 8 MiB stack), **50** unit/spec/renovation/differential/roadmap Rust tests, and held-out randomly sampled public [`openai/math`](https://github.com/openai/math) proofs (`scripts/sample-public-bench.py`), with `Init`-only PGO and documented negative ablations.
 
 > See **[`OPTIMIZATIONS.md`](OPTIMIZATIONS.md)** for the full trick-by-trick catalog, ranked **Measured Impact Matrix**, profiling lessons, and negative ablations.
 
@@ -30,7 +30,8 @@ scripts/build-pgo.sh
 # Or train against a local Init export:
 PGO_CORPUS=/path/to/init.ndjson scripts/build-pgo.sh
 
-# Run all 42 unit, spec-by-spec (tests/kernel_spec.rs), differential fuzz, and roadmap feature tests
+# Run all 50 unit, spec-by-spec (tests/kernel_spec.rs), 3.2.0 renovation (tests/renovation_320.rs),
+# differential fuzz, and roadmap feature tests
 # Note: run cargo test BEFORE scripts/build-pgo.sh so it does not overwrite the PGO binary!
 cargo test --release --locked
 
@@ -74,11 +75,11 @@ The Lean Kernel Arena ranks checkers by exact single-threaded instruction count 
 
 | Corpus (Size) | Default `hyperlean -j 1` (`1.55M` retention) | Arena Virtual Time (`Ir / 6.0G/s`) | Speedup vs Official Lean C++ Kernel | Peak RSS (`-j 1`) | High-Retention Ablation (`HYPERLEAN_RETENTION=30M`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `init.ndjson` (`332M`) | **`11.606G` Ir** | **`1.93s`** | **`÷34.7`** (`66.9s` ref) | `325 MB` | `9.527G` Ir (`1.59s`, `÷42`) |
-| `std.ndjson` (`557M`) | **`21.392G` Ir** | **`3.57s`** | **`÷31`** (`111.0s` ref) | `436 MB` | `16.804G` Ir (`2.80s`, `÷40`) |
+| `init.ndjson` (`332M`) | **`11.513G` Ir** | **`1.92s`** | **`÷34.9`** (`66.9s` ref) | `288 MB` | `9.527G` Ir (`1.59s`, `÷42`) |
+| `std.ndjson` (`557M`) | **`21.392G` Ir** | **`3.57s`** | **`÷31`** (`111.0s` ref) | `416 MB` | `16.804G` Ir (`2.80s`, `÷40`) |
 | `reachability.ndjson` (`18M`) | **`5.554G` Ir** | **`0.93s`** | **`÷25.5`** (`23.6s` ref) | `431 MB` | `5.554G` Ir (`0.93s`, `÷25.5`) |
 
-Soundness & spec verification: **74/74 (100.0%, ALL 4 GATES GREEN)** on [`lean4-kernel-conformance`](https://github.com/seanyang0813/lean4-kernel-conformance) (0 false accepts, 0 false rejects, 0 declines, 0 crashes; 125/125 EMI & opt-toggle metamorphic checks; 74/74 multi-thread determinism; 10/10 4 MiB tight-stack torture), **240/240** local Lean Kernel Arena tests across `-j 1` and `-j 2` (verified on both non-PGO and PGO binaries under 8 MiB stack limits), plus **42** standalone Rust tests ([`tests/kernel_spec.rs`](tests/kernel_spec.rs), [`tests/differential_inc.rs`](tests/differential_inc.rs), and [`tests/roadmap_features.rs`](tests/roadmap_features.rs)).
+Soundness & spec verification: **74/74 (100.0%, ALL 4 GATES GREEN)** on [`lean4-kernel-conformance`](https://github.com/seanyang0813/lean4-kernel-conformance) (0 false accepts, 0 false rejects, 0 declines, 0 crashes; 100/100 EMI & opt-toggle metamorphic checks; 74/74 multi-thread determinism; 10/10 4 MiB tight-stack torture), **90/90** upstream `lean-kernel-arena` (`master` / `3.2.0`) static `.ndjson` runs (`-j 1` & `-j 2`), **240/240** local Lean Kernel Arena `3.1.0` tests across `-j 1` and `-j 2` (verified on both non-PGO and PGO binaries under 8 MiB stack limits), plus **50** standalone Rust tests ([`tests/kernel_spec.rs`](tests/kernel_spec.rs), [`tests/renovation_320.rs`](tests/renovation_320.rs), [`tests/differential_inc.rs`](tests/differential_inc.rs), and [`tests/roadmap_features.rs`](tests/roadmap_features.rs)).
 
 ### 2. Multi-Domain Core & Held-Out `openai/math` Throughput (`Init`-only PGO, 2-vCPU Xeon)
 

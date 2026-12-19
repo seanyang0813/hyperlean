@@ -69,6 +69,8 @@ pub enum NatOp {
     Xor = 12,
     ShiftLeft = 13,
     ShiftRight = 14,
+    ByteArraySize = 15,
+    ByteArrayGetAsNat = 16,
 }
 
 /// Heap stack frame for iterative O(1)-C-stack evaluation of deeply nested `Nat` binary op trees.
@@ -436,10 +438,13 @@ pub struct SharedEnv {
     pub fact_masks: Vec<u64>,
     pub deep_supports: HashMap<u32, u32>, // only populated for rare nodes with support >= 255
     pub literals: Vec<String>,            // 1-based (index 0 dummy)
+    pub byte_literals: Vec<Vec<u8>>,      // 1-based (index 0 dummy)
+    pub export_version: (u32, u32),       // (3, 1) or (3, 2)
 
     // Optional content-addressed interners (`None` in Cold Batch Core -> zero Arena overhead!)
     pub expr_intern: Option<ExprInterner>,
     pub lit_intern: Option<HashMap<String, u32>>,
+    pub byte_lit_intern: Option<HashMap<Vec<u8>, u32>>,
 
     // Environment declarations (flat NameTable for hot decls; compact IndexedNameTable for sparse inductive meta)
     pub decls: NameTable<Declaration>,
@@ -459,6 +464,10 @@ pub struct SharedEnv {
     pub bool_ty: u32,
     pub bool_false: u32,
     pub bool_true: u32,
+    pub string_ty: u32,
+    pub string_seq: u32,
+    pub byte_array_ty: u32,
+    pub byte_array_seq: u32,
     pub quot_ty: u32,
     pub quot_mk: u32,
     pub quot_lift: u32,
@@ -478,14 +487,19 @@ impl SharedEnv {
         fact_masks.push(0); // dummy 0
         let mut literals = Vec::with_capacity(256);
         literals.push(String::new());
+        let mut byte_literals = Vec::with_capacity(64);
+        byte_literals.push(Vec::new());
         Self {
             names: NamePool::new(),
             nodes,
             fact_masks,
             deep_supports: HashMap::new(),
             literals,
+            byte_literals,
+            export_version: (3, 1),
             expr_intern: None,
             lit_intern: None,
+            byte_lit_intern: None,
             decls: NameTable::new(),
             head_class: Vec::with_capacity(4096),
             sort_class: Vec::with_capacity(4096),
@@ -501,6 +515,10 @@ impl SharedEnv {
             bool_ty: 0,
             bool_false: 0,
             bool_true: 0,
+            string_ty: 0,
+            string_seq: u32::MAX,
+            byte_array_ty: 0,
+            byte_array_seq: u32::MAX,
             quot_ty: 0,
             quot_mk: 0,
             quot_lift: 0,
@@ -517,6 +535,7 @@ impl SharedEnv {
         let mut sh = Self::new();
         sh.expr_intern = Some(ExprInterner::new(1 << 14));
         sh.lit_intern = Some(HashMap::with_capacity(256));
+        sh.byte_lit_intern = Some(HashMap::with_capacity(64));
         sh
     }
 
@@ -538,6 +557,10 @@ impl SharedEnv {
         self.bool_ty = 0;
         self.bool_false = 0;
         self.bool_true = 0;
+        self.string_ty = 0;
+        self.string_seq = u32::MAX;
+        self.byte_array_ty = 0;
+        self.byte_array_seq = u32::MAX;
         self.quot_ty = 0;
         self.quot_mk = 0;
         self.quot_lift = 0;
@@ -605,7 +628,9 @@ pub struct Kernel {
     pub cur_params: Vec<u32>,
     pub nat_lit_cache: Vec<Option<CachedNat>>,
     pub string_ops: Option<[u32; 6]>, // [String, Char, List.nil, List.cons, Char.ofNat, String.ofList]
-    pub typeformers: Memo64,          // (name << 32 | count) -> 1
+    pub byte_array_data_ops: Option<[u32; 5]>, // [UInt8, Array.mk, List.nil, List.cons, UInt8.ofNat]
+    pub typeformers: Memo64,                   // (name << 32 | count) -> 1 | 2
+    pub unit_like_cache: Memo64,               // ValId -> 1 (false) | 2 (true)
 
     pub threads: usize,
     pub file_size: usize,
@@ -704,7 +729,9 @@ impl Kernel {
             cur_params: Vec::new(),
             nat_lit_cache,
             string_ops: None,
+            byte_array_data_ops: None,
             typeformers: Memo64::new(1 << 10),
+            unit_like_cache: Memo64::new(1 << 10),
             threads: threads.max(1),
             file_size: 0,
             decl_count: 0,
@@ -799,7 +826,9 @@ impl Kernel {
             cur_params: Vec::new(),
             nat_lit_cache: vec![None; lit_len],
             string_ops: None,
+            byte_array_data_ops: None,
             typeformers: Memo64::new(1 << 10),
+            unit_like_cache: Memo64::new(1 << 10),
             threads: 1,
             file_size: size_hint,
             decl_count: 0,
@@ -1096,6 +1125,37 @@ impl Kernel {
             let idx = sh.literals.len() as u32;
             sh.literals.push(s);
             self.nat_lit_cache.push(None);
+            idx
+        }
+    }
+
+    /// Intern a `ByteArrayLit` payload (deduplicated when `byte_lit_intern` is enabled).
+    #[inline]
+    pub fn intern_byte_literal(&mut self, bytes: Vec<u8>) -> u32 {
+        if self.byte_lit_intern.is_some() {
+            return self.intern_byte_literal_dedup(bytes);
+        }
+        let sh = self.shared_mut();
+        let idx = sh.byte_literals.len() as u32;
+        sh.byte_literals.push(bytes);
+        idx
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn intern_byte_literal_dedup(&mut self, bytes: Vec<u8>) -> u32 {
+        let sh = self.shared_mut();
+        if let Some(map) = sh.byte_lit_intern.as_mut() {
+            if let Some(&id) = map.get(&bytes) {
+                return id;
+            }
+            let idx = sh.byte_literals.len() as u32;
+            map.insert(bytes.clone(), idx);
+            sh.byte_literals.push(bytes);
+            idx
+        } else {
+            let idx = sh.byte_literals.len() as u32;
+            sh.byte_literals.push(bytes);
             idx
         }
     }
@@ -1419,27 +1479,48 @@ impl Kernel {
                     && !self.has_forward_const
                     && !self.str_prelude_ready
                 {
-                    let ok = self.nat_ty != 0
-                        && [
-                            &[b"String".as_slice()][..],
-                            &[b"Char"],
-                            &[b"List"],
-                            &[b"List", b"nil"],
-                            &[b"List", b"cons"],
-                            &[b"Char", b"ofNat"],
-                            &[b"String", b"ofList"],
-                        ]
-                        .iter()
-                        .all(|p| {
-                            self.names
-                                .lookup_path(p)
+                    let ok = if self.export_version >= (3, 2) {
+                        self.string_ty != 0
+                            || self
+                                .names
+                                .lookup_path(&[b"String"])
                                 .is_some_and(|id| self.decls.contains(id))
-                        });
+                    } else {
+                        self.nat_ty != 0
+                            && [
+                                &[b"String".as_slice()][..],
+                                &[b"Char"],
+                                &[b"List"],
+                                &[b"List", b"nil"],
+                                &[b"List", b"cons"],
+                                &[b"Char", b"ofNat"],
+                                &[b"String", b"ofList"],
+                            ]
+                            .iter()
+                            .all(|p| {
+                                self.names
+                                    .lookup_path(p)
+                                    .is_some_and(|id| self.decls.contains(id))
+                            })
+                    };
                     if ok {
                         self.str_prelude_ready = true;
                     } else {
                         self.has_forward_const = true;
                     }
+                }
+                ExprFacts::default()
+            }
+            TermTag::ByteArrayLit => {
+                if (self.defer_decls || self.threads > 1)
+                    && !self.has_forward_const
+                    && self.byte_array_ty == 0
+                    && !self
+                        .names
+                        .lookup_path(&[b"ByteArray"])
+                        .is_some_and(|id| self.decls.contains(id))
+                {
+                    self.has_forward_const = true;
                 }
                 ExprFacts::default()
             }
@@ -1590,6 +1671,7 @@ impl Kernel {
         }
         self.alpha.clear_results();
         self.derive.clear();
+        self.unit_like_cache.clear();
         self.neg_verdict_epoch = 0;
         self.fail_epoch = 0;
     }
@@ -1618,7 +1700,9 @@ impl Kernel {
         self.fail_epoch = 0;
         self.reset_durable_values();
         self.string_ops = None;
+        self.byte_array_data_ops = None;
         self.typeformers.clear();
+        self.unit_like_cache.clear();
         self.dep_windows.clear();
     }
 

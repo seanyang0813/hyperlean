@@ -173,6 +173,7 @@ impl Kernel {
             ValKind::Sort => self.levels.ueq(ra.a, rb.a),
             ValKind::Nat | ValKind::BigNat => self.same_nat(a, b),
             ValKind::Str => self.literals[ra.a as usize] == self.literals[rb.a as usize],
+            ValKind::ByteArray => self.byte_array_bytes(ra) == self.byte_array_bytes(rb),
             ValKind::Proj => ra.a == rb.a && ra.d() == rb.d() && self.same(ra.b, rb.b),
             ValKind::Binder => {
                 ra.is_pi() == rb.is_pi()
@@ -249,6 +250,15 @@ impl Kernel {
         if let Some(q) = self.quick_def_eq(t, s)? {
             return Ok(q);
         }
+        // Proof irrelevance check before whnf_core (Lean PR #15103):
+        // syntactically rejected in O(1) for obvious non-proofs.
+        if !self.definitely_non_proof(t) && !self.definitely_non_proof(s) {
+            let tt = self.value_type(t)?;
+            if self.is_prop(tt)? {
+                let st = self.value_type(s)?;
+                return self.def_eq(tt, st);
+            }
+        }
         let t1 = self.whnf_core(t)?;
         let s1 = self.whnf_core(s)?;
         if t1 == s1 || self.store.uf_find(t1) == self.store.uf_find(s1) {
@@ -257,14 +267,6 @@ impl Kernel {
         if t1 != t || s1 != s {
             if let Some(q) = self.quick_def_eq(t1, s1)? {
                 return Ok(q);
-            }
-        }
-        // Proof irrelevance check (syntactically rejected fast for obvious non-proofs!)
-        if !self.definitely_non_proof(t1) && !self.definitely_non_proof(s1) {
-            let tt = self.value_type(t1)?;
-            if self.is_prop(tt)? {
-                let st = self.value_type(s1)?;
-                return self.def_eq(tt, st);
             }
         }
         self.def_eq_distinct(t1, s1)
@@ -290,6 +292,9 @@ impl Kernel {
             return Ok(Some(
                 self.literals[rt.a as usize] == self.literals[rs.a as usize],
             ));
+        }
+        if kt == ValKind::ByteArray && ks == ValKind::ByteArray {
+            return Ok(Some(self.byte_array_bytes(rt) == self.byte_array_bytes(rs)));
         }
         if kt == ValKind::Binder && ks == ValKind::Binder && rt.is_pi() == rs.is_pi() {
             if rt.is_pi() {
@@ -340,10 +345,12 @@ impl Kernel {
 
     /// Syntactic fast-reject for proof irrelevance: returns `true` when `v` is guaranteed NOT a proof.
     #[inline]
-    fn definitely_non_proof(&mut self, v: ValId) -> bool {
+    pub(crate) fn definitely_non_proof(&mut self, v: ValId) -> bool {
         let r = self.rec(v);
         match r.kind() {
-            ValKind::Sort | ValKind::Nat | ValKind::BigNat | ValKind::Str => true,
+            ValKind::Sort | ValKind::Nat | ValKind::BigNat | ValKind::Str | ValKind::ByteArray => {
+                true
+            }
             ValKind::Var => self.val_kind(r.b) == ValKind::Sort,
             ValKind::Binder => r.is_pi(),
             ValKind::Const => {
@@ -462,7 +469,7 @@ impl Kernel {
     #[inline]
     fn is_nat_op_app(&self, v: ValId) -> bool {
         let r = self.rec(v);
-        if r.kind() != ValKind::App || r.d() != 2 {
+        if r.kind() != ValKind::App || (r.d() != 1 && r.d() != 2) {
             return false;
         }
         let hr = self.rec(r.a);
@@ -802,6 +809,9 @@ impl Kernel {
             (ValKind::Str, ValKind::Str) => {
                 self.literals[rx.a as usize] != self.literals[ry.a as usize]
             }
+            (ValKind::ByteArray, ValKind::ByteArray) => {
+                self.byte_array_bytes(rx) != self.byte_array_bytes(ry)
+            }
             (ValKind::Sort, ValKind::Sort) => !self.levels.ueq(rx.a, ry.a),
             (ValKind::Const | ValKind::App, ValKind::Const | ValKind::App) => {
                 let hx = if kx == ValKind::App {
@@ -916,14 +926,16 @@ impl Kernel {
             return self.def_eq_nat_mixed(a, b);
         }
 
-        // String literal vs expanded String.ofList
-        if ka == ValKind::Str {
-            let exp = self.expand_string(ra.a)?;
-            return self.def_eq(exp, b);
-        }
-        if kb == ValKind::Str {
-            let exp = self.expand_string(rb.a)?;
-            return self.def_eq(a, exp);
+        // String literal vs expanded String.ofList (3.1.0 only; in 3.2.0 String uses struct eta)
+        if self.export_version < (3, 2) {
+            if ka == ValKind::Str {
+                let exp = self.expand_string(ra.a)?;
+                return self.def_eq(exp, b);
+            }
+            if kb == ValKind::Str {
+                let exp = self.expand_string(rb.a)?;
+                return self.def_eq(a, exp);
+            }
         }
 
         // Same rigid neutral forms (Const, Var, Proj, App)
@@ -951,11 +963,15 @@ impl Kernel {
             _ => {}
         }
 
-        // Structure eta (when one side is a structure constructor application and the other isn't,
-        // or unit-like structure eta).
+        // Extended eta rules (Lean PRs #15372, #15373, #15374, #16896):
+        // partial recursor eta, partial/full structure constructor eta, and extended unit-like eta.
         Ok(
             !(self.deriving && (self.val_is_open(a) || self.val_is_open(b)))
-                && self.try_struct_eta_eq(a, b)?,
+                && (self.try_eta_recursor(a, b)?
+                    || self.try_eta_recursor(b, a)?
+                    || self.try_eta_struct_core(a, b)?
+                    || self.try_eta_struct_core(b, a)?
+                    || self.is_def_eq_unit_like(a, b)?),
         )
     }
 
@@ -1027,52 +1043,236 @@ impl Kernel {
         Ok(false)
     }
 
-    fn try_struct_eta_eq(&mut self, a: ValId, b: ValId) -> FResult<bool> {
-        // Case 1: `a` is constructor of a non-recursive, unindexed structure
-        if let Some(ctor) = self.struct_ctor_of_val(a) {
-            let expanded_b = self.struct_eta(ctor, b)?;
-            if expanded_b != b {
-                return self.def_eq(a, expanded_b);
-            }
+    /// Partial recursor eta-expansion (Lean PR #15374):
+    /// if `s` is a partial application of a recursor missing its major premise, and the recursor
+    /// has rule K or its major inductive has `has_eta`, eta-expand `s` up to the major premise,
+    /// iota-reduce it, and compare with `t` applied to the same fresh locals.
+    fn try_eta_recursor(&mut self, t: ValId, s: ValId) -> FResult<bool> {
+        let head = self.head_val(s);
+        let hr = self.rec(head);
+        if hr.kind() != ValKind::Const {
+            return Ok(false);
         }
-        // Case 2: `b` is constructor of a non-recursive, unindexed structure
-        if let Some(ctor) = self.struct_ctor_of_val(b) {
-            let expanded_a = self.struct_eta(ctor, a)?;
-            if expanded_a != a {
-                return self.def_eq(expanded_a, b);
+        let rec_name = hr.a;
+        let (major_idx, can_eta) = {
+            let Some(r) = self.recursors.get(rec_name) else {
+                return Ok(false);
+            };
+            if !r.has_large_elim || r.rules.is_empty() {
+                return Ok(false);
             }
+            let major_idx = (r.nparams + r.nmotives + r.nminors + r.nindices) as usize;
+            let eta_ok = r.k
+                || (r.major_family != 0
+                    && self
+                        .structures
+                        .get(r.major_family)
+                        .is_some_and(|st| st.has_eta));
+            (major_idx, eta_ok)
+        };
+        if !can_eta {
+            return Ok(false);
         }
-        // Case 3: unit-like (0-field) non-recursive unindexed structure!
-        let ta = self.value_type(a)?;
-        let ta_w = self.whnf(ta)?;
-        let th = self.head_val(ta_w);
-        let thr = self.rec(th);
-        if thr.kind() == ValKind::Const {
-            if let Some(&st) = self.structures.get(thr.a) {
-                if !st.recursive && !st.indexed && st.nfields == 0 {
-                    let tb = self.value_type(b)?;
-                    let tb_w = self.whnf(tb)?;
-                    if self.def_eq(ta_w, tb_w)? {
-                        return Ok(true);
-                    }
+        let nargs = self.app_nargs(s);
+        if nargs > major_idx {
+            return Ok(false);
+        }
+        let n_exps = major_idx + 1 - nargs;
+        let saved_depth = self.depth;
+        let s_ty0 = self.value_type(s)?;
+        let mut s_ty = self.whnf(s_ty0)?;
+        let t_ty0 = self.value_type(t)?;
+        let mut t_ty = self.whnf(t_ty0)?;
+        let mut fvars = Vec::with_capacity(n_exps);
+        let res = (|| -> FResult<bool> {
+            for _ in 0..n_exps {
+                let sr = self.rec(s_ty);
+                let tr = self.rec(t_ty);
+                if sr.kind() != ValKind::Binder
+                    || !sr.is_pi()
+                    || tr.kind() != ValKind::Binder
+                    || !tr.is_pi()
+                {
+                    return Ok(false);
                 }
+                let x = self.enter_binder_local(sr.b);
+                fvars.push(x);
+                let s_next = self.enter_binder(s_ty, x)?;
+                s_ty = self.whnf(s_next)?;
+                let t_next = self.enter_binder(t_ty, x)?;
+                t_ty = self.whnf(t_next)?;
             }
-        }
-        Ok(false)
+            let s_app = self.apply_slice(s, &fvars)?;
+            let reduced = self.reduce_iota(head, rec_name, s_app)?;
+            if reduced == VAL_NONE {
+                return Ok(false);
+            }
+            let t_app = self.apply_slice(t, &fvars)?;
+            self.def_eq(t_app, reduced)
+        })();
+        self.restore_depth(saved_depth);
+        res
     }
 
-    fn struct_ctor_of_val(&self, v: ValId) -> Option<u32> {
-        let h = self.head_val(v);
-        let hr = self.rec(h);
+    /// Structure constructor eta (full and partial applications, Lean PR #15373):
+    /// checks whether `s` is a constructor application `C p_1 ... p_k f_1 ... f_m` (possibly
+    /// missing trailing fields) of a structure with `has_eta`, and compares each field with `t.i`.
+    fn try_eta_struct_core(&mut self, t: ValId, s: ValId) -> FResult<bool> {
+        let head = self.head_val(s);
+        let hr = self.rec(head);
         if hr.kind() != ValKind::Const {
-            return None;
+            return Ok(false);
         }
-        let cm = self.constructors.get(hr.a)?;
-        let st = self.structures.get(cm.family)?;
-        if !st.recursive && !st.indexed && self.app_nargs(v) == (cm.nparams + cm.nfields) as usize {
-            Some(hr.a)
-        } else {
-            None
+        let Some(&cm) = self.constructors.get(hr.a) else {
+            return Ok(false);
+        };
+        let Some(&st) = self.structures.get(cm.family) else {
+            return Ok(false);
+        };
+        if !st.has_eta {
+            return Ok(false);
         }
+        let num_ctor_args = (cm.nparams + cm.nfields) as usize;
+        let s_nargs = self.app_nargs(s);
+        if s_nargs > num_ctor_args {
+            return Ok(false);
+        }
+        let t_ty = self.value_type(t)?;
+        let mut s_ty = self.value_type(s)?;
+        if !self.def_eq(t_ty, s_ty)? {
+            return Ok(false);
+        }
+        let saved_depth = self.depth;
+        let res = (|| -> FResult<bool> {
+            let mut cur_t = t;
+            let mut cur_s = s;
+            if s_nargs < num_ctor_args {
+                let mut fvars = Vec::with_capacity(num_ctor_args - s_nargs);
+                loop {
+                    s_ty = self.whnf(s_ty)?;
+                    let sr = self.rec(s_ty);
+                    if sr.kind() != ValKind::Binder || !sr.is_pi() {
+                        break;
+                    }
+                    let x = self.enter_binder_local(sr.b);
+                    fvars.push(x);
+                    s_ty = self.enter_binder(s_ty, x)?;
+                }
+                if fvars.len() + s_nargs != num_ctor_args {
+                    return Ok(false);
+                }
+                cur_t = self.apply_slice(cur_t, &fvars)?;
+                cur_s = self.apply_slice(cur_s, &fvars)?;
+            }
+            if !st.flagged && self.is_prop(s_ty)? && !st.proof_eta {
+                return Ok(false);
+            }
+            let np = cm.nparams as usize;
+            let nf = cm.nfields as usize;
+            if self.app_nargs(cur_s) != np + nf {
+                return Ok(false);
+            }
+            for i in 0..nf {
+                let proj = self.mk_proj(cm.family, i as u32, cur_t)?;
+                let arg = self.store.app_arg(cur_s, np + i);
+                if !self.def_eq(proj, arg)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })();
+        self.restore_depth(saved_depth);
+        res
+    }
+
+    /// Memoized check for whether `ty` is unit-like (Lean PRs #15372 & #16896):
+    /// a (possibly Pi-wrapped) structure with `has_eta` whose instantiated fields are all
+    /// `Prop` or recursively unit-like.
+    fn is_unit_like(&mut self, ty: ValId) -> FResult<bool> {
+        let key = ty as u64;
+        let h = mix_key(key);
+        let cached = self.unit_like_cache.get(key, h);
+        if cached != 0 {
+            return Ok(cached == 2);
+        }
+        self.check_stack()?;
+        self.tick()?;
+        let r = self.is_unit_like_core(ty)?;
+        if !self.nomemo {
+            self.unit_like_cache.put(key, h, if r { 2 } else { 1 });
+        }
+        Ok(r)
+    }
+
+    fn is_unit_like_core(&mut self, ty: ValId) -> FResult<bool> {
+        let saved_depth = self.depth;
+        let res = (|| -> FResult<bool> {
+            let mut cur = self.whnf(ty)?;
+            while self.val_kind(cur) == ValKind::Binder && self.rec(cur).is_pi() {
+                let dom = self.rec(cur).b;
+                let x = self.enter_binder_local(dom);
+                let next = self.enter_binder(cur, x)?;
+                cur = self.whnf(next)?;
+            }
+            let head = self.head_val(cur);
+            let hr = self.rec(head);
+            if hr.kind() != ValKind::Const {
+                return Ok(false);
+            }
+            let Some(&st) = self.structures.get(hr.a) else {
+                return Ok(false);
+            };
+            if !st.has_eta {
+                return Ok(false);
+            }
+            if !st.flagged && self.is_prop(cur)? && !st.proof_eta {
+                return Ok(false);
+            }
+            let np = st.nparams as usize;
+            if self.app_nargs(cur) != np {
+                return Ok(false);
+            }
+            if st.nfields == 0 {
+                return Ok(true);
+            }
+            let Some(&ctor_decl) = self.decls.get(st.ctor) else {
+                return Ok(false);
+            };
+            let plen = self.levels.list_slice(ctor_decl.params_id).len();
+            let ulen = self.levels.list_slice(hr.b).len();
+            if plen != ulen {
+                return Ok(false);
+            }
+            let sub = self.levels.intern_sub(ctor_decl.params_id, hr.b);
+            let mut ctor_ty = self.eval(ctor_decl.ty, ENV_EMPTY, sub)?;
+            for i in 0..np {
+                let p = self.store.app_arg(cur, i);
+                let pi = self.expect_pi(ctor_ty)?;
+                ctor_ty = self.enter_binder(pi, p)?;
+            }
+            ctor_ty = self.whnf(ctor_ty)?;
+            while self.val_kind(ctor_ty) == ValKind::Binder && self.rec(ctor_ty).is_pi() {
+                let dom = self.rec(ctor_ty).b;
+                if !self.is_prop(dom)? && !self.is_unit_like(dom)? {
+                    return Ok(false);
+                }
+                let x = self.enter_binder_local(dom);
+                let next = self.enter_binder(ctor_ty, x)?;
+                ctor_ty = self.whnf(next)?;
+            }
+            Ok(true)
+        })();
+        self.restore_depth(saved_depth);
+        res
+    }
+
+    fn is_def_eq_unit_like(&mut self, a: ValId, b: ValId) -> FResult<bool> {
+        let ta0 = self.value_type(a)?;
+        let ta = self.whnf(ta0)?;
+        if !self.is_unit_like(ta)? {
+            return Ok(false);
+        }
+        let tb = self.value_type(b)?;
+        self.def_eq(ta, tb)
     }
 }

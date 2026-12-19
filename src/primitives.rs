@@ -131,7 +131,164 @@ impl Kernel {
         Ok(())
     }
 
-    /// Fast O(1) filter for definitions that could possibly be certified (`Nat.<op>` or `ite`).
+    /// Validate `String : Type 0` for export format `3.2.0` string literals.
+    pub fn ensure_string_type_320(&mut self) -> KResult<u32> {
+        if self.string_ty != 0 && self.string_seq < self.cur_seq {
+            return Ok(self.string_ty);
+        }
+        let id = self
+            .names
+            .lookup_path(&[b"String"])
+            .ok_or_else(|| Verdict::reject("missing String declaration"))?;
+        if self.get_decl(id).is_none() {
+            return Err(Verdict::reject("undeclared String declaration"));
+        }
+        let saved_nomemo = self.nomemo;
+        self.nomemo = true;
+        let r = (|| -> FResult<()> {
+            let one = self.levels.mk_succ(LEVEL_ZERO);
+            let star = self.mk_sort(one);
+            let st = self.prim_type(id, &[])?;
+            if !self.rigid(st, star)? {
+                return Err(self.reject("incorrect String type"));
+            }
+            Ok(())
+        })();
+        let res = self.finish_fast(r);
+        self.nomemo = saved_nomemo;
+        res?;
+        Ok(id)
+    }
+
+    /// Validate `ByteArray : Type 0` for export format `3.2.0` byte array literals.
+    pub fn ensure_byte_array_type(&mut self) -> KResult<u32> {
+        if self.byte_array_ty != 0 && self.byte_array_seq < self.cur_seq {
+            return Ok(self.byte_array_ty);
+        }
+        let id = self
+            .names
+            .lookup_path(&[b"ByteArray"])
+            .ok_or_else(|| Verdict::reject("missing ByteArray declaration"))?;
+        if self.get_decl(id).is_none() {
+            return Err(Verdict::reject("undeclared ByteArray declaration"));
+        }
+        let saved_nomemo = self.nomemo;
+        self.nomemo = true;
+        let r = (|| -> FResult<()> {
+            let one = self.levels.mk_succ(LEVEL_ZERO);
+            let star = self.mk_sort(one);
+            let bt = self.prim_type(id, &[])?;
+            if !self.rigid(bt, star)? {
+                return Err(self.reject("incorrect ByteArray type"));
+            }
+            Ok(())
+        })();
+        let res = self.finish_fast(r);
+        self.nomemo = saved_nomemo;
+        res?;
+        Ok(id)
+    }
+
+    /// Validate and cache `[UInt8, List.nil, List.cons, Array.mk, UInt8.ofNat]` for
+    /// `ByteArray.data` literal projection (`Proj(ByteArray, 0, ByteArrayLit)`).
+    pub fn ensure_byte_array_data_ops(&mut self) -> KResult<[u32; 5]> {
+        if let Some(ops) = self.byte_array_data_ops {
+            return Ok(ops);
+        }
+        if self.nat_ty == 0 || self.nat_seq >= self.cur_seq {
+            return Err(Verdict::reject("ByteArray literal projection without Nat"));
+        }
+        let get = |k: &Kernel, path: &[&[u8]]| -> KResult<u32> {
+            let id = k
+                .names
+                .lookup_path(path)
+                .ok_or_else(|| Verdict::reject("missing ByteArray projection primitive"))?;
+            if k.get_decl(id).is_none() {
+                return Err(Verdict::reject("undeclared ByteArray projection primitive"));
+            }
+            Ok(id)
+        };
+        let uint8 = get(self, &[b"UInt8"])?;
+        let list = get(self, &[b"List"])?;
+        let nil = get(self, &[b"List", b"nil"])?;
+        let cons = get(self, &[b"List", b"cons"])?;
+        let array = get(self, &[b"Array"])?;
+        let array_mk = get(self, &[b"Array", b"mk"])?;
+        let uint8_of_nat = get(self, &[b"UInt8", b"ofNat"])?;
+
+        let saved_nomemo = self.nomemo;
+        self.nomemo = true;
+        let r =
+            self.check_byte_array_data_types(uint8, list, nil, cons, array, array_mk, uint8_of_nat);
+        let res = self.finish_fast(r);
+        self.nomemo = saved_nomemo;
+        res?;
+
+        let ops = [uint8, nil, cons, array_mk, uint8_of_nat];
+        self.byte_array_data_ops = Some(ops);
+        Ok(ops)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_byte_array_data_types(
+        &mut self,
+        uint8: u32,
+        list: u32,
+        nil: u32,
+        cons: u32,
+        array: u32,
+        array_mk: u32,
+        uint8_of_nat: u32,
+    ) -> FResult<()> {
+        let one = self.levels.mk_succ(LEVEL_ZERO);
+        let star = self.mk_sort(one);
+        let ut = self.prim_type(uint8, &[])?;
+        if !self.rigid(ut, star)? {
+            return Err(self.reject("incorrect UInt8 type"));
+        }
+        let u8_v = self.mk_const(uint8, 0);
+        let u0 = self.levels.intern_list(&[LEVEL_ZERO]);
+        let list_c = self.mk_const(list, u0);
+        let list_u8 = self.apply1(list_c, u8_v)?;
+        let arr_c = self.mk_const(array, u0);
+        let arr_u8 = self.apply1(arr_c, u8_v)?;
+
+        let lt = self.prim_type(list, &[LEVEL_ZERO])?;
+        let lt_res = self.check_pi_dom_and_enter(lt, u8_v, star)?;
+        if !self.rigid(lt_res, star)? {
+            return Err(self.reject("incorrect List type"));
+        }
+        let nt = self.prim_type(nil, &[LEVEL_ZERO])?;
+        let nt_res = self.check_pi_dom_and_enter(nt, u8_v, star)?;
+        if !self.rigid(nt_res, list_u8)? {
+            return Err(self.reject("incorrect List.nil type"));
+        }
+        let ct = self.prim_type(cons, &[LEVEL_ZERO])?;
+        let c1 = self.check_pi_dom_and_enter(ct, u8_v, star)?;
+        let x_u8 = self.mk_var(1 << 29, u8_v);
+        let c2 = self.check_pi_dom_and_enter(c1, x_u8, u8_v)?;
+        let x_list = self.mk_var((1 << 29) + 1, list_u8);
+        let c_res = self.check_pi_dom_and_enter(c2, x_list, list_u8)?;
+        if !self.rigid(c_res, list_u8)? {
+            return Err(self.reject("incorrect List.cons type"));
+        }
+        let amkt = self.prim_type(array_mk, &[LEVEL_ZERO])?;
+        let amk1 = self.check_pi_dom_and_enter(amkt, u8_v, star)?;
+        let amk_res = self.check_pi_dom_and_enter(amk1, x_list, list_u8)?;
+        if !self.rigid(amk_res, arr_u8)? {
+            return Err(self.reject("incorrect Array.mk type"));
+        }
+        let nat_v = self.mk_const(self.nat_ty, 0);
+        let x_nat = self.mk_var((1 << 29) + 2, nat_v);
+        let ont = self.prim_type(uint8_of_nat, &[])?;
+        let on_res = self.check_pi_dom_and_enter(ont, x_nat, nat_v)?;
+        if !self.rigid(on_res, u8_v)? {
+            return Err(self.reject("incorrect UInt8.ofNat type"));
+        }
+        Ok(())
+    }
+
+    /// Fast O(1) filter for definitions that could possibly be certified (`Nat.<op>`, `ByteArray.<op>`, or `ite`).
     #[inline(always)]
     pub fn is_certifiable_def_name(&self, name: u32) -> bool {
         if self.nat_ty == 0 {
@@ -141,17 +298,21 @@ impl Kernel {
         if parent == self.nat_ty {
             return self.names.is_str(name);
         }
+        if self.byte_array_ty != 0 && parent == self.byte_array_ty {
+            return self.names.is_str(name);
+        }
         parent == 0 && self.names.is_str(name) && self.names.str_bytes(name) == b"ite"
     }
 
-    /// Certify newly defined Nat operations by verifying their actual defining equations!
-    /// Soundness guarantee: a forged `Nat.add` or `Nat.log2` will NOT be certified as native!
+    /// Certify newly defined Nat/ByteArray operations by verifying their actual defining equations!
+    /// Soundness guarantee: a forged `Nat.add`, `Nat.log2`, or `ByteArray.size` will NOT be certified as native!
     pub fn try_certify_def(&mut self, name: u32, seq: u32) -> KResult<()> {
         if self.nat_ty == 0 {
             return Ok(());
         }
-        // Check if `name` is `Nat.<op>` or `ite`
-        if self.names.parent(name) == self.nat_ty && self.names.is_str(name) {
+        // Check if `name` is `Nat.<op>`, `ByteArray.<op>`, or `ite`
+        let parent = self.names.parent(name);
+        if parent == self.nat_ty && self.names.is_str(name) {
             let op = match self.names.str_bytes(name) {
                 b"add" => Some(NatOp::Add),
                 b"sub" => Some(NatOp::Sub),
@@ -175,13 +336,102 @@ impl Kernel {
                     self.set_head_class(name, crate::env::HC_NAT_OP);
                 }
             }
-        } else if self.names.parent(name) == 0
-            && self.names.is_str(name)
-            && self.names.str_bytes(name) == b"ite"
+        } else if self.byte_array_ty != 0 && parent == self.byte_array_ty && self.names.is_str(name)
         {
+            let op = match self.names.str_bytes(name) {
+                b"size" => Some(NatOp::ByteArraySize),
+                b"getAsNat!" => Some(NatOp::ByteArrayGetAsNat),
+                _ => None,
+            };
+            if let Some(op) = op {
+                if self.certify_byte_array_op(name, op) {
+                    self.shared_mut().native_nat_ops.insert(name, op);
+                    self.set_head_class(name, crate::env::HC_NAT_OP);
+                }
+            }
+        } else if parent == 0 && self.names.is_str(name) && self.names.str_bytes(name) == b"ite" {
             self.try_certify_ite(name, seq);
         }
         Ok(())
+    }
+
+    fn certify_byte_array_op(&mut self, name: u32, op: NatOp) -> bool {
+        let Some(&d) = self.decls.get(name) else {
+            return false;
+        };
+        if !self.levels.list_slice(d.params_id).is_empty() || d.body == 0 {
+            return false;
+        }
+        // Intern sample ByteArray literals before switching to nomemo
+        let empty_idx = self.intern_byte_literal_dedup(Vec::new());
+        let sample_idx = self.intern_byte_literal_dedup(vec![10, 20, 30]);
+        let saved_nomemo = self.nomemo;
+        let saved_fuel = self.fuel;
+        let saved_probe = self.probe_fuel;
+        let saved_exh = self.probe_exhausted;
+        self.nomemo = true;
+        self.fuel = 100_000;
+        self.probe_fuel = 100_000;
+        self.probe_exhausted = false;
+        let r = self.verify_byte_array_op_inner(name, op, empty_idx, sample_idx);
+        let ok = self.finish_fast(r).unwrap_or(false);
+        self.nomemo = saved_nomemo;
+        self.fuel = saved_fuel;
+        self.probe_fuel = saved_probe;
+        self.probe_exhausted = saved_exh;
+        ok
+    }
+
+    fn verify_byte_array_op_inner(
+        &mut self,
+        name: u32,
+        op: NatOp,
+        empty_idx: u32,
+        sample_idx: u32,
+    ) -> FResult<bool> {
+        let nat = self.mk_const(self.nat_ty, 0);
+        let ba = self.mk_const(self.byte_array_ty, 0);
+        let d = *self.decls.get(name).unwrap();
+        let ty = self.eval(d.ty, ENV_EMPTY, 0)?;
+        let f = self.mk_const(name, 0);
+        let v_empty = self.mk_byte_array(empty_idx);
+        let v_sample = self.mk_byte_array(sample_idx);
+        let x_ba = self.mk_var(1 << 29, ba);
+        match op {
+            NatOp::ByteArraySize => {
+                let t1 = self.check_pi_dom_and_enter(ty, x_ba, ba)?;
+                if !self.rigid(t1, nat)? {
+                    return Ok(false);
+                }
+                let a0 = self.apply1(f, v_empty)?;
+                let e0 = self.mk_nat(0);
+                let a1 = self.apply1(f, v_sample)?;
+                let e1 = self.mk_nat(3);
+                Ok(self.def_eq(a0, e0)? && self.def_eq(a1, e1)?)
+            }
+            NatOp::ByteArrayGetAsNat => {
+                let x_nat = self.mk_var((1 << 29) + 1, nat);
+                let t1 = self.check_pi_dom_and_enter(ty, x_ba, ba)?;
+                let t2 = self.check_pi_dom_and_enter(t1, x_nat, nat)?;
+                if !self.rigid(t2, nat)? {
+                    return Ok(false);
+                }
+                let n0 = self.mk_nat(0);
+                let n1 = self.mk_nat(1);
+                let n3 = self.mk_nat(3);
+                let r0 = self.apply_slice(f, &[v_empty, n0])?;
+                let r1 = self.apply_slice(f, &[v_sample, n0])?;
+                let r2 = self.apply_slice(f, &[v_sample, n1])?;
+                let r3 = self.apply_slice(f, &[v_sample, n3])?;
+                let e10 = self.mk_nat(10);
+                let e20 = self.mk_nat(20);
+                Ok(self.def_eq(r0, n0)?
+                    && self.def_eq(r1, e10)?
+                    && self.def_eq(r2, e20)?
+                    && self.def_eq(r3, n0)?)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Sound verification of Nat primitive definitions against their mathematical specification
@@ -368,6 +618,7 @@ impl Kernel {
             NatOp::ShiftRight => {
                 self.verify_binary_samples(f, &[(0, 3, 0), (5, 0, 5), (12, 2, 3), (7, 1, 3)])
             }
+            NatOp::ByteArraySize | NatOp::ByteArrayGetAsNat => Ok(false),
         }
     }
 

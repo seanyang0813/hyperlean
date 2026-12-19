@@ -260,11 +260,25 @@ impl Kernel {
                 Ok(self.mk_const(self.nat_ty, 0))
             }
             TermTag::StrLit => {
-                let ops = match self.ensure_string_ops() {
-                    Ok(ops) => ops,
+                let sid = if self.export_version >= (3, 2) {
+                    match self.ensure_string_type_320() {
+                        Ok(id) => id,
+                        Err(v) => return Err(self.fail(v)),
+                    }
+                } else {
+                    match self.ensure_string_ops() {
+                        Ok(ops) => ops[0],
+                        Err(v) => return Err(self.fail(v)),
+                    }
+                };
+                Ok(self.mk_const(sid, 0))
+            }
+            TermTag::ByteArrayLit => {
+                let bid = match self.ensure_byte_array_type() {
+                    Ok(id) => id,
                     Err(v) => return Err(self.fail(v)),
                 };
-                Ok(self.mk_const(ops[0], 0))
+                Ok(self.mk_const(bid, 0))
             }
             TermTag::Annot => {
                 let mut cur_id = n.a;
@@ -487,6 +501,12 @@ impl Kernel {
         let Some(&st) = self.structures.get(type_name) else {
             return Err(self.reject("projection of non-structure"));
         };
+        if unlikely(!st.has_projections) {
+            return Err(self.reject("projection of type without projections"));
+        }
+        if unlikely(st.flagged && st.nindices != 0) {
+            return Err(self.reject("projection of indexed inductive"));
+        }
         if unlikely(field_idx >= st.nfields) {
             return Err(self.reject("invalid structure projection"));
         }
@@ -510,7 +530,7 @@ impl Kernel {
             return Err(self.reject("projection universe count mismatch"));
         }
         let sub = self.levels.intern_sub(ctor_decl.params_id, hr.b);
-        let src_is_prop = self.is_prop(ty_w)?;
+        let check_prop_fields = !st.flagged && self.is_prop(ty_w)?;
         // Fast uncurried Pi-telescope walk over `ctor_decl.ty` (Boespflug PADL 2010 §3.1):
         // avoids allocating intermediate Pi closures for every parameter & preceding field.
         let mut cur_n = self.node(ctor_decl.ty);
@@ -542,7 +562,7 @@ impl Kernel {
                 }
                 let body_n = self.node(cur_n.b);
                 let reads = body_n.reads_zero();
-                if reads && src_is_prop {
+                if reads && check_prop_fields {
                     let dom = self.eval(cur_n.a, env, sub)?;
                     if !self.is_prop(dom)? {
                         return Err(self.reject("dependent projection past data in Prop"));
@@ -563,7 +583,7 @@ impl Kernel {
         }
         if fused_ok && cur_n.tag == TermTag::Pi {
             let field_ty = self.eval(cur_n.a, env, sub)?;
-            if src_is_prop && !self.is_prop(field_ty)? {
+            if check_prop_fields && !self.is_prop(field_ty)? {
                 return Err(self.reject("projection of non-Prop field from Prop"));
             }
             return Ok(field_ty);
@@ -584,7 +604,7 @@ impl Kernel {
             let r = self.rec(pi);
             let dom = r.b;
             let reads = self.node(r.a).reads_zero();
-            if reads && src_is_prop && !self.is_prop(dom)? {
+            if reads && check_prop_fields && !self.is_prop(dom)? {
                 return Err(self.reject("dependent projection past data in Prop"));
             }
             let arg = if reads {
@@ -596,7 +616,7 @@ impl Kernel {
         }
         let pi = self.expect_pi(cursor)?;
         let field_ty = self.rec(pi).b;
-        if src_is_prop && !self.is_prop(field_ty)? {
+        if check_prop_fields && !self.is_prop(field_ty)? {
             return Err(self.reject("projection of non-Prop field from Prop"));
         }
         Ok(field_ty)
@@ -1136,11 +1156,25 @@ impl Kernel {
                 Ok(self.mk_const(self.nat_ty, 0))
             }
             ValKind::Str => {
-                let ops = match self.ensure_string_ops() {
-                    Ok(ops) => ops,
+                let sid = if self.export_version >= (3, 2) {
+                    match self.ensure_string_type_320() {
+                        Ok(id) => id,
+                        Err(v) => return Err(self.fail(v)),
+                    }
+                } else {
+                    match self.ensure_string_ops() {
+                        Ok(ops) => ops[0],
+                        Err(v) => return Err(self.fail(v)),
+                    }
+                };
+                Ok(self.mk_const(sid, 0))
+            }
+            ValKind::ByteArray => {
+                let bid = match self.ensure_byte_array_type() {
+                    Ok(id) => id,
                     Err(v) => return Err(self.fail(v)),
                 };
-                Ok(self.mk_const(ops[0], 0))
+                Ok(self.mk_const(bid, 0))
             }
             ValKind::Const => {
                 let Some(d) = self.get_decl(r.a) else {

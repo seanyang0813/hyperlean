@@ -435,6 +435,36 @@ impl Kernel {
     }
 
     #[inline(always)]
+    pub fn mk_byte_array(&mut self, lit_idx: u32) -> ValId {
+        self.store
+            .push_val(ValRec::pack(ValKind::ByteArray, 0, lit_idx, 0, 0, 0))
+    }
+
+    /// Create a `ByteArray` value backed by the UTF-8 bytes of string literal `str_lit_idx`
+    /// without mutating `SharedEnv` (zero-copy and safe across parallel worker threads).
+    #[inline(always)]
+    pub fn mk_byte_array_from_str(&mut self, str_lit_idx: u32) -> ValId {
+        self.store.push_val(ValRec::pack(
+            ValKind::ByteArray,
+            META_TYPED,
+            str_lit_idx,
+            0,
+            0,
+            0,
+        ))
+    }
+
+    /// Return the byte slice of a `ValKind::ByteArray` record.
+    #[inline(always)]
+    pub fn byte_array_bytes(&self, r: ValRec) -> &[u8] {
+        if r.is_typed() {
+            self.literals[r.a as usize].as_bytes()
+        } else {
+            &self.byte_literals[r.a as usize]
+        }
+    }
+
+    #[inline(always)]
     pub fn mk_binder(
         &mut self,
         pi: bool,
@@ -1352,6 +1382,7 @@ impl Kernel {
             }
             TermTag::NatLit => self.eval_nat_lit(n.a),
             TermTag::StrLit => Ok(self.mk_str(n.a)),
+            TermTag::ByteArrayLit => Ok(self.mk_byte_array(n.a)),
             TermTag::Bound => self.env_get(env, n.a),
         }
     }
@@ -1475,6 +1506,7 @@ impl Kernel {
                     None
                 }
             }
+            NatOp::ByteArraySize | NatOp::ByteArrayGetAsNat => None,
         }
     }
 

@@ -240,7 +240,8 @@ impl CanonicalHasher {
                     | TermTag::Sort
                     | TermTag::Const
                     | TermTag::NatLit
-                    | TermTag::StrLit => {}
+                    | TermTag::StrLit
+                    | TermTag::ByteArrayLit => {}
                     TermTag::App | TermTag::Lam | TermTag::Pi => {
                         stack.push((n.b, false));
                         stack.push((n.a, false));
@@ -322,6 +323,12 @@ impl CanonicalHasher {
                         h.update(&(s.len() as u32).to_le_bytes());
                         h.update(s);
                     }
+                    TermTag::ByteArrayLit => {
+                        let s = &k.byte_literals[n.a as usize];
+                        h.update(b"EY");
+                        h.update(&(s.len() as u32).to_le_bytes());
+                        h.update(s);
+                    }
                     TermTag::Annot => {
                         let ah = self.expr_hashes[n.a as usize].expect("annot hashed");
                         h.update(b"EO");
@@ -358,6 +365,7 @@ pub struct IndTypeItem {
     pub num_nested: u32,
     pub is_rec: bool,
     pub is_reflexive: bool,
+    pub flags: Option<[bool; 5]>,
 }
 
 /// Decoded inductive constructor item using canonical slab IDs.
@@ -591,6 +599,17 @@ pub fn parse_declarations(
                         ctor_names.push(k.lookup_exp_name(x.as_u32()?)?);
                     }
                     all_names.push(name);
+                    let flags = if t.get("isImpredicative").is_some() {
+                        Some([
+                            t.req("isImpredicative")?.as_bool()?,
+                            t.req("isK")?.as_bool()?,
+                            t.req("hasProjections")?.as_bool()?,
+                            t.req("hasEta")?.as_bool()?,
+                            t.req("hasLargeElim")?.as_bool()?,
+                        ])
+                    } else {
+                        None
+                    };
                     types.push(IndTypeItem {
                         name,
                         params,
@@ -601,7 +620,11 @@ pub fn parse_declarations(
                         num_indices: t.req("numIndices")?.as_u32()?,
                         num_nested: t.req("numNested")?.as_u32()?,
                         is_rec: t.req("isRec")?.as_bool()?,
-                        is_reflexive: t.req("isReflexive")?.as_bool()?,
+                        is_reflexive: t
+                            .get("isReflexive")
+                            .and_then(|v| v.as_bool().ok())
+                            .unwrap_or(false),
+                        flags,
                     });
                 }
                 let ctors_arr = data.req("ctors")?.as_arr()?;
@@ -747,7 +770,7 @@ impl ExprDepCollector {
                 TermTag::NatLit => {
                     uses_nat = true;
                 }
-                TermTag::StrLit => {
+                TermTag::StrLit | TermTag::ByteArrayLit => {
                     uses_str = true;
                 }
                 TermTag::Bound | TermTag::Sort => {}
@@ -783,20 +806,28 @@ fn add_implicit_prelude_deps(
         }
     }
     if uses_str {
-        const STR_PATHS: &[&[&[u8]]] = &[
-            &[b"String"],
-            &[b"Char"],
-            &[b"List"],
-            &[b"List", b"nil"],
-            &[b"List", b"cons"],
-            &[b"Char", b"ofNat"],
-            &[b"String", b"ofList"],
-        ];
-        for path in STR_PATHS {
-            if let Some(id) = lookup_dotted_name(k, path) {
-                deps.insert(id);
-            } else {
-                *has_missing_prelude = true;
+        if k.export_version >= (3, 2) {
+            for path in [&[b"String".as_slice()][..], &[b"ByteArray".as_slice()][..]] {
+                if let Some(id) = lookup_dotted_name(k, path) {
+                    deps.insert(id);
+                }
+            }
+        } else {
+            const STR_PATHS: &[&[&[u8]]] = &[
+                &[b"String"],
+                &[b"Char"],
+                &[b"List"],
+                &[b"List", b"nil"],
+                &[b"List", b"cons"],
+                &[b"Char", b"ofNat"],
+                &[b"String", b"ofList"],
+            ];
+            for path in STR_PATHS {
+                if let Some(id) = lookup_dotted_name(k, path) {
+                    deps.insert(id);
+                } else {
+                    *has_missing_prelude = true;
+                }
             }
         }
     }
@@ -1010,6 +1041,11 @@ pub fn compute_topo_hashes(
                     bh.update(&t.num_indices.to_le_bytes());
                     bh.update(&t.num_nested.to_le_bytes());
                     bh.update(&[t.is_rec as u8, t.is_reflexive as u8]);
+                    if let Some(f) = t.flags {
+                        bh.update(&[
+                            1u8, f[0] as u8, f[1] as u8, f[2] as u8, f[3] as u8, f[4] as u8,
+                        ]);
+                    }
                 }
                 bh.update(&(ctors.len() as u32).to_le_bytes());
                 for c in ctors {

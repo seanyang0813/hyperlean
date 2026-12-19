@@ -97,11 +97,15 @@ impl Kernel {
             "type" => {
                 let one = self.levels.mk_succ(LEVEL_ZERO);
                 let lifted = self.levels.mk_max(one, u);
-                let s_u = self.mk_sort(u);
                 let s_l = self.mk_sort(lifted);
-                if !(crate::kfast!(self, self.rigid(cur, s_u))
-                    || crate::kfast!(self, self.rigid(cur, s_l)))
-                {
+                let ok = if self.export_version >= (3, 2) {
+                    crate::kfast!(self, self.rigid(cur, s_l))
+                } else {
+                    let s_u = self.mk_sort(u);
+                    crate::kfast!(self, self.rigid(cur, s_u))
+                        || crate::kfast!(self, self.rigid(cur, s_l))
+                };
+                if !ok {
                     return Err(Verdict::reject("incorrect Quot return sort"));
                 }
             }

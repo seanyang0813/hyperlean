@@ -239,28 +239,59 @@ impl Kernel {
             let mut s = w;
             let mut resume_cur = VAL_NONE;
             while self.proj_stack.len() > pbase {
-                if self.val_kind(s) == ValKind::Str {
-                    let expanded = match self.expand_string(self.rec(s).a) {
-                        Ok(e) => e,
-                        Err(e) => {
-                            self.proj_stack.truncate(pbase);
-                            self.proj_aliases.truncate(pabase);
-                            return Err(e);
-                        }
-                    };
-                    s = match self.whnf(expanded) {
-                        Ok(sw) => sw,
-                        Err(e) => {
-                            self.proj_stack.truncate(pbase);
-                            self.proj_aliases.truncate(pabase);
-                            return Err(e);
-                        }
-                    };
-                }
                 let frame = self.proj_stack.pop().unwrap();
                 let p = frame.proj;
                 let pr = self.rec(p);
-                if let Some(field) = self.ctor_field(pr.a, pr.d(), s) {
+                let sk = self.val_kind(s);
+                let field_opt = if sk == ValKind::Str {
+                    if self.export_version >= (3, 2) {
+                        if pr.d() == 0
+                            && ((self.string_ty != 0 && pr.a == self.string_ty)
+                                || self.names.lookup_str(0, b"String") == Some(pr.a))
+                        {
+                            Some(self.mk_byte_array_from_str(self.rec(s).a))
+                        } else {
+                            None
+                        }
+                    } else {
+                        let expanded = match self.expand_string(self.rec(s).a) {
+                            Ok(e) => e,
+                            Err(e) => {
+                                self.proj_stack.truncate(pbase);
+                                self.proj_aliases.truncate(pabase);
+                                return Err(e);
+                            }
+                        };
+                        let sw = match self.whnf(expanded) {
+                            Ok(sw) => sw,
+                            Err(e) => {
+                                self.proj_stack.truncate(pbase);
+                                self.proj_aliases.truncate(pabase);
+                                return Err(e);
+                            }
+                        };
+                        self.ctor_field(pr.a, pr.d(), sw)
+                    }
+                } else if sk == ValKind::ByteArray {
+                    if pr.d() == 0
+                        && ((self.byte_array_ty != 0 && pr.a == self.byte_array_ty)
+                            || self.names.lookup_str(0, b"ByteArray") == Some(pr.a))
+                    {
+                        match self.expand_byte_array_data(self.rec(s)) {
+                            Ok(e) => Some(e),
+                            Err(e) => {
+                                self.proj_stack.truncate(pbase);
+                                self.proj_aliases.truncate(pabase);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    self.ctor_field(pr.a, pr.d(), s)
+                };
+                if let Some(field) = field_opt {
                     if self.proj_stack.len() == pbase {
                         self.proj_aliases.truncate(pabase);
                         let res = self.whnf_core(field)?;
@@ -353,9 +384,17 @@ impl Kernel {
     }
 
     #[inline(never)]
-    fn reduce_iota(&mut self, head_const: ValId, rec_name: u32, v: ValId) -> FResult<ValId> {
+    pub(crate) fn reduce_iota(
+        &mut self,
+        head_const: ValId,
+        rec_name: u32,
+        v: ValId,
+    ) -> FResult<ValId> {
         let (prefix, major_idx, is_k, nrules, only_ctor) = {
             let r = self.recursors.get(rec_name).unwrap();
+            if !r.has_large_elim || r.rules.is_empty() {
+                return Ok(VAL_NONE);
+            }
             let prefix = (r.nparams + r.nmotives + r.nminors) as usize;
             let major = prefix + r.nindices as usize;
             let only = if r.rules.len() == 1 {
@@ -373,7 +412,17 @@ impl Kernel {
         if is_k && !(self.deriving && self.val_is_open(m)) {
             m = self.ctor_when_k(only_ctor, m)?;
         }
-        let mw = self.whnf_major(nrules, only_ctor, m)?;
+        let major_is_proof = if !self.definitely_non_proof(m) {
+            let mt = self.value_type(m)?;
+            self.is_prop(mt)?
+        } else {
+            false
+        };
+        let mw = if major_is_proof {
+            m
+        } else {
+            self.whnf_major(nrules, only_ctor, m)?
+        };
         let mv = self.major_view(nrules, only_ctor, mw)?;
         let ctor_head = self.head_val(mv);
         let chr = self.rec(ctor_head);
@@ -525,7 +574,7 @@ impl Kernel {
             .constructors
             .get(only_ctor)
             .and_then(|c| self.structures.get(c.family))
-            .map(|st| !st.recursive && !st.indexed)
+            .map(|st| st.has_eta)
             .unwrap_or(false);
         if !is_struct_like {
             return self.whnf(m);
@@ -546,7 +595,7 @@ impl Kernel {
         if self.is_nat(m) {
             return self.nat_to_ctor(m);
         }
-        if self.val_kind(m) == ValKind::Str {
+        if self.export_version < (3, 2) && self.val_kind(m) == ValKind::Str {
             let exp = self.expand_string(self.rec(m).a)?;
             return self.whnf(exp);
         }
@@ -588,7 +637,7 @@ impl Kernel {
         let Some(&st) = self.structures.get(cm.family) else {
             return Ok(m);
         };
-        if st.recursive || st.indexed {
+        if !st.has_eta {
             return Ok(m);
         }
         let ty = self.value_type(m)?;
@@ -602,7 +651,7 @@ impl Kernel {
         if hr.kind() != ValKind::Const || hr.a != cm.family {
             return Ok(m);
         }
-        if self.is_prop(ty_w)? && !st.proof_eta {
+        if !st.flagged && self.is_prop(ty_w)? && !st.proof_eta {
             return Ok(m);
         }
         let np = cm.nparams as usize;
@@ -812,7 +861,10 @@ impl Kernel {
                             if STOP_MODE == WHNF_STOP_SUCC && hc == HC_NAT_SUCC && r.d() == 1 {
                                 return Ok(t);
                             }
-                            if STOP_MODE == WHNF_STOP_NAT_OP && hc == HC_NAT_OP && r.d() == 2 {
+                            if STOP_MODE == WHNF_STOP_NAT_OP
+                                && hc == HC_NAT_OP
+                                && self.nat_op_info(t).is_some()
+                            {
                                 return Ok(t);
                             }
                             self.val_stack.push(t);
@@ -840,8 +892,8 @@ impl Kernel {
                                     return Ok(t);
                                 }
                                 HC_NAT_OP => {
-                                    if r.d() == 2 {
-                                        if let Some(n) = self.reduce_nat_binop(hr.a, t)? {
+                                    if r.d() == 1 || r.d() == 2 {
+                                        if let Some(n) = self.reduce_nat_op_app(hr.a, t, r.d())? {
                                             return Ok(n);
                                         }
                                         if self.deriving && self.val_is_open(t) {
@@ -1361,7 +1413,12 @@ impl Kernel {
         if hr.kind() != ValKind::Const || self.head_class(hr.a) != HC_NAT_OP {
             return None;
         }
-        self.native_nat_ops.get(hr.a).copied()
+        let op = *self.native_nat_ops.get(hr.a)?;
+        if matches!(op, NatOp::ByteArraySize | NatOp::ByteArrayGetAsNat) {
+            None
+        } else {
+            Some(op)
+        }
     }
 
     #[inline(always)]
@@ -1369,7 +1426,11 @@ impl Kernel {
         let r = self.rec(v);
         match r.kind() {
             ValKind::Var => !r.has_let_val(),
-            ValKind::Sort | ValKind::Binder | ValKind::Str | ValKind::Unused => true,
+            ValKind::Sort
+            | ValKind::Binder
+            | ValKind::Str
+            | ValKind::ByteArray
+            | ValKind::Unused => true,
             ValKind::Const => self.head_class(r.a) == HC_INERT,
             ValKind::App => {
                 let hr = self.rec(r.a);
@@ -1788,7 +1849,54 @@ impl Kernel {
         }
     }
 
-    /// Reduce certified Nat operations and `Nat.zero` / `Nat.succ` constructor forms.
+    /// Dispatch certified Nat and ByteArray native operations (`ByteArray.size`, `ByteArray.getAsNat!`,
+    /// and binary `Nat` arithmetic/bitwise ops).
+    #[inline]
+    fn reduce_nat_op_app(&mut self, name: u32, v: ValId, nargs: u32) -> FResult<Option<ValId>> {
+        let Some(&op) = self.native_nat_ops.get(name) else {
+            return Ok(None);
+        };
+        match op {
+            NatOp::ByteArraySize => {
+                if nargs != 1 {
+                    return Ok(None);
+                }
+                let ba = self.whnf(self.store.app_arg(v, 0))?;
+                let br = self.rec(ba);
+                if br.kind() == ValKind::ByteArray {
+                    let len = self.byte_array_bytes(br).len() as u64;
+                    return Ok(Some(self.mk_nat(len)));
+                }
+                Ok(None)
+            }
+            NatOp::ByteArrayGetAsNat => {
+                if nargs != 2 {
+                    return Ok(None);
+                }
+                let ba = self.whnf(self.store.app_arg(v, 0))?;
+                let br = self.rec(ba);
+                if br.kind() != ValKind::ByteArray {
+                    return Ok(None);
+                }
+                let idx = self.whnf(self.store.app_arg(v, 1))?;
+                let ir = self.rec(idx);
+                if ir.kind() == ValKind::Nat {
+                    let i = ir.nat_u64() as usize;
+                    let bytes = self.byte_array_bytes(br);
+                    let b = if i < bytes.len() { bytes[i] as u64 } else { 0 };
+                    return Ok(Some(self.mk_nat(b)));
+                }
+                if ir.kind() == ValKind::BigNat {
+                    return Ok(Some(self.mk_nat(0)));
+                }
+                Ok(None)
+            }
+            _ if nargs == 2 => self.reduce_nat_binop(name, v),
+            _ => Ok(None),
+        }
+    }
+
+    /// Reduce certified Nat/ByteArray operations and `Nat.zero` / `Nat.succ` constructor forms.
     pub fn reduce_nat(&mut self, v: ValId) -> FResult<Option<ValId>> {
         let r = self.rec(v);
         match r.kind() {
@@ -1806,7 +1914,7 @@ impl Kernel {
                 }
                 match self.head_class(hr.a) {
                     HC_NAT_SUCC if r.d() == 1 => self.reduce_succ(v),
-                    HC_NAT_OP if r.d() == 2 => self.reduce_nat_binop(hr.a, v),
+                    HC_NAT_OP if r.d() == 1 || r.d() == 2 => self.reduce_nat_op_app(hr.a, v, r.d()),
                     _ => Ok(None),
                 }
             }
@@ -1975,6 +2083,7 @@ impl Kernel {
                     }
                     return Ok(Some(self.mk_bignat(BigNat::from_u64(x).pow(y))));
                 }
+                NatOp::ByteArraySize | NatOp::ByteArrayGetAsNat => return Ok(None),
             }
         }
         // Fast zero-copy mixed (BigNat, u64) and (u64, BigNat) paths!
@@ -2072,6 +2181,7 @@ impl Kernel {
                     }
                     return Ok(Some(self.mk_nat(a)));
                 }
+                NatOp::ByteArraySize | NatOp::ByteArrayGetAsNat => return Ok(None),
             }
         } else if ra.kind() == ValKind::Nat && rb.kind() == ValKind::BigNat {
             let x = ra.nat_u64();
@@ -2133,6 +2243,7 @@ impl Kernel {
                     }
                     return Ok(Some(self.mk_nat(a)));
                 }
+                NatOp::ByteArraySize | NatOp::ByteArrayGetAsNat => return Ok(None),
             }
         }
         // Zero-copy (BigNat, BigNat) path: borrow directly from `self.store.bignats`!
@@ -2198,6 +2309,7 @@ impl Kernel {
             NatOp::ShiftRight => Ok(Some(self.mk_nat(0))),
             NatOp::ShiftLeft => self.decline_nat_overflow(),
             NatOp::Pow => self.decline_nat_overflow(),
+            NatOp::ByteArraySize | NatOp::ByteArrayGetAsNat => Ok(None),
         }
     }
 
@@ -2237,5 +2349,30 @@ impl Kernel {
         }
         let oflist_c = self.mk_const(oflist, 0);
         self.apply1(oflist_c, xs)
+    }
+
+    /// Expand `ByteArray.data` projection (`Proj(ByteArray, 0, ByteArrayLit)`) into
+    /// `Array.mk.{0} UInt8 (List.cons.{0} UInt8 (UInt8.ofNat b0) ... (List.nil.{0} UInt8))`.
+    pub fn expand_byte_array_data(&mut self, r: crate::value::ValRec) -> FResult<ValId> {
+        let ops = match self.ensure_byte_array_data_ops() {
+            Ok(ops) => ops,
+            Err(v) => return Err(self.fail(v)),
+        };
+        let [uint8, nil, cons, array_mk, uint8_of_nat] = ops;
+        let u8_val = self.mk_const(uint8, 0);
+        let us = self.levels.intern_list(&[LEVEL_ZERO]);
+        let nil_c = self.mk_const(nil, us);
+        let mut xs = self.apply1(nil_c, u8_val)?;
+        let cons_c = self.mk_const(cons, us);
+        let push_u8 = self.apply1(cons_c, u8_val)?;
+        let to_u8 = self.mk_const(uint8_of_nat, 0);
+        let bytes: Vec<u8> = self.byte_array_bytes(r).to_vec();
+        for &b in bytes.iter().rev() {
+            let n = self.mk_nat(b as u64);
+            let u8_elem = self.apply1(to_u8, n)?;
+            xs = self.apply_slice(push_u8, &[u8_elem, xs])?;
+        }
+        let array_mk_c = self.mk_const(array_mk, us);
+        self.apply_slice(array_mk_c, &[u8_val, xs])
     }
 }
