@@ -39,6 +39,7 @@ impl Kernel {
         self.probe_fuel = -1;
         self.probe_exhausted = false;
         self.projection_retry = false;
+        self.stack_fallback = false;
         self.depth = 0;
         self.last_err = None;
         self.binder_keys.clear();

@@ -105,7 +105,9 @@ impl Kernel {
         k0: u64,
         h: u64,
     ) -> FResult<ValId> {
-        self.check_stack()?;
+        if unlikely(self.is_stack_at_limit()) {
+            return self.infer_miss_stack_low(id, n, env, sub, check, k0, h);
+        }
         if !check && (!n.is_level_dep() || sub == 0) {
             // Reuse checked type if already checked under identity substitution!
             let cs = self.infer_sub(n, 0, true);
@@ -148,6 +150,38 @@ impl Kernel {
             self.tables.inferred.put(k0, env, h, ty);
         }
         Ok(ty)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn infer_miss_stack_low(
+        &mut self,
+        id: u32,
+        n: Node,
+        env: EnvId,
+        sub: u32,
+        check: bool,
+        k0: u64,
+        h: u64,
+    ) -> FResult<ValId> {
+        if check
+            && !self.stack_fallback
+            && n.tag == TermTag::App
+            && self.is_infer_unary_const_chain_start(id)
+        {
+            let saved_limit = self.stack_limit;
+            self.stack_fallback = true;
+            self.stack_limit = saved_limit.saturating_sub(128 * 1024);
+            let res = self.infer_unary_const_chain(id, env, sub);
+            self.stack_limit = saved_limit;
+            self.stack_fallback = false;
+            let ty = res?;
+            self.tables.checked.put(k0, env, h, ty);
+            return Ok(ty);
+        }
+        self.stack_limit_hit()?;
+        unreachable!()
     }
 
     /// Infer an open App using 2-way `infer_agrees` ScopeWindow with bitmask agreement!
@@ -196,7 +230,9 @@ impl Kernel {
         key: u64,
         h: u64,
     ) -> FResult<ValId> {
-        self.check_stack()?;
+        if unlikely(self.is_stack_at_limit()) {
+            return self.infer_open_app_stack_low(id, env, sub, check, key, h);
+        }
         if unlikely(self.alpha_on && self.probe_fuel < 0) {
             let mode = if check { ALPHA_CHECK } else { ALPHA_INFER };
             if let Some((handle, known)) = self.alpha_lookup(id, env, s, mode)? {
@@ -221,6 +257,33 @@ impl Kernel {
         let ty = self.infer_spine(id, env, sub, check)?;
         self.tables.infer_agrees.put(key, h, pack_u64(env, ty));
         Ok(ty)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn infer_open_app_stack_low(
+        &mut self,
+        id: u32,
+        env: EnvId,
+        sub: u32,
+        check: bool,
+        key: u64,
+        h: u64,
+    ) -> FResult<ValId> {
+        if check && !self.stack_fallback && self.is_infer_unary_const_chain_start(id) {
+            let saved_limit = self.stack_limit;
+            self.stack_fallback = true;
+            self.stack_limit = saved_limit.saturating_sub(128 * 1024);
+            let res = self.infer_unary_const_chain(id, env, sub);
+            self.stack_limit = saved_limit;
+            self.stack_fallback = false;
+            let ty = res?;
+            self.tables.infer_agrees.put(key, h, pack_u64(env, ty));
+            return Ok(ty);
+        }
+        self.stack_limit_hit()?;
+        unreachable!()
     }
 
     fn infer_node(
@@ -730,6 +793,139 @@ impl Kernel {
         }
         self.expr_stack.truncate(base);
         Ok(t)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_infer_unary_const_chain_start(&self, id: u32) -> bool {
+        let n = self.node(id);
+        n.tag == TermTag::App
+            && self.node(n.a).tag == TermTag::Const
+            && self.node(n.b).tag == TermTag::App
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn infer_unary_const_chain(&mut self, id: u32, env: EnvId, sub: u32) -> FResult<ValId> {
+        let ebase = self.expr_stack.len();
+        let res = (|| -> FResult<ValId> {
+            let mut cur_id = id;
+            let mut cur_n = self.node(cur_id);
+            let mut cached_ty = VAL_NONE;
+            while cur_n.tag == TermTag::App && self.node(cur_n.a).tag == TermTag::Const {
+                if cur_id != id {
+                    let s = self.infer_sub(cur_n, sub, true);
+                    if cur_n.is_closed() {
+                        let k0 = pack_u64(cur_id, s);
+                        let h = mix_key96(k0, ENV_EMPTY);
+                        let known = self.tables.checked.get(k0, ENV_EMPTY, h);
+                        if known != VAL_NONE {
+                            cached_ty = known;
+                            break;
+                        }
+                    } else {
+                        let key = pack_u64(cur_id, s | (1u32 << 31));
+                        let h = mix_key(key);
+                        let last = self.tables.infer_agrees.get(key, h);
+                        if last != 0 {
+                            let prev = (last >> 32) as EnvId;
+                            let ok = prev == env
+                                || if cur_n.support_sat <= 64 {
+                                    self.agree(prev, env, self.fact_mask(cur_id))
+                                } else {
+                                    self.deep_agree(prev, env, cur_id)
+                                };
+                            if ok {
+                                cached_ty = last as ValId;
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.expr_stack.push(cur_id);
+                cur_id = cur_n.b;
+                cur_n = self.node(cur_id);
+            }
+            let mut arg_ty = if cached_ty != VAL_NONE {
+                cached_ty
+            } else {
+                let bottom_id = self.expr_stack.pop().unwrap();
+                let bn = self.node(bottom_id);
+                let bfn_id = bn.a;
+                let bfn_n = self.node(bfn_id);
+                let t = self.infer_with_node(bfn_id, bfn_n, env, sub, true)?;
+                let (p, r) = self.expect_pi_rec(t)?;
+                let body = self.node(r.a);
+                let x = self.spine_arg(bn.b, env, sub, true, r.b, body)?;
+                let ty = if !r.is_typed() && body.tag == TermTag::Bound {
+                    if body.a == 0 {
+                        x
+                    } else {
+                        self.env_get(r.c, body.a - 1)?
+                    }
+                } else {
+                    self.enter_binder(p, x)?
+                };
+                if bottom_id != id {
+                    let s = self.infer_sub(bn, sub, true);
+                    if bn.is_closed() {
+                        let k0 = pack_u64(bottom_id, s);
+                        let h = mix_key96(k0, ENV_EMPTY);
+                        self.tables.checked.put(k0, ENV_EMPTY, h, ty);
+                    } else {
+                        let key = pack_u64(bottom_id, s | (1u32 << 31));
+                        let h = mix_key(key);
+                        self.tables.infer_agrees.put(key, h, pack_u64(env, ty));
+                    }
+                }
+                ty
+            };
+            while self.expr_stack.len() > ebase {
+                let app_id = self.expr_stack.pop().unwrap();
+                let app_n = self.node(app_id);
+                let fn_id = app_n.a;
+                let fn_n = self.node(fn_id);
+                let arg_id = app_n.b;
+                self.tick()?;
+                let t = self.infer_with_node(fn_id, fn_n, env, sub, true)?;
+                let (p, r) = self.expect_pi_rec(t)?;
+                let body = self.node(r.a);
+                if unlikely(!self.def_eq(arg_ty, r.b)?) {
+                    return Err(self.reject("application argument type mismatch"));
+                }
+                let x = if body.reads_zero() {
+                    self.eval(arg_id, env, sub)?
+                } else {
+                    VAL_UNUSED
+                };
+                arg_ty = if !r.is_typed() && body.tag == TermTag::Bound {
+                    if body.a == 0 {
+                        x
+                    } else {
+                        self.env_get(r.c, body.a - 1)?
+                    }
+                } else {
+                    self.enter_binder(p, x)?
+                };
+                if app_id != id {
+                    let s = self.infer_sub(app_n, sub, true);
+                    if app_n.is_closed() {
+                        let k0 = pack_u64(app_id, s);
+                        let h = mix_key96(k0, ENV_EMPTY);
+                        self.tables.checked.put(k0, ENV_EMPTY, h, arg_ty);
+                    } else {
+                        let key = pack_u64(app_id, s | (1u32 << 31));
+                        let h = mix_key(key);
+                        self.tables.infer_agrees.put(key, h, pack_u64(env, arg_ty));
+                    }
+                }
+            }
+            Ok(arg_ty)
+        })();
+        if res.is_err() {
+            self.expr_stack.truncate(ebase);
+        }
+        res
     }
 
     /// Single fused probe into `tables.insts`: returns `Ok(None)` on first visit (marking the

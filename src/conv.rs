@@ -561,13 +561,16 @@ impl Kernel {
                 }
                 (Some(la), Some(lb)) => {
                     // Gruszka trick: delay expensive closed Nat op if the other side can unfold!
-                    if self.is_nat_op_app(a) && !self.is_nat_op_app(b) {
+                    if self.is_nat_op_app(a) && !self.is_nat_op_app(b) && !self.val_is_open(a) {
                         let u = self.unfold_step(b)?;
                         if u != VAL_NONE {
                             b = self.whnf_core(u)?;
                             continue;
                         }
-                    } else if self.is_nat_op_app(b) && !self.is_nat_op_app(a) {
+                    } else if self.is_nat_op_app(b)
+                        && !self.is_nat_op_app(a)
+                        && !self.val_is_open(b)
+                    {
                         let u = self.unfold_step(a)?;
                         if u != VAL_NONE {
                             a = self.whnf_core(u)?;
@@ -955,10 +958,28 @@ impl Kernel {
                     return Ok(true);
                 }
             }
-            (ValKind::App, ValKind::App)
-                if ra.d() == rb.d() && self.def_eq_heads(ra.a, rb.a)? && self.args_eq(a, b)? =>
-            {
-                return Ok(true);
+            (ValKind::App, ValKind::App) if ra.d() == rb.d() => {
+                if ra.d() == 1 && ra.a == rb.a {
+                    let arg_a = self.store.app_arg(a, 0);
+                    let arg_b = self.store.app_arg(b, 0);
+                    let r1 = self.rec(arg_a);
+                    let r2 = self.rec(arg_b);
+                    if crate::error::unlikely(
+                        r1.kind() == ValKind::App
+                            && r2.kind() == ValKind::App
+                            && r1.d() == 1
+                            && r2.d() == 1
+                            && r1.a == ra.a
+                            && r2.a == ra.a,
+                    ) {
+                        if let Some(eq) = self.def_eq_peel_unary_ctor(a, b, ra.a)? {
+                            return Ok(eq);
+                        }
+                    }
+                }
+                if self.def_eq_heads(ra.a, rb.a)? && self.args_eq(a, b)? {
+                    return Ok(true);
+                }
             }
             _ => {}
         }
@@ -973,6 +994,52 @@ impl Kernel {
                     || self.try_eta_struct_core(b, a)?
                     || self.is_def_eq_unit_like(a, b)?),
         )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn def_eq_peel_unary_ctor(
+        &mut self,
+        mut cur_a: ValId,
+        mut cur_b: ValId,
+        head_val: ValId,
+    ) -> FResult<Option<bool>> {
+        let hr = self.rec(head_val);
+        if hr.kind() != ValKind::Const {
+            return Ok(None);
+        }
+        let Some(cm) = self.constructors.get(hr.a) else {
+            return Ok(None);
+        };
+        if !cm.non_prop || cm.nparams + cm.nfields != 1 || self.structures.contains(cm.family) {
+            return Ok(None);
+        }
+        let mut peeled = 0u32;
+        loop {
+            let ra = self.rec(cur_a);
+            let rb = self.rec(cur_b);
+            if ra.kind() != ValKind::App
+                || rb.kind() != ValKind::App
+                || ra.d() != 1
+                || rb.d() != 1
+                || ra.a != head_val
+                || rb.a != head_val
+            {
+                break;
+            }
+            peeled += 1;
+            if (peeled & 15) == 0 {
+                self.tick()?;
+            }
+            let na = self.store.app_arg(cur_a, 0);
+            let nb = self.store.app_arg(cur_b, 0);
+            cur_a = self.force(na)?;
+            cur_b = self.force(nb)?;
+            if cur_a == cur_b || self.store.uf_find(cur_a) == self.store.uf_find(cur_b) {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(self.def_eq(cur_a, cur_b)?))
     }
 
     fn def_eq_heads(&mut self, ha: ValId, hb: ValId) -> FResult<bool> {

@@ -662,6 +662,7 @@ pub struct Kernel {
     pub last_err: Option<Verdict>,
     pub max_decl_fuel: i64,
     pub deadline: Option<std::time::Instant>,
+    pub stack_fallback: bool,
 }
 
 impl Deref for Kernel {
@@ -758,6 +759,7 @@ impl Kernel {
             last_err: None,
             max_decl_fuel: DECLARATION_FUEL,
             deadline: None,
+            stack_fallback: false,
         }
     }
 
@@ -855,6 +857,7 @@ impl Kernel {
             last_err: None,
             max_decl_fuel: DECLARATION_FUEL,
             deadline: None,
+            stack_fallback: false,
         };
         w.reserve_worker_tables(size_hint, true, nthreads);
         w
@@ -1605,10 +1608,31 @@ impl Kernel {
             let marker = 0u8;
             let sp = std::hint::black_box(&marker as *const u8 as usize);
             if unlikely(sp < limit) {
-                return Err(self.decline("stack limit exceeded"));
+                return self.stack_limit_hit();
             }
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn stack_limit_hit(&mut self) -> FResult<()> {
+        if self.probe_fuel >= 0 {
+            self.probe_exhausted = true;
+            return Err(ErrToken);
+        }
+        Err(self.decline("stack limit exceeded"))
+    }
+
+    #[inline(always)]
+    pub fn is_stack_at_limit(&self) -> bool {
+        let limit = self.stack_limit;
+        if limit != 0 {
+            let marker = 0u8;
+            let sp = std::hint::black_box(&marker as *const u8 as usize);
+            return unlikely(sp < limit);
+        }
+        false
     }
 
     pub fn set_max_steps(&mut self, steps: i64) {

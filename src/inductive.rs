@@ -698,6 +698,7 @@ impl Kernel {
                     nparams: np as u32,
                     nindices: ni as u32,
                     ctors: ctor_ids.clone(),
+                    all: vec![id],
                 },
             );
             for ci in &ctor_infos {
@@ -1411,6 +1412,7 @@ impl Kernel {
                         nparams: np as u32,
                         nindices: ni,
                         ctors: ctors.clone(),
+                        all: ids.clone(),
                     },
                 );
                 for (&cid, spec) in ctors.iter().zip(minors[i].iter()) {
@@ -1530,22 +1532,12 @@ impl Kernel {
         }
         // Nested container specialization
         let container_name = hr.a;
-        if forbid_proj_container
-            && self
-                .structures
-                .get(container_name)
-                .is_some_and(|st| st.has_projections)
-        {
-            return Err(Verdict::reject(
-                "impredicative nested inductive cannot nest through container with projections",
-            ));
-        }
-        let (c_np, c_ni, c_ctors) = {
+        let (c_np, c_ni, c_all) = {
             let fm = self
                 .families
                 .get(container_name)
                 .ok_or_else(|| Verdict::reject("unknown nested container"))?;
-            (fm.nparams as usize, fm.nindices as usize, fm.ctors.clone())
+            (fm.nparams as usize, fm.nindices as usize, fm.all.clone())
         };
         if args.len() != c_np + c_ni {
             return Err(Verdict::decline("partially applied nested container"));
@@ -1571,38 +1563,65 @@ impl Kernel {
                 return Err(Verdict::decline("open nested container parameter"));
             }
         }
-        let c_decl = *self
-            .decls
-            .get(container_name)
-            .ok_or_else(|| Verdict::reject("missing container declaration"))?;
-        let c_sub = self.levels.intern_sub(c_decl.params_id, hr.b);
-        let mut cur = crate::kfast!(self, self.eval(c_decl.ty, ENV_EMPTY, c_sub));
-        for &p in c_params {
-            let pi = crate::kfast!(self, self.expect_pi(cur));
-            cur = crate::kfast!(self, self.enter_binder(pi, p));
-        }
-        let (c_idx_vars, aux_res) = self.telescope(cur, c_ni, fresh)?;
-        for &iv in &c_idx_vars {
-            let iv_ty = self.rec(iv).b;
-            if self.mentions_any(iv_ty, ids)? {
+        // Lean adds an auxiliary type for every member of the container's mutual block in block order.
+        let mut target = None;
+        for &member_id in &c_all {
+            if forbid_proj_container
+                && self
+                    .structures
+                    .get(member_id)
+                    .is_some_and(|st| st.has_projections)
+            {
                 return Err(Verdict::reject(
-                    "nested auxiliary index type mentions inductive being declared",
+                    "impredicative nested inductive cannot nest through container with projections",
                 ));
             }
+            let (m_ni, m_ctors) = {
+                let fm = self
+                    .families
+                    .get(member_id)
+                    .ok_or_else(|| Verdict::reject("unknown nested container mutual member"))?;
+                (fm.nindices as usize, fm.ctors.clone())
+            };
+            let m_decl = *self
+                .decls
+                .get(member_id)
+                .ok_or_else(|| Verdict::reject("missing container declaration"))?;
+            let m_sub = self.levels.intern_sub(m_decl.params_id, hr.b);
+            let mut cur = crate::kfast!(self, self.eval(m_decl.ty, ENV_EMPTY, m_sub));
+            for &p in c_params {
+                let pi = crate::kfast!(self, self.expect_pi(cur));
+                cur = crate::kfast!(self, self.enter_binder(pi, p));
+            }
+            let (m_idx_vars, aux_res) = self.telescope(cur, m_ni, fresh)?;
+            for &iv in &m_idx_vars {
+                let iv_ty = self.rec(iv).b;
+                if self.mentions_any(iv_ty, ids)? {
+                    return Err(Verdict::reject(
+                        "nested auxiliary index type mentions inductive being declared",
+                    ));
+                }
+            }
+            let aux_res_w = crate::kfast!(self, self.whnf(aux_res));
+            if self.val_kind(aux_res_w) != ValKind::Sort
+                || !self.levels.ueq(self.rec(aux_res_w).a, base_sort)
+            {
+                return Err(Verdict::reject("nested container universe mismatch"));
+            }
+            let m_hd = self.mk_const(member_id, hr.b);
+            let m_key = crate::kfast!(self, self.apply_slice(m_hd, c_params));
+            if member_id == container_name {
+                target = Some(families.len());
+            }
+            families.push(m_key);
+            ctor_lists.push(m_ctors);
+            fam_indices.push(m_idx_vars);
         }
-        let aux_res_w = crate::kfast!(self, self.whnf(aux_res));
-        if self.val_kind(aux_res_w) != ValKind::Sort
-            || !self.levels.ueq(self.rec(aux_res_w).a, base_sort)
-        {
-            return Err(Verdict::reject("nested container universe mismatch"));
-        }
-        families.push(key);
-        ctor_lists.push(c_ctors);
-        fam_indices.push(c_idx_vars);
-        let target = families.len() - 1;
         if families.len() > ids.len() + naux {
             return Err(Verdict::reject("too few nested auxiliaries declared"));
         }
+        let target =
+            target.ok_or_else(|| Verdict::reject("nested container not in mutual block"))?;
         Ok((target, idx_args))
     }
 
@@ -1618,7 +1637,13 @@ impl Kernel {
         let hr = self.rec(hd);
         if hr.kind() == ValKind::Const {
             if let Some(pos) = ids.iter().position(|&id| id == hr.a) {
-                return self.uniform_occurrence(v, outer_families[pos]);
+                return self.uniform_occurrence(
+                    v,
+                    outer_families[pos],
+                    allowed,
+                    outer_families,
+                    ids,
+                );
             }
         }
         let r = self.rec(v);
@@ -1660,13 +1685,20 @@ impl Kernel {
         }
     }
 
-    fn uniform_occurrence(&mut self, v: ValId, family: ValId) -> KResult<bool> {
+    fn uniform_occurrence(
+        &mut self,
+        v: ValId,
+        family: ValId,
+        allowed: &[ValId],
+        outer_families: &[ValId],
+        ids: &[u32],
+    ) -> KResult<bool> {
         if crate::kfast!(self, self.rigid(v, family)) {
             return Ok(true);
         }
-        let (_, fparams) = self.spine_of(family);
-        let (_, vargs) = self.spine_of(v);
-        if vargs.len() < fparams.len() {
+        let (fhead, fparams) = self.spine_of(family);
+        let (vhead, vargs) = self.spine_of(v);
+        if !crate::kfast!(self, self.rigid(vhead, fhead)) || vargs.len() < fparams.len() {
             return Ok(false);
         }
         for (&a, &b) in vargs.iter().zip(fparams.iter()) {
@@ -1674,6 +1706,14 @@ impl Kernel {
                 return Err(Verdict::reject("nonuniform inductive parameter"));
             }
         }
-        Ok(false)
+        for &idx_arg in &vargs[fparams.len()..] {
+            if self.mentions_any(idx_arg, ids)? {
+                return Err(Verdict::reject("inductive occurs in nested index argument"));
+            }
+            if !self.container_param_ok(idx_arg, allowed, outer_families, ids)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }

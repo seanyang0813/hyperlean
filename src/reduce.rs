@@ -2061,7 +2061,7 @@ impl Kernel {
                         return Ok(Some(self.mk_nat(x << y)));
                     }
                     if bits > MAX_NAT_BITS {
-                        return self.decline_nat_overflow();
+                        return self.reject_nat_overflow();
                     }
                     return Ok(Some(self.mk_bignat(BigNat::from_u64(x).shl(y as usize))));
                 }
@@ -2074,7 +2074,7 @@ impl Kernel {
                     }
                     let bits = (64 - x.leading_zeros() as u64).saturating_mul(y);
                     if bits > MAX_NAT_BITS {
-                        return self.decline_nat_overflow();
+                        return self.reject_nat_overflow();
                     }
                     if y <= 63 {
                         if let Some(p) = x.checked_pow(y as u32) {
@@ -2145,7 +2145,7 @@ impl Kernel {
                         return Ok(Some(wa));
                     }
                     if BigNat::bit_len_limbs(limbs).saturating_add(y) > MAX_NAT_BITS {
-                        return self.decline_nat_overflow();
+                        return self.reject_nat_overflow();
                     }
                     let r = BigNat::shl_limbs(limbs, y as usize);
                     return Ok(Some(self.mk_bignat(r)));
@@ -2158,7 +2158,7 @@ impl Kernel {
                         return Ok(Some(wa));
                     }
                     if BigNat::bit_len_limbs(limbs).saturating_mul(y) > MAX_NAT_BITS {
-                        return self.decline_nat_overflow();
+                        return self.reject_nat_overflow();
                     }
                     let r = BigNat::pow_limbs(limbs, y);
                     return Ok(Some(self.mk_bignat(r)));
@@ -2217,13 +2217,13 @@ impl Kernel {
                     if x == 0 {
                         return Ok(Some(self.mk_nat(0)));
                     }
-                    return self.decline_nat_overflow();
+                    return self.reject_nat_overflow();
                 }
                 NatOp::Pow => {
                     if x <= 1 {
                         return Ok(Some(self.mk_nat(x)));
                     }
-                    return self.decline_nat_overflow();
+                    return self.reject_nat_overflow();
                 }
                 NatOp::Gcd => {
                     if x == 0 {
@@ -2307,19 +2307,19 @@ impl Kernel {
                 Ok(Some(self.mk_bignat(r)))
             }
             NatOp::ShiftRight => Ok(Some(self.mk_nat(0))),
-            NatOp::ShiftLeft => self.decline_nat_overflow(),
-            NatOp::Pow => self.decline_nat_overflow(),
+            NatOp::ShiftLeft => self.reject_nat_overflow(),
+            NatOp::Pow => self.reject_nat_overflow(),
             NatOp::ByteArraySize | NatOp::ByteArrayGetAsNat => Ok(None),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn decline_nat_overflow(&mut self) -> FResult<Option<ValId>> {
+    fn reject_nat_overflow(&mut self) -> FResult<Option<ValId>> {
         if self.probe_fuel >= 0 || self.deriving {
             Ok(None)
         } else {
-            Err(self.decline("Nat shift/exponent exceeds resource limit"))
+            Err(self.reject("Nat shift/exponent exceeds kernel size limit"))
         }
     }
 

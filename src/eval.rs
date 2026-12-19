@@ -1229,7 +1229,9 @@ impl Kernel {
         key: u64,
         h: u64,
     ) -> FResult<ValId> {
-        self.check_stack()?;
+        if unlikely(self.is_stack_at_limit()) {
+            return self.eval_open_app_stack_low(id, env, sub, key, h);
+        }
         if unlikely(self.alpha_on && self.probe_fuel < 0) {
             if let Some(v) = self.eval_open_alpha(id, env, sub)? {
                 self.tables.agrees.put(key, h, pack_u64(env, v));
@@ -1242,6 +1244,31 @@ impl Kernel {
         Ok(v)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn eval_open_app_stack_low(
+        &mut self,
+        id: u32,
+        env: EnvId,
+        sub: u32,
+        key: u64,
+        h: u64,
+    ) -> FResult<ValId> {
+        if !self.stack_fallback && self.is_unary_const_chain_start(id) {
+            let saved_limit = self.stack_limit;
+            self.stack_fallback = true;
+            self.stack_limit = saved_limit.saturating_sub(128 * 1024);
+            let res = self.eval_unary_const_chain(id, env, sub);
+            self.stack_limit = saved_limit;
+            self.stack_fallback = false;
+            let v = res?;
+            self.tables.agrees.put(key, h, pack_u64(env, v));
+            return Ok(v);
+        }
+        self.stack_limit_hit()?;
+        unreachable!()
+    }
+
     #[inline(never)]
     fn eval_miss(
         &mut self,
@@ -1252,7 +1279,9 @@ impl Kernel {
         k0: u64,
         h: u64,
     ) -> FResult<ValId> {
-        self.check_stack()?;
+        if unlikely(self.is_stack_at_limit()) {
+            return self.eval_miss_stack_low(id, n, env, sub, k0, h);
+        }
         if !n.is_closed() && n.tag == TermTag::Lam {
             if unlikely(self.alpha_on && self.probe_fuel < 0) {
                 if let Some(v) = self.eval_lambda_alpha(id, n, env, sub)? {
@@ -1264,6 +1293,32 @@ impl Kernel {
         let v = self.eval_node(id, n, env, sub)?;
         self.tables.evals.put(k0, env, h, v);
         Ok(v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eval_miss_stack_low(
+        &mut self,
+        id: u32,
+        n: Node,
+        env: EnvId,
+        sub: u32,
+        k0: u64,
+        h: u64,
+    ) -> FResult<ValId> {
+        if !self.stack_fallback && n.tag == TermTag::App && self.is_unary_const_chain_start(id) {
+            let saved_limit = self.stack_limit;
+            self.stack_fallback = true;
+            self.stack_limit = saved_limit.saturating_sub(128 * 1024);
+            let res = self.eval_unary_const_chain(id, env, sub);
+            self.stack_limit = saved_limit;
+            self.stack_fallback = false;
+            let v = res?;
+            self.tables.evals.put(k0, env, h, v);
+            return Ok(v);
+        }
+        self.stack_limit_hit()?;
+        unreachable!()
     }
 
     fn eval_lambda_trimmed(
@@ -1623,6 +1678,101 @@ impl Kernel {
             }
         };
         self.val_stack.truncate(vbase);
+        res
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_unary_const_chain_start(&self, id: u32) -> bool {
+        let n = self.node(id);
+        n.tag == TermTag::App
+            && n.short_spine_len() == 1
+            && n.c == 0
+            && self.node(n.a).tag == TermTag::Const
+            && self.node(n.b).tag == TermTag::App
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eval_unary_const_chain(&mut self, id: u32, env: EnvId, sub: u32) -> FResult<ValId> {
+        let ebase = self.expr_stack.len();
+        let res = (|| -> FResult<ValId> {
+            let mut cur_id = id;
+            let mut cur_n = self.node(cur_id);
+            let mut cached_val = VAL_NONE;
+            while cur_n.tag == TermTag::App
+                && cur_n.short_spine_len() == 1
+                && cur_n.c == 0
+                && self.node(cur_n.a).tag == TermTag::Const
+            {
+                if cur_id != id {
+                    let s = if cur_n.is_level_dep() { sub } else { 0 };
+                    if cur_n.is_closed() {
+                        let k0 = pack_u64(cur_id, s);
+                        let h = mix_key96(k0, ENV_EMPTY);
+                        let known = self.tables.evals.get(k0, ENV_EMPTY, h);
+                        if known != VAL_NONE {
+                            cached_val = known;
+                            break;
+                        }
+                    } else {
+                        let key = pack_u64(cur_id, s);
+                        let h = mix_key(key);
+                        let last = self.tables.agrees.get(key, h);
+                        if last != 0 {
+                            let prev = (last >> 32) as EnvId;
+                            let ok = prev == env
+                                || if cur_n.support_sat <= 64 {
+                                    self.agree(prev, env, self.fact_mask(cur_id))
+                                } else {
+                                    self.deep_agree(prev, env, cur_id)
+                                };
+                            if ok {
+                                let v = last as ValId;
+                                if prev != env {
+                                    self.tables.agrees.put(key, h, pack_u64(env, v));
+                                }
+                                cached_val = v;
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.expr_stack.push(cur_id);
+                cur_id = cur_n.b;
+                cur_n = self.node(cur_id);
+            }
+            let mut val = if cached_val != VAL_NONE {
+                cached_val
+            } else {
+                self.eval_with_node(cur_id, cur_n, env, sub)?
+            };
+            let known_closed = !self.env_is_open(env);
+            while self.expr_stack.len() > ebase {
+                let app_id = self.expr_stack.pop().unwrap();
+                let app_n = self.node(app_id);
+                let fn_n = self.node(app_n.a);
+                self.tick()?;
+                let head = self.eval_const_head(app_n.a, fn_n, sub)?;
+                val = self.mk_app1(head, val, known_closed)?;
+                if app_id != id {
+                    let s = if app_n.is_level_dep() { sub } else { 0 };
+                    if app_n.is_closed() {
+                        let k0 = pack_u64(app_id, s);
+                        let h = mix_key96(k0, ENV_EMPTY);
+                        self.tables.evals.put(k0, ENV_EMPTY, h, val);
+                    } else {
+                        let key = pack_u64(app_id, s);
+                        let h = mix_key(key);
+                        self.tables.agrees.put(key, h, pack_u64(env, val));
+                    }
+                }
+            }
+            Ok(val)
+        })();
+        if res.is_err() {
+            self.expr_stack.truncate(ebase);
+        }
         res
     }
 

@@ -184,6 +184,7 @@ pub struct FamilyMeta {
     pub nparams: u32,
     pub nindices: u32,
     pub ctors: Vec<u32>,
+    pub all: Vec<u32>,
 }
 
 /// Direct flat-array lookup table indexed by dense NameId (`u32`).
