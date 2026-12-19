@@ -323,6 +323,7 @@ impl Kernel {
         }
         let term_level = self.rec(terminal).a;
         self.shared_mut().decls.insert(id, decl);
+        self.classify_and_set_sort_class(id, decl.ty);
 
         // Constructors
         let ctors_json = d.req("ctors")?.as_arr()?;
@@ -418,6 +419,7 @@ impl Kernel {
         }
         for ci in &ctor_infos {
             self.shared_mut().decls.insert(ci.cid, ci.decl);
+            self.classify_and_set_sort_class(ci.cid, ci.decl.ty);
         }
 
         // Recursor validation
@@ -512,6 +514,7 @@ impl Kernel {
             return Err(Verdict::reject("incorrect recursor return type"));
         }
         self.shared_mut().decls.insert(rid, rd);
+        self.classify_and_set_sort_class(rid, rd.ty);
 
         // Computation rules
         let rus = self.param_levels(&rps);
@@ -821,6 +824,7 @@ impl Kernel {
 
         for &(fid, fd) in &outer_decls {
             self.shared_mut().decls.insert(fid, fd);
+            self.classify_and_set_sort_class(fid, fd.ty);
         }
 
         // Validate constructor metadata
@@ -969,6 +973,7 @@ impl Kernel {
         }
         for (&cid, &(cd, _)) in &ctor_meta_map {
             self.shared_mut().decls.insert(cid, cd);
+            self.classify_and_set_sort_class(cid, cd.ty);
         }
 
         // Recursor names & validation
@@ -1090,6 +1095,7 @@ impl Kernel {
                 return Err(Verdict::reject("incorrect nested recursor result"));
             }
             self.shared_mut().decls.insert(rid, rd);
+            self.classify_and_set_sort_class(rid, rd.ty);
             rec_decls.push((rid, rd, rps));
         }
 

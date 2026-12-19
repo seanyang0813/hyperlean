@@ -53,9 +53,8 @@ pub struct NamePool {
     pub lengths: Vec<u32>,
     pub bytes: Vec<u8>,
     pub big_nums: Vec<BigNat>,
-    /// Open-addressing hash table storing `(hash32, name_id)` where `name_id == 0` means empty.
-    table_id: Vec<u32>,
-    table_hash: Vec<u32>,
+    /// Packed 8-byte open-addressing hash table (`SpineSlot { tag: h32, val: name_id }`).
+    slots: Vec<crate::tables::SpineSlot>,
     count: usize,
 }
 
@@ -68,8 +67,7 @@ impl NamePool {
             lengths: Vec::with_capacity(4096),
             bytes: Vec::with_capacity(65536),
             big_nums: Vec::new(),
-            table_id: vec![0; cap],
-            table_hash: vec![0; cap],
+            slots: crate::tables::alloc_zeroed_vec(cap),
             count: 0,
         };
         // ID 0 = anonymous
@@ -91,9 +89,8 @@ impl NamePool {
             let cap = (n_hint.saturating_mul(2))
                 .next_power_of_two()
                 .clamp(1 << 14, 1 << 22);
-            if cap > self.table_id.len() {
-                self.table_id = vec![0; cap];
-                self.table_hash = vec![0; cap];
+            if cap > self.slots.len() {
+                self.slots = crate::tables::alloc_zeroed_vec(cap);
             }
         }
     }
@@ -118,14 +115,15 @@ impl NamePool {
 
     pub fn intern_str(&mut self, parent: u32, s: &[u8]) -> u32 {
         let h64 = hash_bytes((parent as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ 1, s);
-        let h32 = (h64 >> 32) as u32;
-        if (self.count + 1) * 2 >= self.table_id.len() {
+        let tag = h64 as u32;
+        if (self.count + 1) * 2 >= self.slots.len() {
             self.grow();
         }
-        let mask = self.table_id.len() - 1;
-        let mut idx = (h64 as usize) & mask;
+        let mask = self.slots.len() - 1;
+        let mut idx = (tag as usize) & mask;
         loop {
-            let id = unsafe { *self.table_id.get_unchecked(idx) };
+            let slot = unsafe { *self.slots.get_unchecked(idx) };
+            let id = slot.val;
             if id == 0 {
                 let new_id = self.parents.len() as u32;
                 let off = self.bytes.len() as u64;
@@ -134,13 +132,13 @@ impl NamePool {
                 self.labels.push(off);
                 self.lengths.push(s.len() as u32);
                 unsafe {
-                    *self.table_id.get_unchecked_mut(idx) = new_id;
-                    *self.table_hash.get_unchecked_mut(idx) = h32;
+                    *self.slots.get_unchecked_mut(idx) =
+                        crate::tables::SpineSlot { tag, val: new_id };
                 }
                 self.count += 1;
                 return new_id;
             }
-            if unsafe { *self.table_hash.get_unchecked(idx) } == h32
+            if slot.tag == tag
                 && unsafe { *self.parents.get_unchecked(id as usize) } == parent
                 && unsafe { *self.lengths.get_unchecked(id as usize) } == s.len() as u32
             {
@@ -155,15 +153,16 @@ impl NamePool {
 
     pub fn lookup_str(&self, parent: u32, s: &[u8]) -> Option<u32> {
         let h64 = hash_bytes((parent as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ 1, s);
-        let h32 = (h64 >> 32) as u32;
-        let mask = self.table_id.len() - 1;
-        let mut idx = (h64 as usize) & mask;
+        let tag = h64 as u32;
+        let mask = self.slots.len() - 1;
+        let mut idx = (tag as usize) & mask;
         loop {
-            let id = unsafe { *self.table_id.get_unchecked(idx) };
+            let slot = unsafe { *self.slots.get_unchecked(idx) };
+            let id = slot.val;
             if id == 0 {
                 return None;
             }
-            if unsafe { *self.table_hash.get_unchecked(idx) } == h32
+            if slot.tag == tag
                 && unsafe { *self.parents.get_unchecked(id as usize) } == parent
                 && unsafe { *self.lengths.get_unchecked(id as usize) } == s.len() as u32
             {
@@ -186,27 +185,28 @@ impl NamePool {
 
     pub fn intern_num(&mut self, parent: u32, n: u64) -> u32 {
         let h64 = mix64(((parent as u64) << 32) ^ n ^ 0x243f6a8885a308d3);
-        let h32 = (h64 >> 32) as u32;
-        if (self.count + 1) * 2 >= self.table_id.len() {
+        let tag = h64 as u32;
+        if (self.count + 1) * 2 >= self.slots.len() {
             self.grow();
         }
-        let mask = self.table_id.len() - 1;
-        let mut idx = (h64 as usize) & mask;
+        let mask = self.slots.len() - 1;
+        let mut idx = (tag as usize) & mask;
         loop {
-            let id = unsafe { *self.table_id.get_unchecked(idx) };
+            let slot = unsafe { *self.slots.get_unchecked(idx) };
+            let id = slot.val;
             if id == 0 {
                 let new_id = self.parents.len() as u32;
                 self.parents.push(parent);
                 self.labels.push(n);
                 self.lengths.push(KIND_NUM);
                 unsafe {
-                    *self.table_id.get_unchecked_mut(idx) = new_id;
-                    *self.table_hash.get_unchecked_mut(idx) = h32;
+                    *self.slots.get_unchecked_mut(idx) =
+                        crate::tables::SpineSlot { tag, val: new_id };
                 }
                 self.count += 1;
                 return new_id;
             }
-            if unsafe { *self.table_hash.get_unchecked(idx) } == h32
+            if slot.tag == tag
                 && unsafe { *self.parents.get_unchecked(id as usize) } == parent
                 && unsafe { *self.lengths.get_unchecked(id as usize) } == KIND_NUM
                 && unsafe { *self.labels.get_unchecked(id as usize) } == n
@@ -222,14 +222,15 @@ impl NamePool {
             return self.intern_num(parent, small);
         }
         let h64 = mix64((parent as u64) ^ n.content_hash() ^ 0x13198a2e03707344);
-        let h32 = (h64 >> 32) as u32;
-        if (self.count + 1) * 2 >= self.table_id.len() {
+        let tag = h64 as u32;
+        if (self.count + 1) * 2 >= self.slots.len() {
             self.grow();
         }
-        let mask = self.table_id.len() - 1;
-        let mut idx = (h64 as usize) & mask;
+        let mask = self.slots.len() - 1;
+        let mut idx = (tag as usize) & mask;
         loop {
-            let id = unsafe { *self.table_id.get_unchecked(idx) };
+            let slot = unsafe { *self.slots.get_unchecked(idx) };
+            let id = slot.val;
             if id == 0 {
                 let bidx = self.big_nums.len() as u64;
                 self.big_nums.push(n);
@@ -238,13 +239,13 @@ impl NamePool {
                 self.labels.push(bidx);
                 self.lengths.push(KIND_BIGNUM);
                 unsafe {
-                    *self.table_id.get_unchecked_mut(idx) = new_id;
-                    *self.table_hash.get_unchecked_mut(idx) = h32;
+                    *self.slots.get_unchecked_mut(idx) =
+                        crate::tables::SpineSlot { tag, val: new_id };
                 }
                 self.count += 1;
                 return new_id;
             }
-            if unsafe { *self.table_hash.get_unchecked(idx) } == h32
+            if slot.tag == tag
                 && unsafe { *self.parents.get_unchecked(id as usize) } == parent
                 && unsafe { *self.lengths.get_unchecked(id as usize) } == KIND_BIGNUM
             {
@@ -260,40 +261,22 @@ impl NamePool {
     #[cold]
     #[inline(never)]
     fn grow(&mut self) {
-        let new_cap = self.table_id.len() * 2;
+        let new_cap = self.slots.len() * 2;
         let mask = new_cap - 1;
-        let mut new_id = vec![0u32; new_cap];
-        let mut new_hash = vec![0u32; new_cap];
-        for i in 0..self.table_id.len() {
-            let id = self.table_id[i];
-            if id == 0 {
+        let mut next: Vec<crate::tables::SpineSlot> = crate::tables::alloc_zeroed_vec(new_cap);
+        for &slot in &self.slots {
+            if slot.val == 0 {
                 continue;
             }
-            let parent = self.parents[id as usize];
-            let len = self.lengths[id as usize];
-            let lab = self.labels[id as usize];
-            let h64 = if len == KIND_NUM {
-                mix64(((parent as u64) << 32) ^ lab ^ 0x243f6a8885a308d3)
-            } else if len == KIND_BIGNUM {
-                mix64(
-                    (parent as u64)
-                        ^ self.big_nums[lab as usize].content_hash()
-                        ^ 0x13198a2e03707344,
-                )
-            } else {
-                let s = &self.bytes[lab as usize..lab as usize + len as usize];
-                hash_bytes((parent as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ 1, s)
-            };
-            let h32 = (h64 >> 32) as u32;
-            let mut idx = (h64 as usize) & mask;
-            while new_id[idx] != 0 {
+            let mut idx = (slot.tag as usize) & mask;
+            while unsafe { next.get_unchecked(idx).val } != 0 {
                 idx = (idx + 1) & mask;
             }
-            new_id[idx] = id;
-            new_hash[idx] = h32;
+            unsafe {
+                *next.get_unchecked_mut(idx) = slot;
+            }
         }
-        self.table_id = new_id;
-        self.table_hash = new_hash;
+        self.slots = next;
     }
 
     pub fn format_name(&self, mut id: u32) -> String {

@@ -38,7 +38,7 @@ impl From<DeclKind> for VerifiedKind {
 /// `ReloadDiff` or when switching/rolling back snapshots.
 #[derive(Clone, Debug, Default)]
 pub struct VerifiedEnvDelta {
-    pub decls: Vec<(NameId, Declaration, u8)>,
+    pub decls: Vec<(NameId, Declaration, u8, u8)>,
     pub recursors: Vec<(NameId, RecInfo)>,
     pub structures: Vec<(NameId, StructInfo)>,
     pub constructors: Vec<(NameId, CtorMeta)>,
@@ -86,7 +86,9 @@ impl VerifiedEnvDelta {
         let mut delta = Self::default();
         for &nid in names {
             if let Some(&d) = k.decls.get(nid) {
-                delta.decls.push((nid, d, k.head_class(nid)));
+                delta
+                    .decls
+                    .push((nid, d, k.head_class(nid), k.sort_class(nid)));
             }
             if let Some(r) = k.recursors.get(nid) {
                 delta.recursors.push((nid, r.clone()));
@@ -130,10 +132,13 @@ impl VerifiedEnvDelta {
 
     /// Re-install this verified declaration's kernel metadata into `k.shared` at sequence `seq`.
     pub fn apply(&self, k: &mut Kernel, seq: u32) {
-        for &(nid, mut d, hc) in &self.decls {
+        for &(nid, mut d, hc, sc) in &self.decls {
             d.seq = seq;
             k.shared_mut().decls.insert(nid, d);
             k.set_head_class(nid, hc);
+            if sc != crate::env::SC_UNKNOWN {
+                k.set_sort_class(nid, sc);
+            }
         }
         let sh = k.shared_mut();
         for (nid, r) in &self.recursors {
@@ -193,6 +198,7 @@ pub struct VerifiedDeclEntry {
     pub seq: u32,
     pub all_names: Vec<NameId>,
     pub item_sigs: Vec<(NameId, Hash256)>,
+    pub direct_deps: Vec<NameId>,
     pub env_delta: VerifiedEnvDelta,
 }
 

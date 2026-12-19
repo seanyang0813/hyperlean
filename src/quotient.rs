@@ -218,6 +218,7 @@ impl Kernel {
                 _ => {}
             }
         }
+        self.classify_and_set_sort_class(id, ty_node);
         if matches!(kind, "lift" | "ind") {
             self.set_head_class(id, crate::env::HC_REC);
         }

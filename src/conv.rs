@@ -82,23 +82,45 @@ impl Kernel {
         Ok(r)
     }
 
-    fn cached_unary(&mut self, t: ValId, s: ValId) -> bool {
+    #[inline]
+    fn args_uf_congruent(&mut self, a: ValId, b: ValId) -> bool {
+        let ra = self.rec(a);
+        let rb = self.rec(b);
+        if ra.kind() != ValKind::App || rb.kind() != ValKind::App || ra.d() != rb.d() {
+            return false;
+        }
+        let n = ra.d() as usize;
+        let sa = ra.b as usize;
+        let sb = rb.b as usize;
+        for i in (0..n).rev() {
+            let x = unsafe { *self.store.args.get_unchecked(sa + i) };
+            let y = unsafe { *self.store.args.get_unchecked(sb + i) };
+            if x != y && self.store.uf_find(x) != self.store.uf_find(y) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn cached_whnf_congruent(&mut self, t: ValId, s: ValId) -> bool {
         let a = self.store.get_whnf(t);
         let b = self.store.get_whnf(s);
         if a == VAL_NONE || b == VAL_NONE {
             return false;
         }
+        if a == b || self.store.uf_find(a) == self.store.uf_find(b) {
+            return true;
+        }
         let ra = self.rec(a);
         let rb = self.rec(b);
-        if ra.kind() != ValKind::App || rb.kind() != ValKind::App || ra.d() != 1 || rb.d() != 1 {
+        if ra.kind() != ValKind::App
+            || rb.kind() != ValKind::App
+            || ra.d() != rb.d()
+            || ra.a != rb.a
+        {
             return false;
         }
-        if ra.a != rb.a {
-            return false;
-        }
-        let x = self.store.app_arg(a, 0);
-        let y = self.store.app_arg(b, 0);
-        x == y || self.store.uf_find(x) == self.store.uf_find(y)
+        self.args_uf_congruent(a, b)
     }
 
     fn same_conv(&mut self, a: ValId, b: ValId) -> bool {
@@ -325,6 +347,12 @@ impl Kernel {
             ValKind::Var => self.val_kind(r.b) == ValKind::Sort,
             ValKind::Binder => r.is_pi(),
             ValKind::Const => {
+                if !self.has_forward_const {
+                    let sc = self.sort_class(r.a);
+                    if sc != crate::env::SC_UNKNOWN {
+                        return true;
+                    }
+                }
                 if let Some(cm) = self.constructors.get(r.a) {
                     if cm.non_prop && cm.nparams + cm.nfields == 0 {
                         return true;
@@ -336,6 +364,12 @@ impl Kernel {
                 let hr = self.rec(r.a);
                 if hr.kind() != ValKind::Const {
                     return false;
+                }
+                if !self.has_forward_const {
+                    let sc = self.sort_class(hr.a);
+                    if sc != crate::env::SC_UNKNOWN && r.d() <= (sc & 0x3F) as u32 {
+                        return true;
+                    }
                 }
                 if let Some(cm) = self.constructors.get(hr.a) {
                     if cm.non_prop && r.d() == cm.nparams + cm.nfields {
@@ -354,14 +388,13 @@ impl Kernel {
         };
         let key = pack_u64(name, count);
         let h = mix_key(key);
-        if self.typeformers.get(key, h) != 0 {
-            return true;
+        let cached = self.typeformers.get(key, h);
+        if cached != 0 {
+            return cached == 1;
         }
-        if !self.declares_non_proof(d, count) {
-            return false;
-        }
-        self.typeformers.put(key, h, 1);
-        true
+        let res = self.declares_non_proof(d, count);
+        self.typeformers.put(key, h, if res { 1 } else { 2 });
+        res
     }
 
     fn declares_non_proof(&self, d: Declaration, count: u32) -> bool {
@@ -688,10 +721,13 @@ impl Kernel {
             }
             return Ok(false);
         }
+        if self.args_uf_congruent(a, b) {
+            return Ok(true);
+        }
         if self.probe_fuel >= 0 {
             return self.args_eq(a, b);
         }
-        if self.cached_unary(a, b) {
+        if self.cached_whnf_congruent(a, b) {
             return Ok(true);
         }
         let budget = if height > HINT_OPAQUE && height < HINT_ABBREV {
@@ -721,7 +757,9 @@ impl Kernel {
         let saved_estack = self.expr_stack.len();
         let saved_sstack = self.succ_stack.len();
         let saved_nstack = self.nat_stack.len();
+        let saved_naliases = self.nat_aliases.len();
         let saved_pstack = self.proj_stack.len();
+        let saved_paliases = self.proj_aliases.len();
         self.fuel = budget;
         self.probe_fuel = outer_fuel;
         self.probe_exhausted = false;
@@ -740,7 +778,9 @@ impl Kernel {
                 self.expr_stack.truncate(saved_estack);
                 self.succ_stack.truncate(saved_sstack);
                 self.nat_stack.truncate(saved_nstack);
+                self.nat_aliases.truncate(saved_naliases);
                 self.proj_stack.truncate(saved_pstack);
+                self.proj_aliases.truncate(saved_paliases);
                 Ok(-1)
             }
             Err(e) => Err(e),

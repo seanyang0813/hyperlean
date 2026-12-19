@@ -7,8 +7,8 @@
 use crate::ast::Declaration;
 use crate::bignat::BigNat;
 use crate::env::{
-    pack_u64, Kernel, NatOp, NatOpFrame, HC_DEF, HC_INERT, HC_NAT_OP, HC_NAT_SUCC, HC_NAT_ZERO,
-    HC_REC, PROBE_BUDGET,
+    pack_u64, Kernel, NatOp, NatOpFrame, ProjFrame, HC_DEF, HC_INERT, HC_NAT_OP, HC_NAT_SUCC,
+    HC_NAT_ZERO, HC_REC, PROBE_BUDGET,
 };
 use crate::error::FResult;
 use crate::level::LEVEL_ZERO;
@@ -141,7 +141,8 @@ impl Kernel {
         Ok(res)
     }
 
-    /// Iteratively reduce arbitrarily deep `Proj` chains (`((...(x.0).0)...).0`) in O(1) C-stack.
+    /// Iteratively reduce arbitrarily deep `Proj` chains (`((...(x.0).0)...).0`) in O(1) C-stack
+    /// while preserving full WHNF alias memoization across paused `whnf_loop` hops.
     #[inline(never)]
     fn proj_core(&mut self, v: ValId) -> FResult<ValId> {
         if !self.nomemo {
@@ -151,6 +152,8 @@ impl Kernel {
             }
         }
         let pbase = self.proj_stack.len();
+        let pabase = self.proj_aliases.len();
+        let mut pending_alias_start: Option<usize> = None;
         let mut cur = v;
         loop {
             loop {
@@ -167,12 +170,20 @@ impl Kernel {
                 }
                 if let Err(e) = self.tick() {
                     self.proj_stack.truncate(pbase);
+                    self.proj_aliases.truncate(pabase);
                     return Err(e);
                 }
-                self.proj_stack.push(cur);
+                let astart = pending_alias_start
+                    .take()
+                    .unwrap_or(self.proj_aliases.len()) as u32;
+                self.proj_stack.push(ProjFrame {
+                    proj: cur,
+                    alias_start: astart,
+                });
                 cur = r.b;
             }
             if self.proj_stack.len() == pbase {
+                self.proj_aliases.truncate(pabase);
                 return Ok(cur);
             }
             let vbase = self.val_stack.len();
@@ -181,6 +192,7 @@ impl Kernel {
                 Err(e) => {
                     self.val_stack.truncate(vbase);
                     self.proj_stack.truncate(pbase);
+                    self.proj_aliases.truncate(pabase);
                     return Err(e);
                 }
             };
@@ -190,14 +202,14 @@ impl Kernel {
                 } else {
                     self.store.get_core(w)
                 };
-                if kc == VAL_NONE {
+                if kc == VAL_NONE || kc != w {
+                    if !self.nomemo {
+                        pending_alias_start.get_or_insert(self.proj_aliases.len());
+                        self.proj_aliases
+                            .extend_from_slice(&self.val_stack[vbase..]);
+                    }
                     self.val_stack.truncate(vbase);
-                    cur = w;
-                    continue;
-                }
-                if kc != w {
-                    self.val_stack.truncate(vbase);
-                    cur = kc;
+                    cur = if kc == VAL_NONE { w } else { kc };
                     continue;
                 }
             }
@@ -209,6 +221,18 @@ impl Kernel {
                         self.store.uf_union_into(x, w);
                     }
                 }
+                if let Some(pstart) = pending_alias_start.take() {
+                    for i in pstart..self.proj_aliases.len() {
+                        let x = unsafe { *self.proj_aliases.get_unchecked(i) };
+                        self.store.set_whnf(x, w);
+                        if x != w {
+                            self.store.uf_union_into(x, w);
+                        }
+                    }
+                    self.proj_aliases.truncate(pstart);
+                }
+            } else {
+                pending_alias_start = None;
             }
             self.val_stack.truncate(vbase);
 
@@ -220,6 +244,7 @@ impl Kernel {
                         Ok(e) => e,
                         Err(e) => {
                             self.proj_stack.truncate(pbase);
+                            self.proj_aliases.truncate(pabase);
                             return Err(e);
                         }
                     };
@@ -227,14 +252,17 @@ impl Kernel {
                         Ok(sw) => sw,
                         Err(e) => {
                             self.proj_stack.truncate(pbase);
+                            self.proj_aliases.truncate(pabase);
                             return Err(e);
                         }
                     };
                 }
-                let p = self.proj_stack.pop().unwrap();
+                let frame = self.proj_stack.pop().unwrap();
+                let p = frame.proj;
                 let pr = self.rec(p);
                 if let Some(field) = self.ctor_field(pr.a, pr.d(), s) {
                     if self.proj_stack.len() == pbase {
+                        self.proj_aliases.truncate(pabase);
                         let res = self.whnf_core(field)?;
                         if !self.nomemo {
                             self.store.set_core(p, res);
@@ -245,6 +273,8 @@ impl Kernel {
                         return Ok(res);
                     }
                     if !self.nomemo {
+                        self.proj_aliases.push(p);
+                        pending_alias_start = Some(frame.alias_start as usize);
                         self.store.uf_union_into(p, field);
                     }
                     resume_cur = field;
@@ -253,6 +283,15 @@ impl Kernel {
                     if !self.nomemo {
                         self.store.set_core(p, p);
                         self.store.set_whnf(p, p);
+                        let astart = frame.alias_start as usize;
+                        for i in astart..self.proj_aliases.len() {
+                            let x = unsafe { *self.proj_aliases.get_unchecked(i) };
+                            self.store.set_whnf(x, p);
+                            if x != p {
+                                self.store.uf_union_into(x, p);
+                            }
+                        }
+                        self.proj_aliases.truncate(astart);
                     }
                     s = p;
                 }
@@ -260,6 +299,7 @@ impl Kernel {
             if resume_cur != VAL_NONE {
                 cur = resume_cur;
             } else {
+                self.proj_aliases.truncate(pabase);
                 return Ok(s);
             }
         }
@@ -640,7 +680,9 @@ impl Kernel {
         let saved_estack = self.expr_stack.len();
         let saved_sstack = self.succ_stack.len();
         let saved_nstack = self.nat_stack.len();
+        let saved_naliases = self.nat_aliases.len();
         let saved_pstack = self.proj_stack.len();
+        let saved_paliases = self.proj_aliases.len();
         self.fuel = budget;
         self.probe_fuel = if saved_probe >= 0 {
             saved_probe
@@ -662,7 +704,9 @@ impl Kernel {
                 self.expr_stack.truncate(saved_estack);
                 self.succ_stack.truncate(saved_sstack);
                 self.nat_stack.truncate(saved_nstack);
+                self.nat_aliases.truncate(saved_naliases);
                 self.proj_stack.truncate(saved_pstack);
+                self.proj_aliases.truncate(saved_paliases);
                 Ok(VAL_NONE)
             }
             Err(e) => Err(e),
@@ -1320,8 +1364,28 @@ impl Kernel {
         self.native_nat_ops.get(hr.a).copied()
     }
 
+    #[inline(always)]
+    fn is_definitely_non_nat_whnf(&self, v: ValId) -> bool {
+        let r = self.rec(v);
+        match r.kind() {
+            ValKind::Var => !r.has_let_val(),
+            ValKind::Sort | ValKind::Binder | ValKind::Str | ValKind::Unused => true,
+            ValKind::Const => self.head_class(r.a) == HC_INERT,
+            ValKind::App => {
+                let hr = self.rec(r.a);
+                match hr.kind() {
+                    ValKind::Const => self.head_class(hr.a) == HC_INERT,
+                    ValKind::Var => !hr.has_let_val(),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Iteratively evaluate arbitrarily deep left/right/mixed `Nat` binary op trees
-    /// (e.g. `2^20`-deep `Nat.add` chains) in O(1) C-stack space using `self.nat_stack`.
+    /// (e.g. `2^20`-deep `Nat.add` chains) in O(1) C-stack space using `self.nat_stack`,
+    /// while preserving full WHNF alias memoization across paused `whnf_loop` and unfold hops.
     #[inline(never)]
     fn reduce_nat_binop(&mut self, name: u32, v: ValId) -> FResult<Option<ValId>> {
         let Some(&root_op) = self.native_nat_ops.get(name) else {
@@ -1335,6 +1399,11 @@ impl Kernel {
             return self.eval_nat_op(root_op, a0, b0);
         }
 
+        // O(1) fast-reject when either operand is already an inert non-Nat WHNF (e.g. `Nat.add x 1`).
+        if self.is_definitely_non_nat_whnf(a0) || self.is_definitely_non_nat_whnf(b0) {
+            return Ok(None);
+        }
+
         // Fused bitfield extraction: `Nat.land (x >>> k) mask` or `Nat.mod (x >>> k) m`!
         if matches!(root_op, NatOp::Land | NatOp::Mod) {
             if let Some(fused) = self.try_fused_shift_extract(root_op, a0, b0)? {
@@ -1343,17 +1412,34 @@ impl Kernel {
         }
 
         let nbase = self.nat_stack.len();
+        let nabase = self.nat_aliases.len();
         self.nat_stack.push(NatOpFrame {
             node: v,
             lhs_val: VAL_NONE,
             rhs: b0,
             op: root_op,
+            alias_start: nabase as u32,
         });
+        let mut pending_alias_start: Option<usize> = None;
         let mut cur = a0;
 
         loop {
             // 1. Reduce `cur`, pausing at any uncached 2-arg `HC_NAT_OP` child.
             let mut val = if self.is_nat(cur) {
+                if !self.nomemo {
+                    if let Some(pstart) = pending_alias_start.take() {
+                        for i in pstart..self.nat_aliases.len() {
+                            let x = unsafe { *self.nat_aliases.get_unchecked(i) };
+                            self.store.set_whnf(x, cur);
+                            if x != cur {
+                                self.store.uf_union_into(x, cur);
+                            }
+                        }
+                        self.nat_aliases.truncate(pstart);
+                    }
+                } else {
+                    pending_alias_start = None;
+                }
                 cur
             } else {
                 let known = if !self.nomemo {
@@ -1362,12 +1448,28 @@ impl Kernel {
                     VAL_NONE
                 };
                 if known != VAL_NONE {
+                    if !self.nomemo {
+                        if let Some(pstart) = pending_alias_start.take() {
+                            for i in pstart..self.nat_aliases.len() {
+                                let x = unsafe { *self.nat_aliases.get_unchecked(i) };
+                                self.store.set_whnf(x, known);
+                                if x != known {
+                                    self.store.uf_union_into(x, known);
+                                }
+                            }
+                            self.nat_aliases.truncate(pstart);
+                        }
+                    } else {
+                        pending_alias_start = None;
+                    }
                     known
                 } else if let Some(child_op) = self.nat_op_info(cur) {
                     if let Err(e) = self.tick() {
                         self.nat_stack.truncate(nbase);
+                        self.nat_aliases.truncate(nabase);
                         return Err(e);
                     }
+                    let astart = pending_alias_start.take().unwrap_or(self.nat_aliases.len());
                     let ca = self.store.app_arg(cur, 0);
                     let cb = self.store.app_arg(cur, 1);
                     if matches!(child_op, NatOp::Land | NatOp::Mod)
@@ -1380,6 +1482,14 @@ impl Kernel {
                                     if cur != fused {
                                         self.store.uf_union_into(cur, fused);
                                     }
+                                    for i in astart..self.nat_aliases.len() {
+                                        let x = unsafe { *self.nat_aliases.get_unchecked(i) };
+                                        self.store.set_whnf(x, fused);
+                                        if x != fused {
+                                            self.store.uf_union_into(x, fused);
+                                        }
+                                    }
+                                    self.nat_aliases.truncate(astart);
                                 }
                                 fused
                             }
@@ -1389,12 +1499,14 @@ impl Kernel {
                                     lhs_val: VAL_NONE,
                                     rhs: cb,
                                     op: child_op,
+                                    alias_start: astart as u32,
                                 });
                                 cur = ca;
                                 continue;
                             }
                             Err(e) => {
                                 self.nat_stack.truncate(nbase);
+                                self.nat_aliases.truncate(nabase);
                                 return Err(e);
                             }
                         }
@@ -1404,6 +1516,7 @@ impl Kernel {
                             lhs_val: VAL_NONE,
                             rhs: cb,
                             op: child_op,
+                            alias_start: astart as u32,
                         });
                         cur = ca;
                         continue;
@@ -1415,6 +1528,7 @@ impl Kernel {
                         Err(e) => {
                             self.val_stack.truncate(vbase);
                             self.nat_stack.truncate(nbase);
+                            self.nat_aliases.truncate(nabase);
                             return Err(e);
                         }
                     };
@@ -1424,6 +1538,10 @@ impl Kernel {
                         None
                     };
                     if let Some(child_op) = uncached_op {
+                        let astart = pending_alias_start.take().unwrap_or(self.nat_aliases.len());
+                        if !self.nomemo {
+                            self.nat_aliases.extend_from_slice(&self.val_stack[vbase..]);
+                        }
                         self.val_stack.truncate(vbase);
                         let ca = self.store.app_arg(w, 0);
                         let cb = self.store.app_arg(w, 1);
@@ -1437,6 +1555,14 @@ impl Kernel {
                                         if w != fused {
                                             self.store.uf_union_into(w, fused);
                                         }
+                                        for i in astart..self.nat_aliases.len() {
+                                            let x = unsafe { *self.nat_aliases.get_unchecked(i) };
+                                            self.store.set_whnf(x, fused);
+                                            if x != fused {
+                                                self.store.uf_union_into(x, fused);
+                                            }
+                                        }
+                                        self.nat_aliases.truncate(astart);
                                     }
                                     fused
                                 }
@@ -1446,12 +1572,14 @@ impl Kernel {
                                         lhs_val: VAL_NONE,
                                         rhs: cb,
                                         op: child_op,
+                                        alias_start: astart as u32,
                                     });
                                     cur = ca;
                                     continue;
                                 }
                                 Err(e) => {
                                     self.nat_stack.truncate(nbase);
+                                    self.nat_aliases.truncate(nabase);
                                     return Err(e);
                                 }
                             }
@@ -1461,6 +1589,7 @@ impl Kernel {
                                 lhs_val: VAL_NONE,
                                 rhs: cb,
                                 op: child_op,
+                                alias_start: astart as u32,
                             });
                             cur = ca;
                             continue;
@@ -1474,6 +1603,18 @@ impl Kernel {
                                     self.store.uf_union_into(x, w);
                                 }
                             }
+                            if let Some(pstart) = pending_alias_start.take() {
+                                for i in pstart..self.nat_aliases.len() {
+                                    let x = unsafe { *self.nat_aliases.get_unchecked(i) };
+                                    self.store.set_whnf(x, w);
+                                    if x != w {
+                                        self.store.uf_union_into(x, w);
+                                    }
+                                }
+                                self.nat_aliases.truncate(pstart);
+                            }
+                        } else {
+                            pending_alias_start = None;
                         }
                         self.val_stack.truncate(vbase);
                         w
@@ -1485,27 +1626,42 @@ impl Kernel {
             let mut resume_cur = VAL_NONE;
             while self.nat_stack.len() > nbase {
                 let f = self.nat_stack.pop().unwrap();
+                let astart = f.alias_start as usize;
                 if !self.is_nat(val) {
                     if self.nat_stack.len() == nbase {
+                        self.nat_aliases.truncate(nabase);
                         return Ok(None);
                     }
                     // Child op could not reduce natively (e.g. `Nat.mul x 0` with open `x`):
-                    // unfold the child op just as recursive `whnf` would.
+                    // unfold the child op just as recursive `whnf` would, preserving aliases.
                     if !(self.deriving && self.val_is_open(f.node)) {
                         let unfolded = match self.unfold_step(f.node) {
                             Ok(u) => u,
                             Err(e) => {
                                 self.nat_stack.truncate(nbase);
+                                self.nat_aliases.truncate(nabase);
                                 return Err(e);
                             }
                         };
                         if unfolded != VAL_NONE {
+                            if !self.nomemo {
+                                self.nat_aliases.push(f.node);
+                                pending_alias_start = Some(astart);
+                            }
                             resume_cur = unfolded;
                             break;
                         }
                     }
                     if !self.nomemo {
                         self.store.set_whnf(f.node, f.node);
+                        for i in astart..self.nat_aliases.len() {
+                            let x = unsafe { *self.nat_aliases.get_unchecked(i) };
+                            self.store.set_whnf(x, f.node);
+                            if x != f.node {
+                                self.store.uf_union_into(x, f.node);
+                            }
+                        }
+                        self.nat_aliases.truncate(astart);
                     }
                     val = f.node;
                     continue;
@@ -1521,8 +1677,17 @@ impl Kernel {
                                     if f.node != res {
                                         self.store.uf_union_into(f.node, res);
                                     }
+                                    for i in astart..self.nat_aliases.len() {
+                                        let x = unsafe { *self.nat_aliases.get_unchecked(i) };
+                                        self.store.set_whnf(x, res);
+                                        if x != res {
+                                            self.store.uf_union_into(x, res);
+                                        }
+                                    }
+                                    self.nat_aliases.truncate(astart);
                                 }
                                 if self.nat_stack.len() == nbase {
+                                    self.nat_aliases.truncate(nabase);
                                     return Ok(Some(res));
                                 }
                                 val = res;
@@ -1530,16 +1695,26 @@ impl Kernel {
                             }
                             Ok(None) => {
                                 if self.nat_stack.len() == nbase {
+                                    self.nat_aliases.truncate(nabase);
                                     return Ok(None);
                                 }
                                 if !self.nomemo {
                                     self.store.set_whnf(f.node, f.node);
+                                    for i in astart..self.nat_aliases.len() {
+                                        let x = unsafe { *self.nat_aliases.get_unchecked(i) };
+                                        self.store.set_whnf(x, f.node);
+                                        if x != f.node {
+                                            self.store.uf_union_into(x, f.node);
+                                        }
+                                    }
+                                    self.nat_aliases.truncate(astart);
                                 }
                                 val = f.node;
                                 continue;
                             }
                             Err(e) => {
                                 self.nat_stack.truncate(nbase);
+                                self.nat_aliases.truncate(nabase);
                                 return Err(e);
                             }
                         }
@@ -1549,6 +1724,7 @@ impl Kernel {
                         lhs_val: val,
                         rhs: f.rhs,
                         op: f.op,
+                        alias_start: f.alias_start,
                     });
                     resume_cur = f.rhs;
                     break;
@@ -1560,8 +1736,17 @@ impl Kernel {
                                 if f.node != res {
                                     self.store.uf_union_into(f.node, res);
                                 }
+                                for i in astart..self.nat_aliases.len() {
+                                    let x = unsafe { *self.nat_aliases.get_unchecked(i) };
+                                    self.store.set_whnf(x, res);
+                                    if x != res {
+                                        self.store.uf_union_into(x, res);
+                                    }
+                                }
+                                self.nat_aliases.truncate(astart);
                             }
                             if self.nat_stack.len() == nbase {
+                                self.nat_aliases.truncate(nabase);
                                 return Ok(Some(res));
                             }
                             val = res;
@@ -1569,16 +1754,26 @@ impl Kernel {
                         }
                         Ok(None) => {
                             if self.nat_stack.len() == nbase {
+                                self.nat_aliases.truncate(nabase);
                                 return Ok(None);
                             }
                             if !self.nomemo {
                                 self.store.set_whnf(f.node, f.node);
+                                for i in astart..self.nat_aliases.len() {
+                                    let x = unsafe { *self.nat_aliases.get_unchecked(i) };
+                                    self.store.set_whnf(x, f.node);
+                                    if x != f.node {
+                                        self.store.uf_union_into(x, f.node);
+                                    }
+                                }
+                                self.nat_aliases.truncate(astart);
                             }
                             val = f.node;
                             continue;
                         }
                         Err(e) => {
                             self.nat_stack.truncate(nbase);
+                            self.nat_aliases.truncate(nabase);
                             return Err(e);
                         }
                     }
@@ -1587,6 +1782,7 @@ impl Kernel {
             if resume_cur != VAL_NONE {
                 cur = resume_cur;
             } else {
+                self.nat_aliases.truncate(nabase);
                 return Ok(None);
             }
         }

@@ -450,6 +450,16 @@ impl ParsedDecl {
             }
         )
     }
+
+    pub fn is_axiom(&self) -> bool {
+        matches!(
+            self,
+            ParsedDecl::Constant {
+                kind: DeclKind::Axiom,
+                ..
+            }
+        )
+    }
 }
 
 /// Topological hashes and dependency metadata for one `ParsedDecl`.

@@ -11,15 +11,15 @@ impl Kernel {
             return Ok(ops);
         }
         if self.nat_ty == 0 || self.nat_seq >= self.cur_seq {
-            return Err(Verdict::decline("string literal without validated Nat"));
+            return Err(Verdict::reject("string literal without validated Nat"));
         }
         let get = |k: &Kernel, path: &[&[u8]]| -> KResult<u32> {
             let id = k
                 .names
                 .lookup_path(path)
-                .ok_or_else(|| Verdict::decline("missing string literal primitive"))?;
+                .ok_or_else(|| Verdict::reject("missing string literal primitive"))?;
             if k.get_decl(id).is_none() {
-                return Err(Verdict::decline("undeclared string literal primitive"));
+                return Err(Verdict::reject("undeclared string literal primitive"));
             }
             Ok(id)
         };

@@ -78,9 +78,20 @@ impl Drop for MmapGuard {
     }
 }
 
+static STACK_OVERRIDE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Override worker/checker thread stack size in MiB (clamped to >= 2 MiB) from CLI `--stack-mb`.
+pub fn set_worker_stack_mb(mb: usize) {
+    STACK_OVERRIDE_BYTES.store(mb.max(2).saturating_mul(1024 * 1024), Ordering::Relaxed);
+}
+
 /// Configured worker/checker thread stack size in bytes (default 256 MiB).
-/// Override with `HYPERLEAN_STACK_MB=<N>` (clamped to >= 2 MiB) for stack-safety testing.
+/// Override with `--stack-mb <N>` or `HYPERLEAN_STACK_MB=<N>` (clamped to >= 2 MiB).
 pub fn worker_stack_size() -> usize {
+    let ov = STACK_OVERRIDE_BYTES.load(Ordering::Relaxed);
+    if ov != 0 {
+        return ov;
+    }
     static STACK_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *STACK_BYTES.get_or_init(|| {
         let mb = std::env::var("HYPERLEAN_STACK_MB")

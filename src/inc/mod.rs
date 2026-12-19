@@ -13,8 +13,11 @@
 //! - Namespace-grouped parallel verification with deterministic file-order first-error reporting.
 //! - Lightweight `ForkSnapshot`, `switch_snapshot`, and `DropSnapshot` session branching.
 
+pub mod audit;
 pub mod deps;
 pub mod hash;
+pub mod index;
+pub mod rpc;
 pub mod snapshot;
 
 use crate::ast::{Declaration, HINT_OPAQUE};
@@ -606,6 +609,7 @@ impl IncrementalSession {
                             seq,
                             all_names: all_names.clone(),
                             item_sigs: comp.item_sigs.clone(),
+                            direct_deps: merge_deps(&comp.direct_sig_deps, &comp.direct_body_deps),
                             env_delta: old.env_delta,
                         });
                     } else {
@@ -627,6 +631,10 @@ impl IncrementalSession {
                                     seq,
                                     all_names: all_names.clone(),
                                     item_sigs: comp.item_sigs.clone(),
+                                    direct_deps: merge_deps(
+                                        &comp.direct_sig_deps,
+                                        &comp.direct_body_deps,
+                                    ),
                                     env_delta: delta,
                                 });
                             }
@@ -676,6 +684,7 @@ impl IncrementalSession {
                             seq,
                             all_names: vec![*name],
                             item_sigs: comp.item_sigs.clone(),
+                            direct_deps: merge_deps(&comp.direct_sig_deps, &comp.direct_body_deps),
                             env_delta: old.env_delta,
                         });
                     } else {
@@ -697,6 +706,10 @@ impl IncrementalSession {
                                     seq,
                                     all_names: vec![*name],
                                     item_sigs: comp.item_sigs.clone(),
+                                    direct_deps: merge_deps(
+                                        &comp.direct_sig_deps,
+                                        &comp.direct_body_deps,
+                                    ),
                                     env_delta: delta,
                                 });
                             }
@@ -754,6 +767,7 @@ impl IncrementalSession {
                             seq,
                             all_names: vec![*name],
                             item_sigs: comp.item_sigs.clone(),
+                            direct_deps: merge_deps(&comp.direct_sig_deps, &comp.direct_body_deps),
                             env_delta: old.env_delta,
                         });
                     } else {
@@ -779,6 +793,7 @@ impl IncrementalSession {
                                 seq,
                             };
                             self.kernel.shared_mut().decls.insert(*name, d);
+                            self.kernel.classify_and_set_sort_class(*name, *ty);
                             if *kind == DeclKind::Def {
                                 self.kernel.set_head_class(*name, HC_DEF);
                                 if let Err(e) = self.kernel.try_certify_def(*name, seq) {
@@ -835,6 +850,7 @@ impl IncrementalSession {
                             seq,
                             all_names: vec![*name],
                             item_sigs: comp.item_sigs.clone(),
+                            direct_deps: merge_deps(&comp.direct_sig_deps, &comp.direct_body_deps),
                             env_delta: delta,
                         });
                     }
@@ -898,4 +914,16 @@ fn snapshots_same_env(a: &SnapshotState, b: &SnapshotState) -> bool {
         .all(|(x, y)| {
             x.primary_name == y.primary_name && x.kind == y.kind && x.exposed_hash == y.exposed_hash
         })
+}
+
+pub(crate) fn merge_deps(
+    sig: &[crate::ast::NameId],
+    body: &[crate::ast::NameId],
+) -> Vec<crate::ast::NameId> {
+    let mut out = Vec::with_capacity(sig.len() + body.len());
+    out.extend_from_slice(sig);
+    out.extend_from_slice(body);
+    out.sort_unstable();
+    out.dedup();
+    out
 }

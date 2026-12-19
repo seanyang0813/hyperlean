@@ -134,7 +134,9 @@ impl Kernel {
         if nargs < arity {
             return Ok(None);
         }
-        let mut env_slots = [0u32; 64];
+        let mut env_slots_buf = [std::mem::MaybeUninit::<u32>::uninit(); 64];
+        let env_slots: &mut [u32; 64] =
+            unsafe { &mut *(env_slots_buf.as_mut_ptr() as *mut [u32; 64]) };
         let mut slot_len = arity;
         let arg_start = self.rec(v).b as usize;
         env_slots[..arity].copy_from_slice(&self.store.args[arg_start..arg_start + arity]);
@@ -290,16 +292,22 @@ impl Kernel {
                     && head == rule.self_head
                     && (args_len as usize) == arity
                 {
-                    let mut next_slots = [0u32; MAX_ARITY];
+                    let mut next_slots_buf = [std::mem::MaybeUninit::<u32>::uninit(); MAX_ARITY];
+                    let next_slots: &mut [u32; MAX_ARITY] =
+                        unsafe { &mut *(next_slots_buf.as_mut_ptr() as *mut [u32; MAX_ARITY]) };
                     if nvregs <= 64 && neregs <= 32 {
-                        let mut vregs = [0u32; 64];
-                        let mut eregs = [0u32; 32];
+                        let mut vregs_buf = [std::mem::MaybeUninit::<u32>::uninit(); 64];
+                        let mut eregs_buf = [std::mem::MaybeUninit::<u32>::uninit(); 32];
+                        let vregs: &mut [u32; 64] =
+                            unsafe { &mut *(vregs_buf.as_mut_ptr() as *mut [u32; 64]) };
+                        let eregs: &mut [u32; 32] =
+                            unsafe { &mut *(eregs_buf.as_mut_ptr() as *mut [u32; 32]) };
                         self.exec_template_prefix(
                             ops_s,
                             ops_l - 1,
                             &env_slots[..slot_len],
-                            &mut vregs,
-                            &mut eregs,
+                            vregs,
+                            eregs,
                         )?;
                         let astart = args_start as usize;
                         for (j, slot_dst) in next_slots[..arity].iter_mut().enumerate() {
@@ -308,14 +316,18 @@ impl Kernel {
                             *slot_dst = unsafe { *vregs.get_unchecked(r) };
                         }
                     } else {
-                        let mut vregs = [0u32; MAX_VREGS];
-                        let mut eregs = [0u32; MAX_EREGS];
+                        let mut vregs_buf = [std::mem::MaybeUninit::<u32>::uninit(); MAX_VREGS];
+                        let mut eregs_buf = [std::mem::MaybeUninit::<u32>::uninit(); MAX_EREGS];
+                        let vregs: &mut [u32; MAX_VREGS] =
+                            unsafe { &mut *(vregs_buf.as_mut_ptr() as *mut [u32; MAX_VREGS]) };
+                        let eregs: &mut [u32; MAX_EREGS] =
+                            unsafe { &mut *(eregs_buf.as_mut_ptr() as *mut [u32; MAX_EREGS]) };
                         self.exec_template_prefix(
                             ops_s,
                             ops_l - 1,
                             &env_slots[..slot_len],
-                            &mut vregs,
-                            &mut eregs,
+                            vregs,
+                            eregs,
                         )?;
                         let astart = args_start as usize;
                         for (j, slot_dst) in next_slots[..arity].iter_mut().enumerate() {
@@ -334,26 +346,22 @@ impl Kernel {
                 }
             }
             if nvregs <= 64 && neregs <= 32 {
-                let mut vregs = [0u32; 64];
-                let mut eregs = [0u32; 32];
-                self.exec_template_prefix(
-                    ops_s,
-                    ops_l,
-                    &env_slots[..slot_len],
-                    &mut vregs,
-                    &mut eregs,
-                )?;
+                let mut vregs_buf = [std::mem::MaybeUninit::<u32>::uninit(); 64];
+                let mut eregs_buf = [std::mem::MaybeUninit::<u32>::uninit(); 32];
+                let vregs: &mut [u32; 64] =
+                    unsafe { &mut *(vregs_buf.as_mut_ptr() as *mut [u32; 64]) };
+                let eregs: &mut [u32; 32] =
+                    unsafe { &mut *(eregs_buf.as_mut_ptr() as *mut [u32; 32]) };
+                self.exec_template_prefix(ops_s, ops_l, &env_slots[..slot_len], vregs, eregs)?;
                 break 'tco unsafe { *vregs.get_unchecked(out_reg as usize) };
             } else {
-                let mut vregs = [0u32; MAX_VREGS];
-                let mut eregs = [0u32; MAX_EREGS];
-                self.exec_template_prefix(
-                    ops_s,
-                    ops_l,
-                    &env_slots[..slot_len],
-                    &mut vregs,
-                    &mut eregs,
-                )?;
+                let mut vregs_buf = [std::mem::MaybeUninit::<u32>::uninit(); MAX_VREGS];
+                let mut eregs_buf = [std::mem::MaybeUninit::<u32>::uninit(); MAX_EREGS];
+                let vregs: &mut [u32; MAX_VREGS] =
+                    unsafe { &mut *(vregs_buf.as_mut_ptr() as *mut [u32; MAX_VREGS]) };
+                let eregs: &mut [u32; MAX_EREGS] =
+                    unsafe { &mut *(eregs_buf.as_mut_ptr() as *mut [u32; MAX_EREGS]) };
+                self.exec_template_prefix(ops_s, ops_l, &env_slots[..slot_len], vregs, eregs)?;
                 break 'tco unsafe { *vregs.get_unchecked(out_reg as usize) };
             }
         };
@@ -826,7 +834,9 @@ impl Kernel {
         let saved_estack = self.expr_stack.len();
         let saved_sstack = self.succ_stack.len();
         let saved_nstack = self.nat_stack.len();
+        let saved_naliases = self.nat_aliases.len();
         let saved_pstack = self.proj_stack.len();
+        let saved_paliases = self.proj_aliases.len();
         let budget = (outer_fuel - 1).min(DERIVE_BUDGET);
         if budget <= 16 {
             return Ok(HOT_NEVER);
@@ -860,7 +870,9 @@ impl Kernel {
         self.expr_stack.truncate(saved_estack);
         self.succ_stack.truncate(saved_sstack);
         self.nat_stack.truncate(saved_nstack);
+        self.nat_aliases.truncate(saved_naliases);
         self.proj_stack.truncate(saved_pstack);
+        self.proj_aliases.truncate(saved_paliases);
 
         match res {
             Ok(Some(root)) => {

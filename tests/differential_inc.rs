@@ -743,8 +743,8 @@ fn nat_prelude_structural_check_invalidates_nat_lit() {
     let c1 = check_cold(&no_nat_ind, 2);
     assert_eq!(
         c1.exit_code(),
-        2,
-        "NatLit without certified inductive Nat must decline"
+        1,
+        "NatLit without certified inductive Nat must reject"
     );
     assert_reports_equal("omit_nat_ind", &r1, &c1);
 }

@@ -68,6 +68,14 @@ impl JsonVal {
     }
 
     #[inline]
+    pub fn as_u64(&self) -> KResult<u64> {
+        match self {
+            JsonVal::Int(n) if *n >= 0 => Ok(*n as u64),
+            _ => Err(Verdict::reject("expected non-negative integer")),
+        }
+    }
+
+    #[inline]
     pub fn as_u64_or_big(&self) -> KResult<Result<u64, BigNat>> {
         match self {
             JsonVal::Int(n) if *n >= 0 => Ok(Ok(*n as u64)),

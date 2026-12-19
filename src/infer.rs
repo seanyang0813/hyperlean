@@ -249,7 +249,7 @@ impl Kernel {
             TermTag::Proj => self.infer_proj(n, env, sub, check),
             TermTag::NatLit => {
                 if unlikely(self.nat_ty == 0 || self.nat_seq >= self.cur_seq) {
-                    return Err(self.decline("Nat literal before Nat declaration"));
+                    return Err(self.reject("Nat literal before Nat declaration"));
                 }
                 if check {
                     let s = self.literals[n.a as usize].as_bytes();
@@ -777,12 +777,16 @@ impl Kernel {
     #[inline(always)]
     fn check_arg_type(
         &mut self,
-        an: Node,
-        arg_id: u32,
+        mut an: Node,
+        mut arg_id: u32,
         env: EnvId,
         sub: u32,
         want: ValId,
     ) -> FResult<()> {
+        while an.tag == TermTag::Annot {
+            arg_id = an.a;
+            an = self.node(arg_id);
+        }
         if an.tag == TermTag::Lam {
             let wr = self.rec(want);
             if wr.kind() == ValKind::Binder && wr.is_pi() {
@@ -800,7 +804,7 @@ impl Kernel {
     }
 
     /// Bidirectional checking of a lambda expression against an expected Pi type `want`.
-    /// Fuses cold Pi telescopes and skips redundant `sort_of` when domain is `Bound` equal to `wr.b`.
+    /// Fuses cold Pi telescopes and skips redundant `sort_of` when domain is `Bound` or monomorphic `Const` equal to `wr.b`.
     pub fn check_lambda(
         &mut self,
         mut id: u32,
@@ -813,6 +817,10 @@ impl Kernel {
         let res = (|| -> FResult<bool> {
             let mut n = self.node(id);
             loop {
+                while n.tag == TermTag::Annot {
+                    id = n.a;
+                    n = self.node(id);
+                }
                 let wr = self.rec(want);
                 if n.tag != TermTag::Lam || wr.kind() != ValKind::Binder || !wr.is_pi() {
                     break;
@@ -830,6 +838,22 @@ impl Kernel {
                             return Ok(false);
                         }
                         v
+                    }
+                } else if na.tag == TermTag::Const && na.b == 0 {
+                    let wdr = self.rec(wd);
+                    if wdr.kind() == ValKind::Const
+                        && wdr.a == na.a
+                        && wdr.b == 0
+                        && self.get_decl(na.a).is_some_and(|d| d.params_id == 0)
+                    {
+                        wd
+                    } else {
+                        self.sort_of(n.a, env, sub, true)?;
+                        let dom = self.eval_with_node(n.a, na, env, sub)?;
+                        if dom != wd && !self.def_eq(dom, wd)? {
+                            return Ok(false);
+                        }
+                        dom
                     }
                 } else {
                     self.sort_of(n.a, env, sub, true)?;
@@ -915,6 +939,22 @@ impl Kernel {
                         return Ok(None);
                     }
                     v
+                }
+            } else if na.tag == TermTag::Const && na.b == 0 {
+                let wdr = self.rec(wd);
+                if wdr.kind() == ValKind::Const
+                    && wdr.a == na.a
+                    && wdr.b == 0
+                    && self.get_decl(na.a).is_some_and(|d| d.params_id == 0)
+                {
+                    wd
+                } else {
+                    self.sort_of(n.a, env, sub, true)?;
+                    let dom = self.eval_with_node(n.a, na, env, sub)?;
+                    if dom != wd && !self.def_eq(dom, wd)? {
+                        return Ok(None);
+                    }
+                    dom
                 }
             } else {
                 self.sort_of(n.a, env, sub, true)?;
@@ -1091,7 +1131,7 @@ impl Kernel {
             }
             ValKind::Nat | ValKind::BigNat => {
                 if unlikely(self.nat_ty == 0 || self.nat_seq >= self.cur_seq) {
-                    return Err(self.decline("Nat value without Nat declaration"));
+                    return Err(self.reject("Nat value without Nat declaration"));
                 }
                 Ok(self.mk_const(self.nat_ty, 0))
             }
@@ -1205,6 +1245,34 @@ impl Kernel {
 
     /// Whether `ty` is a proposition (i.e. `value_type(ty) == Sort(0)`).
     pub fn is_prop(&mut self, ty: ValId) -> FResult<bool> {
+        if !self.has_forward_const {
+            let r = self.rec(ty);
+            match r.kind() {
+                ValKind::Sort => return Ok(false),
+                ValKind::Const => {
+                    let sc = self.sort_class(r.a);
+                    if sc == crate::env::SC_SORT_PROP {
+                        return Ok(true);
+                    }
+                    if sc == crate::env::SC_SORT_NONPROP {
+                        return Ok(false);
+                    }
+                }
+                ValKind::App => {
+                    let hr = self.rec(r.a);
+                    if hr.kind() == ValKind::Const {
+                        let sc = self.sort_class(hr.a);
+                        let kind = sc & 0xC0;
+                        if (kind == crate::env::SC_SORT_PROP || kind == crate::env::SC_SORT_NONPROP)
+                            && (sc & 0x3F) as u32 == r.d()
+                        {
+                            return Ok(kind == crate::env::SC_SORT_PROP);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let lev = self.value_sort_level(ty)?;
         Ok(self.levels.ueq(lev, LEVEL_ZERO))
     }

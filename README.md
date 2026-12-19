@@ -10,18 +10,18 @@ A zero-dependency Lean 4 external kernel checker written from scratch in Rust fo
 `hyperlean` is a **zero-external-dependency** Rust kernel checker designed to stay fast across single-thread instruction count, multi-thread wall time, peak memory, and interactive proof loops:
 
 - **Two-Layer Architecture (Batch + Persistent Incremental Cache)**: Separates a zero-overhead Cold Batch Core (inside the TCB) from a Persistent Incremental Layer (`CheckAppend`, `ReloadDiff`, `ForkSnapshot`/`DropSnapshot`) using content-addressed slabs and pure-Rust BLAKE3 `sig_hash`/`body_hash` early cutoff (`27.5×` faster on 1-theorem proof edits; `9,935×–21,777×` on theorem appends).
-- **Strong Single-Thread Performance & Bounded Memory**: Combines hash-consed NbE, L3-matched zero-churn table recycling, zero-stack hot-path specialization, and `Init`-only PGO to reach **`÷26–÷33`** Arena instruction speedups (`2.02s` on `Init`, `3.57s` on `Std`, `0.90s` on `reachability`) within `~426 MB` geomean Peak RSS.
-- **Deterministic Multi-Threading (`-j N`)**: Shares the immutable AST and universe levels across workers using proof-carrying Forward Factoring + Reverse-Tail LPT scheduling, scaling **`1.58×` on 2 vCPUs** at `+10%` RSS while preserving exact file-order first-error verdicts.
-- **Grounded in PL & Systems Literature**: Independently integrates compiled bytecode reduction with TCO (Grégoire & Leroy), hash-tagged consing (Filliâtre & Conchon), uncurried telescope fusion & decision-tree splitting (Maranget; Boespflug), canonical constructor mismatch rejection (Courant & Leroy), dependent regularity (Carneiro), and factoring/LPT scheduling (Hummel et al.; Graham).
-- **Anti-Overfitting Validation**: Guarded by deterministic `callgrind Ir`, 239/239 Arena soundness tests across thread counts, 20 standard corpora, and held-out randomly sampled public [`openai/math`](https://github.com/openai/math) proofs (`scripts/sample-public-bench.py`), with `Init`-only PGO and documented negative ablations.
+- **Strong Single-Thread Performance & Bounded Memory**: Combines hash-consed NbE, static `sort_class` Prop-stratification, L3-matched zero-churn table recycling, zero-stack hot-path specialization, and `Init`-only PGO to reach **`÷25–÷35`** Arena instruction speedups (**`1.93s` / `11.606G Ir`** on `Init`, `3.57s` on `Std`, `0.93s` on `reachability`) within `~325 MB` Peak RSS on `Init`.
+- **Deterministic Multi-Threading (`-j N`) + Windowed Parallel NDJSON Parsing**: Combines a **`64 MiB` windowed parallel NDJSON parser** (`-15% to -18.5%` Phase-1 wall time at `-j 2` with bounded RSS) with shared `Arc<SharedEnv>` + proof-carrying Forward Factoring + Reverse-Tail LPT scheduling, reaching **`81–86 MB/s`** on 2 vCPUs (`init -j 2 = 4.01s`, `std -j 2 = 7.07s`, `con-leche -j 2 = 7.79s`) while preserving exact file-order first-error verdicts.
+- **Grounded in PL & Systems Literature**: Independently integrates compiled bytecode reduction with TCO (Grégoire & Leroy), hash-tagged consing (Filliâtre & Conchon), uncurried telescope fusion & decision-tree splitting (Maranget; Boespflug), canonical constructor mismatch rejection (Courant & Leroy), Union-Find E-graph congruence closure, static `Prop`-stratification, dependent regularity (Carneiro), and factoring/LPT scheduling (Hummel et al.; Graham).
+- **Anti-Overfitting & 4-Gate Verification**: Guarded by deterministic `callgrind Ir`, **74/74 (100.0%, ALL 4 GATES GREEN)** on [`lean4-kernel-conformance`](https://github.com/seanyang0813/lean4-kernel-conformance), **240/240** local Arena tests (`-j 1` & `-j 2`, non-PGO & PGO under 8 MiB stack), **42** unit/spec/differential/roadmap Rust tests, and held-out randomly sampled public [`openai/math`](https://github.com/openai/math) proofs (`scripts/sample-public-bench.py`), with `Init`-only PGO and documented negative ablations.
 
 > See **[`OPTIMIZATIONS.md`](OPTIMIZATIONS.md)** for the full trick-by-trick catalog, ranked **Measured Impact Matrix**, profiling lessons, and negative ablations.
 
 ## Building, Testing & Running
 
 ```bash
-# Standard release build
-cargo build --release
+# Standard release build (builds both `hyperlean` and `hyperlean-rpc`)
+cargo build --release --locked
 
 # Profile-guided optimization (PGO) build trained strictly on Lean 4.36.0 Init
 # (downloads SHA-256 verified Init release asset if PGO_CORPUS is unset)
@@ -30,9 +30,9 @@ scripts/build-pgo.sh
 # Or train against a local Init export:
 PGO_CORPUS=/path/to/init.ndjson scripts/build-pgo.sh
 
-# Run all 38 unit, spec-by-spec (tests/kernel_spec.rs), and differential fuzz tests
+# Run all 42 unit, spec-by-spec (tests/kernel_spec.rs), differential fuzz, and roadmap feature tests
 # Note: run cargo test BEFORE scripts/build-pgo.sh so it does not overwrite the PGO binary!
-cargo test --release
+cargo test --release --locked
 
 # Export all 58 good/ + bad/ (30 good + 28 bad) NDJSON 3.1.0 spec test cases for reuse by any Lean 4 checker
 # (see tests/README.md for the full spec coverage matrix)
@@ -44,14 +44,27 @@ target/release/hyperlean path/to/export.ndjson
 # Multi-threaded Cold Batch CLI (`-j N`, or `-j 0` to auto-detect CPU cores)
 target/release/hyperlean -j 0 path/to/export.ndjson
 
+# Anti-cheat axiom auditing, deterministic budgets, and structured JSON verdicts (zero overhead when omitted)
+target/release/hyperlean --audit path/to/export.ndjson
+target/release/hyperlean --audit-json --strict-axioms --json path/to/export.ndjson
+target/release/hyperlean --max-steps 5000000 --timeout-ms 10000 --stack-mb 8 --json path/to/export.ndjson
+
+# Stateful newline-delimited JSON-RPC daemon over stdin/stdout
+# Methods: load_base, fork, switch, drop, check_append, reload_diff,
+#          check_branches, audit_axioms, search_symbols, decl_info, status, shutdown
+target/release/hyperlean-rpc -j 2
+
+# Benchmark Phase-1 (NDJSON) vs Phase-2 (checking) wall time, throughput, and Peak RSS
+python3 scripts/bench-phases.py --only init std con-leche --jobs 1 2
+
 # Benchmark Persistent Incremental Layer (ReloadDiff & CheckAppend vs Cold Batch)
 cargo run --release --example bench_inc -- path/to/export.ndjson 2
 ```
 
 Exit codes follow the [Lean Kernel Arena](https://arena.lean-lang.org/) convention:
 - `0`: accepted
-- `1`: rejected (type error / soundness violation)
-- `2`: declined (unsupported feature or resource limit)
+- `1`: rejected (type error / soundness violation, or failed `--strict-axioms`)
+- `2`: declined (unsupported feature, step/stack limit, or timeout)
 
 ## Benchmarks
 
@@ -61,39 +74,26 @@ The Lean Kernel Arena ranks checkers by exact single-threaded instruction count 
 
 | Corpus (Size) | Default `hyperlean -j 1` (`1.55M` retention) | Arena Virtual Time (`Ir / 6.0G/s`) | Speedup vs Official Lean C++ Kernel | Peak RSS (`-j 1`) | High-Retention Ablation (`HYPERLEAN_RETENTION=30M`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `init.ndjson` (`332M`) | **`11.994G` Ir** | **`2.00s`** | **`÷33.5`** (`66.9s` ref) | `322 MB` | `9.527G` Ir (`1.59s`, `÷42`) |
-| `std.ndjson` (`557M`) | **`21.392G` Ir** | **`3.57s`** | **`÷31`** (`111.0s` ref) | `415 MB` | `16.804G` Ir (`2.80s`, `÷40`) |
-| `reachability.ndjson` (`18M`) | **`5.395G` Ir** | **`0.90s`** | **`÷26`** (`23.6s` ref) | `415 MB` | `5.395G` Ir (`0.90s`, `÷26`) |
+| `init.ndjson` (`332M`) | **`11.606G` Ir** | **`1.93s`** | **`÷34.7`** (`66.9s` ref) | `325 MB` | `9.527G` Ir (`1.59s`, `÷42`) |
+| `std.ndjson` (`557M`) | **`21.392G` Ir** | **`3.57s`** | **`÷31`** (`111.0s` ref) | `436 MB` | `16.804G` Ir (`2.80s`, `÷40`) |
+| `reachability.ndjson` (`18M`) | **`5.554G` Ir** | **`0.93s`** | **`÷25.5`** (`23.6s` ref) | `431 MB` | `5.554G` Ir (`0.93s`, `÷25.5`) |
 
-Soundness & spec verification: **239/239** downloadable Lean Kernel Arena tests pass across `-j 1`, `-j 2`, and `-j 4` (verified on both non-PGO and PGO binaries under tight stack limits), plus **38** standalone unit, spec-by-spec ([`tests/kernel_spec.rs`](tests/kernel_spec.rs), exporting **58** reusable NDJSON 3.1.0 vectors), and randomized differential fuzz ([`tests/differential_inc.rs`](tests/differential_inc.rs)) tests (`ReloadDiff(base, E) == CheckCold(E)`).
+Soundness & spec verification: **74/74 (100.0%, ALL 4 GATES GREEN)** on [`lean4-kernel-conformance`](https://github.com/seanyang0813/lean4-kernel-conformance) (0 false accepts, 0 false rejects, 0 declines, 0 crashes; 125/125 EMI & opt-toggle metamorphic checks; 74/74 multi-thread determinism; 10/10 4 MiB tight-stack torture), **240/240** local Lean Kernel Arena tests across `-j 1` and `-j 2` (verified on both non-PGO and PGO binaries under 8 MiB stack limits), plus **42** standalone Rust tests ([`tests/kernel_spec.rs`](tests/kernel_spec.rs), [`tests/differential_inc.rs`](tests/differential_inc.rs), and [`tests/roadmap_features.rs`](tests/roadmap_features.rs)).
 
-### 2. Multi-Domain 25-Corpus Suite (20 Standard + 5 Held-Out `openai/math` Proofs)
+### 2. Multi-Domain Core & Held-Out `openai/math` Throughput (`Init`-only PGO, 2-vCPU Xeon)
 
-To guard against overfitting, we evaluate across **25 real-world Lean 4 corpora** (`Init`-only PGO, 2-vCPU Intel Xeon Linux VM, warm OS page cache; large `.ndjson` files are never committed):
-- **20 standard corpora**: `Init`/`Std`/`Lake`, `Lean.Compiler`, `Lean.Meta.Tactic.Grind`, all 8 `vjeux/lean-bench` suites (`big-proof`, `bv-lrat`, `bv-sat`, `grind`, `kernel-reduce`, `recursion-match`, `simp`, `structures`), `reachability`, `con-leche`, and 5 custom kernel stress suites in [`benchmarks/suite/`](benchmarks/suite/).
-- **5 held-out unseen Mathlib proofs (`seed=20261217`, `4.7 GB` total)** sampled randomly across 5 mathematical domains from [`openai/math`](https://github.com/openai/math) via [`scripts/sample-public-bench.py`](scripts/sample-public-bench.py).
+To guard against overfitting, we profile Phase-1 (NDJSON parsing) and Phase-2 (type checking) separately across core libraries and unseen randomly sampled Mathlib proofs from [`openai/math`](https://github.com/openai/math) via [`scripts/bench-phases.py`](scripts/bench-phases.py) and [`scripts/sample-public-bench.py`](scripts/sample-public-bench.py):
 
-| Corpus Slice (All `RC=0`) | `-j 1` Wall Geomean | `-j 1` Peak RSS | `-j 2` Wall Geomean | `-j 2` Peak RSS | `-j 2` Scaling (`-j 1 / -j 2`) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **All 25 corpora** (20 std + 5 unseen `openai/math`) | **`12.65s`** | **`426 MB`** | **`8.01s`** (`57.5 MB/s`) | **`467 MB`** | **`1.58×`** |
-| **Standard 20 corpora** | **`10.73s`** | **`388 MB`** | **`6.89s`** | **`427 MB`** | **`1.56×`** |
-| **Unseen 5 `openai/math` proofs** (`seed=20261217`) | **`24.41s`** | **`621 MB`** | **`14.71s`** | **`664 MB`** | **`1.66×`** |
-
-#### Representative Individual Corpora (`Init`-only PGO, 2-vCPU Xeon)
-
-| Corpus (Size) | Category | `-j 1` Wall | `-j 1` Peak RSS | `-j 2` Wall | `-j 2` Peak RSS |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `init` (`332M`) | stdlib | `8.12s` | `322 MB` | `5.05s` | `327 MB` |
-| `std` (`557M`) | stdlib | `14.22s` | `415 MB` | `8.50s` | `449 MB` |
-| `reachability` (`18M`) | decide-kernel | `3.48s` | `415 MB` | `3.04s` | `476 MB` |
-| `con-leche` (`669M`) | verified-systems | `16.04s` | `525 MB` | `9.29s` | `562 MB` |
-| `bv-lrat` (`559M`) | sat-bv | `13.69s` | `467 MB` | `8.36s` | `457 MB` |
-| `big-proof` (`1556M`) | kernel-stress | `37.68s` | `970 MB` | `25.15s` | `1054 MB` |
-| `algebra-dimensionbound` (`737M`) | unseen `openai/math` | `18.36s` | `502 MB` | `11.29s` | `537 MB` |
-| `computability-regulararcgraph` (`845M`) | unseen `openai/math` | `24.47s` | `593 MB` | `13.02s` | `625 MB` |
-| `geometrictopology-boundary` (`1067M`) | unseen `openai/math` | `26.55s` | `686 MB` | `17.39s` | `729 MB` |
-| `lietheory-algebra` (`1385M`) | unseen `openai/math` | `39.38s` | `882 MB` | `24.58s` | `958 MB` |
-| `tactic-wiremodel` (`748M`) | unseen `openai/math` | `18.46s` | `512 MB` | `10.97s` | `551 MB` |
+| Corpus (Size) | Category | `-j 1` Wall | `-j 1` Peak RSS | `-j 2` Wall (Throughput) | `-j 2` P1 (Windowed Parallel) | `-j 2` Peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `init` (`332M`) | stdlib | `7.32s` | `325 MB` | **`4.01s`** (`82.8 MB/s`) | `0.54s` (`13.5%`) | `329 MB` |
+| `std` (`557M`) | stdlib | `13.45s` | `436 MB` | **`7.07s`** (`78.8 MB/s`) | `0.97s` (`13.7%`) | `464 MB` |
+| `con-leche` (`669M`) | verified-systems | `18.00s` | `527 MB` | **`7.79s`** (`85.9 MB/s`) | `1.10s` (`14.1%`) | `538 MB` |
+| `lake` (`434M`) | build-tool | `11.26s` | `335 MB` | **`5.31s`** (`81.8 MB/s`) | `0.83s` (`15.6%`) | `383 MB` |
+| `lean-meta-grind` (`525M`) | tactic-engine | `14.06s` | `412 MB` | **`6.46s`** (`81.3 MB/s`) | `1.06s` (`16.3%`) | `461 MB` |
+| `reachability` (`18M`) | decide-kernel | `3.84s` | `431 MB` | **`2.56s`** (`7.1 MB/s`) | `0.04s` (`1.7%`) | `479 MB` |
+| `oai-algebra` (`737M`) | unseen `openai/math` | `20.38s` | `506 MB` | **`9.19s`** (`80.2 MB/s`) | `1.54s` (`16.7%`) | `544 MB` |
+| `oai-tactic` (`748M`) | unseen `openai/math` | `20.21s` | `516 MB` | **`9.24s`** (`80.9 MB/s`) | `1.50s` (`16.2%`) | `562 MB` |
 
 ### 3. Persistent Incremental Layer (`examples/bench_inc.rs`, `-j 2`, non-PGO release)
 
@@ -108,16 +108,16 @@ See [`benchmarks/README.md`](benchmarks/README.md), [`benchmarks/workloads.json`
 
 `hyperlean` is written from scratch in Rust with zero external crates:
 
-- **Cold Batch Core (`src/lib.rs`, `src/main.rs`, `src/sys.rs`)**: Thin CLI over `hyperlean::core` + `ThpAlloc` with zero incremental overhead.
-- **Persistent Incremental Layer (`src/inc/hash.rs`, `src/inc/deps.rs`, `src/inc/snapshot.rs`, `src/inc/mod.rs`)**: Zero-dependency BLAKE3-256 (verified against official `BLAKE3-team/BLAKE3` test vectors), content-addressed `ExprInterner` / `LitPool` / `NamePool` / `LevelStore` canonical slab hashing (with sorted associative `Max` level canonicalization), topological `sig_hash`/`body_hash` early cutoff, transitive axiom propagation, `VerifiedEnvDelta` capture/replay, and isolated `ForkSnapshot` / `DropSnapshot` handles.
+- **Cold Batch Core (`src/lib.rs`, `src/main.rs`, `src/sys.rs`)**: Thin CLI over `hyperlean::core` + `ThpAlloc` with zero incremental overhead by default, plus optional `--audit`/`--audit-json`/`--strict-axioms`, `--max-steps`/`--timeout-ms`/`--stack-mb`, and `--json` flags.
+- **Persistent Incremental Layer & RPC Daemon (`src/inc/{hash,deps,snapshot,audit,index,rpc,mod}.rs`, `src/bin/hyperlean-rpc.rs`)**: Zero-dependency BLAKE3-256 (verified against official `BLAKE3-team/BLAKE3` test vectors), content-addressed `ExprInterner` / `LitPool` / `NamePool` / `LevelStore` canonical slab hashing, topological `sig_hash`/`body_hash` early cutoff, transitive axiom propagation, anti-cheat axiom auditing with BFS shortest witness chains (`audit.rs`), deterministic symbol search & reverse-dependency lookup (`index.rs`), `ForkSnapshot` / `DropSnapshot` handles, parallel candidate-branch verification (`check_branches_parallel`), and the stateful `hyperlean-rpc` stdin/stdout JSON-RPC server.
 - **Two-phase L3-resident checking & zero-churn bounded recycling (`src/decl.rs`, `src/tables.rs`, `src/value.rs`)**: `defer_decls` separates Phase-1 AST parsing (`free_phase1_maps()` + `munmap`) from Phase-2 verification, matching `-j 1` (`1.55M` retention) and `-j N` (`900k` retention) strictly below table grow thresholds (`4–32 MiB` Phase-2 `ThpAlloc`, drop-before-allocate `recycle_capped`/`Store::clear_and_cap`) with O(1) `is_certifiable_def_name`-guarded Phase-1 `with_scratch` certification.
 - **`#[repr(C)]` hot-field layout, zero-stack `mk_app1`/`mk_app2`, & canonical binders (`src/env.rs`, `src/value.rs`, `src/eval.rs`, `src/conv.rs`)**: Packs hot `Kernel` scalars into the first two cache lines (`disp8` addressing) while boxing cold subsystems (`scratch_store`, `scratch_tables`, `alpha`, `derive`, `dep_windows`); separates 16-byte `ValRec` from 16-byte `ValMemo`; specializes 1-/2-arg apps in registers with closed-env `is_open()` scan elimination and short-spine `eq_val_slices`; interns locals by `(type_id, let_val_opt_id, same_key_local_depth)` with a `dom & 255` L1 history cache; and expires negative `is_def_eq` entries in O(1) via `decl_epoch`.
 - **Compact 16-byte `Node` with packed `support_sat: u8` (`src/ast.rs`, `src/env.rs`)**: Packs `uses: u8` and `support_sat: u8` into `Node` (spilling only rare `support >= 255` nodes to a sparse `deep_supports` map), eliminating a 4-byte-per-node `fact_supports` vector.
-- **O(1) constant `head_class`, walk-first `unfold_plain`, & fast conversion (`src/env.rs`, `src/reduce.rs`, `src/infer.rs`, `src/conv.rs`)**: Classifies constants into a 1-byte table (`HC_INERT`, `HC_DEF`, `HC_REC`, `HC_NAT_ZERO`, `HC_NAT_SUCC`, `HC_NAT_OP`); peels lambda telescopes in `unfold_plain` before touching `tables.envs` (O(1) `Bound`, zero-push closed, exact `fact_mask` trimming); eliminates unfolding dispatch overhead with `unfold_step_resolved<ALLOW_REC_JUMP>`; adds zero-`expr_stack` 1-step `infer_spine` + `Bound` codomain bypass + single-load `expect_pi_rec`; accelerates iota rules with recursive/mutual `direct_rec_fields`; uses O(N) skip-checkpointed `reduce_succ`, uncurried `Pi`-telescope fusion (`proj_type`, `value_type_miss`), O(1) canonical non-`Prop` constructor mismatch rejection (Courant & Leroy POPL 2026 §2), right-to-left `same_spine`, and left-to-right dependent regularity in `args_eq` (Carneiro TYPES 2025).
-- **Compiled `<=16B` DAG-bytecode hot-rule derivation & adaptive `AlphaCache` (`src/derive.rs`, `src/alpha.rs`)**: Flat post-order DAG bytecode (`<=16B TemplateOp` with `u8` registers and `self_head` TCO loop in `fire_rule`, Grégoire & Leroy ICFP 2002), decision-tree splitting through nested `App(Proj)` blockers (Maranget 2008; Boespflug PADL 2010), and a SipHash-free flat `AlphaCache` with an automatic low-hit-rate circuit breaker.
-- **Stored-hash compact hash tables (`src/tables.rs`, `src/eval.rs`)**: 8-byte hash-tagged `SpineTable` (Filliâtre & Conchon, ML Workshop 2006 §2.1) for zero-rehash growth, 4× small-table growth below `1 << 20`, single-probe `Memo64::get_or_slot`/`put_at`, and single-probe `enter_or_mark_cold_pi` in `src/infer.rs`.
+- **O(1) constant `head_class`, static `sort_class` Prop-stratification, walk-first `unfold_plain`, & E-graph conversion (`src/env.rs`, `src/reduce.rs`, `src/infer.rs`, `src/conv.rs`)**: Classifies constants into 1-byte `head_class` (`HC_*`) and `sort_class` (`SC_* | arity`) tables for O(1) WHNF dispatch, `is_prop`, and `definitely_non_proof`; peels lambda telescopes in `unfold_plain` before touching `tables.envs`; preserves WHNF alias memoization across iterative `reduce_nat_binop`/`proj_core`; uses Union-Find E-classes with zero-fuel `args_uf_congruent` & multi-arg `cached_whnf_congruent`, O(1) canonical non-`Prop` constructor mismatch rejection (Courant & Leroy POPL 2026 §2), right-to-left `same_spine`, left-to-right dependent regularity in `args_eq` (Carneiro TYPES 2025), and bidirectional `Annot`-peeling + monomorphic `Const` domain reuse in `check_lambda`.
+- **Compiled `<=16B` DAG-bytecode hot-rule derivation & adaptive `AlphaCache` (`src/derive.rs`, `src/alpha.rs`)**: Flat post-order DAG bytecode (`<=16B TemplateOp` with `MaybeUninit` register arrays and `self_head` TCO loop in `fire_rule`, Grégoire & Leroy ICFP 2002), decision-tree splitting through nested `App(Proj)` blockers (Maranget 2008; Boespflug PADL 2010), and a SipHash-free flat `AlphaCache` with an automatic low-hit-rate circuit breaker.
+- **Stored-hash compact hash tables & 8B `NamePool` (`src/tables.rs`, `src/name.rs`, `src/eval.rs`)**: 8-byte hash-tagged `SpineSlot` tables (Filliâtre & Conchon, ML Workshop 2006 §2.1) for zero-rehash growth in `SpineTable`, `NamePool`, and `AlphaCache`, 4× small-table growth below `1 << 20`, single-probe `Memo64::get_or_slot`/`put_at`, and single-probe `enter_or_mark_cold_pi` in `src/infer.rs`.
 - **BigNat slab arena, power-of-2 bitops & outlined `u64` folding (`src/bignat.rs`, `src/eval.rs`, `src/reduce.rs`)**: Slab storage with O(1) limb-sampled hashing, power-of-2 `BigNat` `div`/`mod`, fused `Nat.land`/`Nat.mod` extraction over `Nat.shiftRight`, and `#[inline(never)] try_fold_u64_nat_op` keeping WHNF hot code compact.
-- **Register-hoisted SWAR NDJSON reader (`src/reader.rs`, `src/main.rs`)**: Single-pass Lemire SWAR pointer loop with register-hoisted dense sequential `fast_app_run`, `nus == 0` constant paths, inline `natVal`/`strVal`/`mdata` handling, outlined cold sparse/error/deep-support paths, `DenseIdMap` sequential fast paths, and periodic 32 MiB `MADV_DONTNEED` `mmap` eviction.
+- **Register-hoisted SWAR & `64 MiB` windowed parallel NDJSON reader (`src/reader.rs`, `src/main.rs`)**: Single-pass Lemire SWAR pointer loop with register-hoisted `fast_app_run` handling `app` + `lam` + `forallE` (~95% of all NDJSON lines) for `-j 1`, and a **`64 MiB` windowed parallel NDJSON parser** (`try_parse_parallel_ndjson`) for `-j N` (`>= 16 MiB` files) that parallelizes line parsing per window and immediately evicts each `64 MiB` slice via `MADV_DONTNEED` to cap Peak RSS.
 - **Parallel verification (`-j N`, `src/decl.rs`, `src/level.rs`)**: Read-only `Arc<SharedEnv>`, shared `LevelStore::clone_for_worker()`, strict topological visibility (`d.seq < cur_seq`), proof-carrying `has_forward_const` Forward Factoring + Reverse-Tail LPT (Graham 1969; Hummel, Schonberg & Flynn CACM 1992), deterministic file-order first-error reporting (`earliest_reject_seq`), and Phase-2 `4–32 MiB` `ThpAlloc` hints.
 
 ## Roadmap & Ecosystem Feature Checklist
@@ -126,15 +126,15 @@ Beyond raw batch speed, scaling AI proof search and interactive Lean 4 verificat
 
 | Rank | Feature | Category | Why It Sits Here | Status in `hyperlean` / Ecosystem |
 | ---: | --- | --- | --- | --- |
-| **1** | **Kernel Soundness & Anti-Cheat Auditing** | Gate | Without airtight checking, agents reward-hack proofs. | - [x] Zero-overhead TCB batch core, 239/239 Arena + 58 spec vectors + PGO tight-stack CI, transitive axiom tracking in `hyperlean::inc`, standalone 4-Gate N-way conformance & fuzzing harness ([`lean4-kernel-conformance`](https://github.com/seanyang0813/lean4-kernel-conformance))<br>- [ ] CLI anti-cheat axiom audit report (`sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, custom axioms) & Leap-style Charon/Aeneas formal refinement roadmap |
+| **1** | **Kernel Soundness & Anti-Cheat Auditing** | Gate | Without airtight checking, agents reward-hack proofs. | - [x] Zero-overhead TCB batch core, **74/74 (100%)** 4-Gate [`lean4-kernel-conformance`](https://github.com/seanyang0813/lean4-kernel-conformance) + **240/240** Arena + 58 spec vectors + PGO tight-stack CI<br>- [x] CLI & API anti-cheat axiom audit (`--audit`, `--audit-json`, `--strict-axioms`, `src/inc/audit.rs`) classifying `Standard`/`Cheat`/`Custom` axioms with BFS shortest witness chains (`sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`)<br>- [ ] Leap-style Charon/Aeneas formal refinement roadmap |
 | **2** | **Multi-Tier Caching & Proof-State Snapshotting** | Latency | 10×–50× speedup; eliminates dominant Mathlib startup cost. | - [x] Content-addressed slabs, `CheckAppend`, `ReloadDiff` BLAKE3 early cutoff, `ForkSnapshot` / `DropSnapshot` in `hyperlean::inc`<br>- [ ] Cross-process warm snapshot sharing & Mathlib-scale base-snapshot preloading |
 | **3** | **Structured Goal Feedback & InfoTree Access** | Sample Efficiency | Turns blind trial-and-error into guided search/repair. | - [ ] Elaborator/tactic-layer integration (rich JSON goal states, hypothesis diffs, InfoTree spans alongside kernel diagnostics) |
-| **4** | **Deterministic Budgets, Timeouts & Sandboxing** | Stability | Stops one runaway tactic or OOM from killing the worker pool. | - [x] Iterative O(1)-C-stack `Nat`/proj/`let` evaluators, exact thread stack headroom guard (`Verdict::decline`), `HYPERLEAN_STACK_MB`, bounded retention caps<br>- [ ] Explicit per-declaration step, wall-time, and RSS budget flags with structured JSON `Decline` diagnostics |
-| **5** | **Concurrency (Worker Pools + Task Parallelism)** | Throughput | Scales search—after caching and isolation are solved. | - [x] Deterministic `-j N` parallel checking (`Arc<SharedEnv>`, Forward Factoring + Reverse-Tail LPT)<br>- [ ] Persistent snapshot-backed worker pool for concurrent agent proof branches |
-| **6** | **Machine-to-Machine Stateful REPL / RPC** | Architecture | Human-centric LSP adds friction for non-linear tree search. | - [ ] Lightweight newline-delimited JSON-RPC daemon wrapping `hyperlean::inc` (`load_base`, `fork`, `check_append`, `reload_diff`, `audit_axioms`, `drop`) |
-| **7** | **Memory Sharing & Leak Control** | Cost / Density | 2–4 GB per Mathlib Environment bottlenecks cores by RAM. | - [x] Read-only `Arc<SharedEnv>`, zero-churn `recycle_capped` / `Store::clear_and_cap`, `MADV_DONTNEED` streaming `mmap` eviction<br>- [ ] Cross-process read-only mmap'd base environment slabs for dense multi-agent worker nodes |
+| **4** | **Deterministic Budgets, Timeouts & Sandboxing** | Stability | Stops one runaway tactic or OOM from killing the worker pool. | - [x] Iterative O(1)-C-stack `Nat`/proj/`let` evaluators, exact thread stack headroom guard (`Verdict::decline`), bounded retention caps<br>- [x] Explicit `--max-steps`, `--timeout-ms`, `--stack-mb` budget flags + `--json` structured verdict diagnostics (`src/main.rs`, `src/env.rs`) |
+| **5** | **Concurrency (Worker Pools + Task Parallelism)** | Throughput | Scales search—after caching and isolation are solved. | - [x] Deterministic `-j N` parallel checking (`Arc<SharedEnv>`, Forward Factoring + Reverse-Tail LPT, `64 MiB` windowed parallel NDJSON parser)<br>- [x] Parallel candidate-branch verification (`IncrementalSession::check_branches_parallel` & RPC `check_branches`) |
+| **6** | **Machine-to-Machine Stateful REPL / RPC** | Architecture | Human-centric LSP adds friction for non-linear tree search. | - [x] Zero-dependency newline-delimited JSON-RPC daemon (`hyperlean-rpc` / `src/inc/rpc.rs`) supporting `load_base`, `fork`, `switch`, `drop`, `check_append`, `reload_diff`, `check_branches`, `audit_axioms`, `search_symbols`, `decl_info`, `status`, `shutdown` |
+| **7** | **Memory Sharing & Leak Control** | Cost / Density | 2–4 GB per Mathlib Environment bottlenecks cores by RAM. | - [x] Read-only `Arc<SharedEnv>`, zero-churn `recycle_capped` / `Store::clear_and_cap`, `64 MiB` windowed `MADV_DONTNEED` streaming `mmap` eviction<br>- [ ] Cross-process read-only mmap'd base environment slabs for dense multi-agent worker nodes |
 | **8** | **Fast Built-in Automation & Decision Procedures** | Proof Depth | Offloads mechanical algebra/SMT steps from LLM tokens. | - [ ] Ecosystem/elaborator-side certified tactics (`grind`, `omega`, `bv_decide`, `ring`) paired with fast kernel replay verification |
-| **9** | **Fast Premise Retrieval & Symbol Indexing** | Grounding | Prevents hallucinated names across 300k+ Mathlib declarations. | - [ ] Read-only symbol, type-signature, and reverse-dependency index over `hyperlean::inc`'s content-addressed `NamePool` / `SharedEnv` |
+| **9** | **Fast Premise Retrieval & Symbol Indexing** | Grounding | Prevents hallucinated names across 300k+ Mathlib declarations. | - [x] Deterministic symbol search (`search_symbols`: ranked exact/prefix/segment/substring + kind & `clean_only` filters) and full `decl_info` (hashes, direct/reverse deps, transitive axioms, `cheat_clean`) in `src/inc/index.rs` & `hyperlean-rpc` |
 | **10** | **Toolchain & Artifact Reproducibility** | Reliability | Prevents silent proof breakage across rapid Lean 4 releases. | - [x] Pinned `lean4export 3.1.0` schema validation, SHA-256 verified PGO corpus, locked `Cargo.lock` builds<br>- [ ] Export manifest + Lean toolchain version pinning & multi-version Lean 4 conformance matrix |
 
 ## Inspirations, Papers & Acknowledgments

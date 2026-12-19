@@ -18,6 +18,13 @@ pub const VALUE_RETENTION: usize = 8_000_000;
 pub const PROBE_BUDGET: i64 = 16_384;
 pub const CHEAP_PROBE_BUDGET: i64 = 1_024;
 
+/// Cached check for `HYPERLEAN_STATS` env var (zero syscall overhead on hot paths).
+#[inline(always)]
+pub fn stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HYPERLEAN_STATS").is_some())
+}
+
 /// Constant head classification for O(1) WHNF dispatch without touching memo tables.
 pub const HC_INERT: u8 = 0; // Axiom, Inductive, Theorem, Opaque, normal Ctor
 pub const HC_DEF: u8 = 1; // Definition with body != 0 (not a native Nat op)
@@ -25,6 +32,13 @@ pub const HC_REC: u8 = 2; // Recursor, Quot.lift, Quot.ind
 pub const HC_NAT_ZERO: u8 = 3; // Nat.zero
 pub const HC_NAT_SUCC: u8 = 4; // Nat.succ
 pub const HC_NAT_OP: u8 = 5; // Certified native binary Nat op (may also unfold)
+
+/// Static sort stratification tag (high 2 bits = kind, low 6 bits = Pi arity `k <= 63`).
+/// Enables O(1) `is_prop` and `definitely_non_proof` without walking `d.ty` or calling `value_type`.
+pub const SC_UNKNOWN: u8 = 0;
+pub const SC_SORT_PROP: u8 = 0x40; // d.ty = Pi^k -> Sort(0)
+pub const SC_SORT_NONPROP: u8 = 0x80; // d.ty = Pi^k -> Sort(u) with u definitely nonzero
+pub const SC_TERM_NONPROP: u8 = 0xC0; // d.ty = Pi^k -> App^m(Const(tc), ..) with tc : SC_SORT_NONPROP|m
 
 #[derive(Clone, Copy, Debug)]
 pub struct PendingDecl {
@@ -64,6 +78,14 @@ pub struct NatOpFrame {
     pub lhs_val: ValId,
     pub rhs: ValId,
     pub op: NatOp,
+    pub alias_start: u32,
+}
+
+/// Heap stack frame for iterative O(1)-C-stack projection chains with alias preservation.
+#[derive(Clone, Copy, Debug)]
+pub struct ProjFrame {
+    pub proj: ValId,
+    pub alias_start: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -422,6 +444,7 @@ pub struct SharedEnv {
     // Environment declarations (flat NameTable for hot decls; compact IndexedNameTable for sparse inductive meta)
     pub decls: NameTable<Declaration>,
     pub head_class: Vec<u8>,
+    pub sort_class: Vec<u8>,
     pub recursors: IndexedNameTable<RecInfo>,
     pub structures: IndexedNameTable<StructInfo>,
     pub constructors: IndexedNameTable<CtorMeta>,
@@ -465,6 +488,7 @@ impl SharedEnv {
             lit_intern: None,
             decls: NameTable::new(),
             head_class: Vec::with_capacity(4096),
+            sort_class: Vec::with_capacity(4096),
             recursors: IndexedNameTable::new(),
             structures: IndexedNameTable::new(),
             constructors: IndexedNameTable::new(),
@@ -501,6 +525,7 @@ impl SharedEnv {
     pub fn clear_declarations(&mut self) {
         self.decls.clear();
         self.head_class.clear();
+        self.sort_class.clear();
         self.recursors.clear();
         self.structures.clear();
         self.constructors.clear();
@@ -569,7 +594,9 @@ pub struct Kernel {
 
     pub succ_stack: Vec<ValId>,
     pub nat_stack: Vec<NatOpFrame>,
-    pub proj_stack: Vec<ValId>,
+    pub nat_aliases: Vec<ValId>,
+    pub proj_stack: Vec<ProjFrame>,
+    pub proj_aliases: Vec<ValId>,
     /// Thread OS stack bottom + headroom margin for graceful `Verdict::decline` before guard page.
     pub stack_limit: usize,
     /// Canonical binder key stack `pack_u64(dom, let_val_opt)` in lockstep with `self.depth`.
@@ -608,6 +635,8 @@ pub struct Kernel {
     pub derive: Box<DeriveTable>,
     pub dep_windows: Box<HashMap<(u32, u32), u64>>,
     pub last_err: Option<Verdict>,
+    pub max_decl_fuel: i64,
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl Deref for Kernel {
@@ -667,7 +696,9 @@ impl Kernel {
             levels: LevelStore::new(),
             succ_stack: Vec::with_capacity(256),
             nat_stack: Vec::with_capacity(256),
+            nat_aliases: Vec::with_capacity(64),
             proj_stack: Vec::with_capacity(64),
+            proj_aliases: Vec::with_capacity(64),
             stack_limit: crate::sys::current_thread_stack_limit(),
             binder_keys: Vec::with_capacity(64),
             cur_params: Vec::new(),
@@ -698,6 +729,8 @@ impl Kernel {
             derive: Box::new(DeriveTable::new()),
             dep_windows: Box::new(HashMap::new()),
             last_err: None,
+            max_decl_fuel: DECLARATION_FUEL,
+            deadline: None,
         }
     }
 
@@ -758,7 +791,9 @@ impl Kernel {
             levels,
             succ_stack: Vec::with_capacity(256),
             nat_stack: Vec::with_capacity(256),
+            nat_aliases: Vec::with_capacity(64),
             proj_stack: Vec::with_capacity(64),
+            proj_aliases: Vec::with_capacity(64),
             stack_limit: crate::sys::current_thread_stack_limit(),
             binder_keys: Vec::with_capacity(64),
             cur_params: Vec::new(),
@@ -789,6 +824,8 @@ impl Kernel {
             derive: Box::new(DeriveTable::new()),
             dep_windows: Box::new(HashMap::new()),
             last_err: None,
+            max_decl_fuel: DECLARATION_FUEL,
+            deadline: None,
         };
         w.reserve_worker_tables(size_hint, true, nthreads);
         w
@@ -855,11 +892,16 @@ impl Kernel {
                 .unwrap_or(default_ret);
             self.retention_limit = ret;
             if size_hint >= (256 << 10) {
-                let v_hint = (ret / 2).clamp(1 << 12, 1 << 21);
+                let init_ret = if size_hint < (64 << 20) {
+                    (size_hint / 48).clamp(64_000, ret)
+                } else {
+                    ret
+                };
+                let v_hint = (init_ret / 2).clamp(1 << 12, 1 << 21);
                 self.store.reserve_vals(v_hint);
                 self.store.envs.reserve(v_hint);
                 self.store.args.reserve(v_hint * 2);
-                if self.tables.reserve_for_worker(ret) {
+                if self.tables.reserve_for_worker(init_ret) {
                     self.widened = true;
                 }
             }
@@ -881,11 +923,16 @@ impl Kernel {
                     self.widened = true;
                 }
             } else {
-                let v_hint = (ret / 2).clamp(1 << 12, 1 << 21);
+                let init_ret = if size_hint < (64 << 20) {
+                    (size_hint / 48).clamp(64_000, ret)
+                } else {
+                    ret
+                };
+                let v_hint = (init_ret / 2).clamp(1 << 12, 1 << 21);
                 self.store.reserve_vals(v_hint);
                 self.store.envs.reserve(v_hint);
                 self.store.args.reserve(v_hint * 2);
-                if self.tables.reserve_for_worker(ret) {
+                if self.tables.reserve_for_worker(init_ret) {
                     self.widened = true;
                 }
             }
@@ -1091,6 +1138,74 @@ impl Kernel {
             sh.head_class.resize(idx + 1, HC_INERT);
         }
         sh.head_class[idx] = cls;
+    }
+
+    #[inline(always)]
+    pub fn sort_class(&self, name: u32) -> u8 {
+        let idx = name as usize;
+        if idx < self.sort_class.len() {
+            unsafe { *self.sort_class.get_unchecked(idx) }
+        } else {
+            SC_UNKNOWN
+        }
+    }
+
+    #[inline]
+    pub fn set_sort_class(&mut self, name: u32, cls: u8) {
+        let sh = self.shared_mut();
+        let idx = name as usize;
+        if idx >= sh.sort_class.len() {
+            sh.sort_class.resize(idx + 1, SC_UNKNOWN);
+        }
+        sh.sort_class[idx] = cls;
+    }
+
+    /// Statically classify a declaration's type `ty` into `SC_* | arity` for O(1) `is_prop`
+    /// and `definitely_non_proof`.
+    #[inline]
+    pub fn classify_and_set_sort_class(&mut self, name: u32, mut ty: u32) {
+        let mut k = 0u32;
+        loop {
+            let n = self.node(ty);
+            if n.tag != TermTag::Pi {
+                break;
+            }
+            k += 1;
+            if k > 63 {
+                return;
+            }
+            ty = n.b;
+        }
+        let end = self.node(ty);
+        let cls = if end.tag == TermTag::Sort {
+            if end.a == LEVEL_ZERO {
+                SC_SORT_PROP | (k as u8)
+            } else if self.levels.is_definitely_nonzero(end.a) {
+                SC_SORT_NONPROP | (k as u8)
+            } else {
+                SC_UNKNOWN
+            }
+        } else {
+            let mut m = 0u32;
+            let mut cur = end;
+            while cur.tag == TermTag::App {
+                m += 1;
+                cur = self.node(cur.a);
+            }
+            if cur.tag == TermTag::Const {
+                let sc = self.sort_class(cur.a);
+                if (sc & 0xC0) == SC_SORT_NONPROP && (sc & 0x3F) as u32 == m {
+                    SC_TERM_NONPROP | (k as u8)
+                } else {
+                    SC_UNKNOWN
+                }
+            } else {
+                SC_UNKNOWN
+            }
+        };
+        if cls != SC_UNKNOWN {
+            self.set_sort_class(name, cls);
+        }
     }
 
     #[inline(always)]
@@ -1415,6 +1530,24 @@ impl Kernel {
         Ok(())
     }
 
+    pub fn set_max_steps(&mut self, steps: i64) {
+        self.max_decl_fuel = steps.max(1);
+    }
+
+    pub fn set_timeout_ms(&mut self, ms: u64) {
+        self.deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    }
+
+    #[inline]
+    pub fn check_deadline(&self) -> KResult<()> {
+        if let Some(dl) = self.deadline {
+            if std::time::Instant::now() >= dl {
+                return Err(Verdict::decline("timeout exceeded"));
+            }
+        }
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     fn out_of_fuel(&mut self) -> FResult<()> {
@@ -1422,12 +1555,17 @@ impl Kernel {
             self.probe_exhausted = true;
             return Err(ErrToken);
         }
-        if !self.alpha_on && !self.alpha.disabled {
+        if let Some(dl) = self.deadline {
+            if std::time::Instant::now() >= dl {
+                return Err(self.decline("timeout exceeded"));
+            }
+        }
+        if !self.alpha_on && !self.alpha.disabled && self.max_decl_fuel > ALPHA_ADAPTIVE_STEPS {
             self.alpha_on = true;
             if self.ite_const != 0 && self.ite_seq < self.cur_seq {
                 self.ite_active = self.ite_const;
             }
-            self.fuel = DECLARATION_FUEL - ALPHA_ADAPTIVE_STEPS;
+            self.fuel = self.max_decl_fuel - ALPHA_ADAPTIVE_STEPS;
             return Ok(());
         }
         Err(self.decline("conversion step limit"))

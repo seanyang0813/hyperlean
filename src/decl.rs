@@ -32,7 +32,7 @@ impl Kernel {
             self.widened = true;
         }
         self.advance_decl_epoch();
-        self.fuel = ALPHA_ADAPTIVE_STEPS;
+        self.fuel = self.max_decl_fuel.min(ALPHA_ADAPTIVE_STEPS);
         self.alpha_on = false;
         self.alpha.reset_probe_stats();
         self.ite_active = 0;
@@ -46,7 +46,9 @@ impl Kernel {
         self.expr_stack.clear();
         self.succ_stack.clear();
         self.nat_stack.clear();
+        self.nat_aliases.clear();
         self.proj_stack.clear();
+        self.proj_aliases.clear();
     }
 
     /// Fast path for compact safe `def`/`thm`/`axiom`/`opaque` records parsed by SWAR reader!
@@ -115,6 +117,7 @@ impl Kernel {
                 seq,
             };
             self.shared_mut().decls.insert(name_id, decl);
+            self.classify_and_set_sort_class(name_id, ty);
             if kind == DeclKind::Def {
                 self.set_head_class(name_id, HC_DEF);
                 // Only swap into scratch tables for the ~17 candidate Nat.<op> / ite defs
@@ -138,6 +141,7 @@ impl Kernel {
         }
 
         // Single-threaded fast streaming path (zero parallel overhead!)
+        self.check_deadline()?;
         self.start_declaration();
         self.enter_params(ps);
         let lev_r = self.sort_of(ty, ENV_EMPTY, 0, true);
@@ -163,6 +167,7 @@ impl Kernel {
             seq,
         };
         self.shared_mut().decls.insert(name_id, decl);
+        self.classify_and_set_sort_class(name_id, ty);
         if kind == DeclKind::Def {
             self.set_head_class(name_id, HC_DEF);
             self.try_certify_def(name_id, seq)?;
@@ -173,6 +178,7 @@ impl Kernel {
 
     /// Check one deferred declaration inside a Phase-2 worker, enforcing strict `d.seq < pd.seq` visibility.
     pub fn check_pending_decl(&mut self, pd: PendingDecl, params: &[u32]) -> KResult<()> {
+        self.check_deadline()?;
         self.cur_seq = pd.seq;
         self.start_declaration();
         self.cur_params.clear();
@@ -197,6 +203,12 @@ impl Kernel {
     /// Every worker processes chunks in strictly increasing `seq` order, preserving cache soundness
     /// and cross-declaration memo reuse while dynamically load-balancing tail stragglers.
     pub fn finish_parallel_checks(&mut self) -> KResult<()> {
+        let stats = crate::env::stats_enabled();
+        let p2_total_start = if stats {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let allow_reverse_tail = !self.has_forward_const;
         self.free_phase1_maps();
         if self.tables.retained() > 0 || self.store.recs.len() > 2 {
@@ -212,6 +224,14 @@ impl Kernel {
             let pparams = std::mem::take(&mut self.pending_params);
             crate::sys::enable_thp(crate::sys::THP_MAX_SIZE_SINGLE);
             self.reserve_worker_tables(self.file_size, false, 1);
+            let prep_s = p2_total_start
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0);
+            let check_start = if stats {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             let mut first_decline: Option<Verdict> = None;
             let mut res: KResult<()> = Ok(());
             for pd in pending {
@@ -233,6 +253,13 @@ impl Kernel {
                     }
                 }
             }
+            if let (Some(t0), Some(tc)) = (p2_total_start, check_start) {
+                eprintln!(
+                    "phase2: total={:.3}s (prep={prep_s:.3}s check={:.3}s decls={total} threads=1)",
+                    t0.elapsed().as_secs_f64(),
+                    tc.elapsed().as_secs_f64()
+                );
+            }
             self.cur_seq = u32::MAX;
             crate::sys::disable_thp();
             return match res {
@@ -248,7 +275,11 @@ impl Kernel {
         crate::sys::enable_thp(crate::sys::THP_MAX_SIZE_PARALLEL);
 
         type WorkerVerdicts = (Option<(u32, Verdict)>, Option<(u32, Verdict)>);
-        let p2_start = std::time::Instant::now();
+        let p2_start = if stats {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
 
         let pending = std::mem::take(&mut self.pending_decls);
         let pparams = std::mem::take(&mut self.pending_params);
@@ -366,6 +397,8 @@ impl Kernel {
         let shared = Arc::clone(&self.shared);
 
         let (best_reject, best_decline) = std::thread::scope(|scope| {
+            let max_decl_fuel = self.max_decl_fuel;
+            let deadline = self.deadline;
             let mut handles = Vec::with_capacity(nthreads - 1);
             for _ in 1..nthreads {
                 let sh = Arc::clone(&shared);
@@ -377,6 +410,8 @@ impl Kernel {
                         .spawn_scoped(scope, move || {
                             let mut worker =
                                 Kernel::spawn_worker(sh, lv, per_worker_hint, nthreads);
+                            worker.max_decl_fuel = max_decl_fuel;
+                            worker.deadline = deadline;
                             let res = f(&mut worker);
                             std::mem::forget(worker);
                             res
@@ -412,10 +447,12 @@ impl Kernel {
             }
             (best_rej, best_dec)
         });
-        if std::env::var_os("HYPERLEAN_STATS").is_some() {
+        if let (Some(t0), Some(ps)) = (p2_total_start, p2_start) {
+            let total_s = t0.elapsed().as_secs_f64();
+            let check_s = ps.elapsed().as_secs_f64();
+            let prep_s = (total_s - check_s).max(0.0);
             eprintln!(
-                "phase2: {:.3}s ({total} decls on {nthreads} threads)",
-                p2_start.elapsed().as_secs_f64()
+                "phase2: total={total_s:.3}s (prep={prep_s:.3}s check={check_s:.3}s decls={total} threads={nthreads})"
             );
         }
 
@@ -548,6 +585,8 @@ impl Kernel {
         let base_levels = self.levels.clone();
         let (best_reject, best_decline) = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(nthreads - 1);
+            let max_decl_fuel = self.max_decl_fuel;
+            let deadline = self.deadline;
             for _ in 1..nthreads {
                 let sh = Arc::clone(&shared);
                 let lv = base_levels.clone();
@@ -558,6 +597,8 @@ impl Kernel {
                         .spawn_scoped(scope, move || {
                             let mut worker =
                                 Kernel::spawn_worker(sh, lv, per_worker_hint, nthreads);
+                            worker.max_decl_fuel = max_decl_fuel;
+                            worker.deadline = deadline;
                             f(&mut worker, false)
                         })
                         .expect("failed to spawn worker thread"),
@@ -601,6 +642,12 @@ impl Kernel {
         let saved_depth = self.depth;
         let mut env = ENV_EMPTY;
         loop {
+            while self.node(body).tag == TermTag::Annot {
+                body = self.node(body).a;
+            }
+            while self.node(ty).tag == TermTag::Annot {
+                ty = self.node(ty).a;
+            }
             let b = self.node(body);
             let t = self.node(ty);
             if b.tag != TermTag::Lam || t.tag != TermTag::Pi || b.a != t.a {
