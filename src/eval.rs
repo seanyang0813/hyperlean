@@ -1087,6 +1087,9 @@ impl Kernel {
         let r = self.rec(v);
         let res = self.eval(r.a, r.c, r.d())?;
         self.store.set_core(v, res);
+        if !self.nomemo && res != v {
+            self.store.uf_union_into(v, res);
+        }
         Ok(res)
     }
 

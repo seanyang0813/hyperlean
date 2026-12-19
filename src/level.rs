@@ -126,6 +126,40 @@ impl LevelStore {
         false
     }
 
+    pub fn level_mentions_param(&self, id: u32, param_name: u32) -> bool {
+        let n = unsafe { *self.nodes.get_unchecked(id as usize) };
+        if !n.has_param {
+            return false;
+        }
+        match n.tag {
+            LevelTag::Param => n.a == param_name,
+            LevelTag::Succ => self.level_mentions_param(n.a, param_name),
+            LevelTag::Max | LevelTag::IMax => {
+                self.level_mentions_param(n.a, param_name)
+                    || self.level_mentions_param(n.b, param_name)
+            }
+            LevelTag::Zero => false,
+        }
+    }
+
+    pub fn list_mentions_param(&self, list_id: u32, param_name: u32) -> bool {
+        for &l in self.list_slice(list_id) {
+            if self.level_mentions_param(l, param_name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn sub_mentions_param(&self, sub_id: u32, param_name: u32) -> bool {
+        if sub_id == 0 {
+            return false;
+        }
+        let (_, levels_id) = unsafe { *self.substs.get_unchecked(sub_id as usize) };
+        self.list_mentions_param(levels_id, param_name)
+    }
+
     #[inline(always)]
     pub fn is_definitely_nonzero(&self, id: u32) -> bool {
         let n = unsafe { *self.nodes.get_unchecked(id as usize) };

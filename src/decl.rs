@@ -209,7 +209,7 @@ impl Kernel {
             let pending = std::mem::take(&mut self.pending_decls);
             let pparams = std::mem::take(&mut self.pending_params);
             crate::sys::enable_thp(crate::sys::THP_MAX_SIZE_SINGLE);
-            self.reserve_worker_tables(self.file_size, false);
+            self.reserve_worker_tables(self.file_size, false, 1);
             let mut first_decline: Option<Verdict> = None;
             let mut res: KResult<()> = Ok(());
             for pd in pending {
@@ -373,7 +373,8 @@ impl Kernel {
                     std::thread::Builder::new()
                         .stack_size(256 * 1024 * 1024)
                         .spawn_scoped(scope, move || {
-                            let mut worker = Kernel::spawn_worker(sh, lv, per_worker_hint);
+                            let mut worker =
+                                Kernel::spawn_worker(sh, lv, per_worker_hint, nthreads);
                             let res = f(&mut worker);
                             std::mem::forget(worker);
                             res
@@ -383,7 +384,7 @@ impl Kernel {
             }
 
             // Main thread executes as Worker 0.
-            self.reserve_worker_tables(per_worker_hint, true);
+            self.reserve_worker_tables(per_worker_hint, true, nthreads);
             let mut best_rej: Option<(u32, Verdict)> = None;
             let mut best_dec: Option<(u32, Verdict)> = None;
             let (r0, d0) = run_worker_loop(self);
@@ -553,7 +554,8 @@ impl Kernel {
                     std::thread::Builder::new()
                         .stack_size(256 * 1024 * 1024)
                         .spawn_scoped(scope, move || {
-                            let mut worker = Kernel::spawn_worker(sh, lv, per_worker_hint);
+                            let mut worker =
+                                Kernel::spawn_worker(sh, lv, per_worker_hint, nthreads);
                             f(&mut worker, false)
                         })
                         .expect("failed to spawn worker thread"),
@@ -561,7 +563,7 @@ impl Kernel {
             }
 
             if !preserve_main_cache {
-                self.reserve_worker_tables(per_worker_hint, true);
+                self.reserve_worker_tables(per_worker_hint, true, nthreads);
             }
             let (mut best_rej, mut best_dec) = run_worker(self, preserve_main_cache);
             for h in handles {

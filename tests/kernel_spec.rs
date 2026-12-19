@@ -2774,3 +2774,145 @@ fn spec_indexed_one_ctor_proj_and_def_aliased_reflexive() {
         1,
     );
 }
+
+#[test]
+fn spec_poly_struct_derive_parametricity_and_egraph_transitivity() {
+    // Spec 26:
+    // (1) Universe-polymorphic structure `PolyBox.{u} (α : Sort u)` projection helper `unbox.{u}`
+    //     invoked >32 times (triggering `derive.rs` polymorphic Struct split with wildcard levels
+    //     and `SENTINEL_PARAM` parametricity check) MUST soundly reduce across distinct universe
+    //     instantiations (`u = 1` for `Nat`, `u = 2` for `Type 0`) and MUST reject mismatches.
+    // (2) Transitive `def_eq` chains (`a == b`, `b == c` => `a == c`) via `Store::uf_parent`
+    //     MUST preserve exact soundness and reject unequal endpoints.
+    let make_case = |corrupt: bool| -> Vec<u8> {
+        let mut b = SpecBuilder::new();
+        let p = b.emit_eq_and_nat();
+        let u_name = b.name_str(0, "u");
+        let v_name = b.name_str(0, "v");
+        let u = b.level_param(u_name);
+        let su = b.level_succ(u);
+        let v = b.level_param(v_name);
+        let type_u = b.sort(su);
+        let sort_v = b.sort(v);
+        let l2 = b.level_succ(p.l1);
+        let a_n = b.name_str(0, "a");
+        let x_n = b.name_str(0, "x");
+        let b_n = b.name_str(0, "b");
+        let m_n = b.name_str(0, "m");
+        let h_n = b.name_str(0, "h");
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv2 = b.bvar(2);
+
+        let box_n = b.name_str(0, "PolyBox");
+        let mk_n = b.name_str(box_n, "mk");
+        let rec_n = b.name_str(box_n, "rec");
+        let box_u = b.cnst(box_n, &[u]);
+        let mk_u = b.cnst(mk_n, &[u]);
+
+        let ind_ty = b.forall_e(a_n, type_u, type_u);
+        let mk_ty = {
+            let ret = b.app(box_u, bv1);
+            let inner = b.forall_e(x_n, bv0, ret);
+            b.forall_e(a_n, type_u, inner)
+        };
+        let rec_ty = {
+            let box_a = b.app(box_u, bv0);
+            let mot_ty = b.forall_e(b_n, box_a, sort_v);
+            let mk_ax = b.apps(mk_u, &[bv2, bv0]);
+            let minor_ret = b.app(bv1, mk_ax);
+            let minor_ty = b.forall_e(x_n, bv1, minor_ret);
+            let box_a2 = b.app(box_u, bv2);
+            let rec_ret = b.app(bv2, bv0);
+            let p_major = b.forall_e(b_n, box_a2, rec_ret);
+            let p_minor = b.forall_e(h_n, minor_ty, p_major);
+            let p_mot = b.forall_e(m_n, mot_ty, p_minor);
+            b.forall_e(a_n, type_u, p_mot)
+        };
+        let rule_rhs = {
+            let box_a = b.app(box_u, bv0);
+            let mot_ty = b.forall_e(b_n, box_a, sort_v);
+            let mk_ax = b.apps(mk_u, &[bv2, bv0]);
+            let minor_ret = b.app(bv1, mk_ax);
+            let minor_ty = b.forall_e(x_n, bv1, minor_ret);
+            let body = b.app(bv1, bv0);
+            let l_x = b.lam(x_n, bv2, body);
+            let l_h = b.lam(h_n, minor_ty, l_x);
+            let l_m = b.lam(m_n, mot_ty, l_h);
+            b.lam(a_n, type_u, l_m)
+        };
+        writeln!(
+            b.buf,
+            "{{\"inductive\":{{\"ctors\":[{{\"cidx\":0,\"induct\":{box_n},\"levelParams\":[{u_name}],\"name\":{mk_n},\"numFields\":1,\"numParams\":1,\"type\":{mk_ty}}}],\"recs\":[{{\"all\":[{box_n}],\"k\":false,\"levelParams\":[{v_name},{u_name}],\"name\":{rec_n},\"numIndices\":0,\"numMinors\":1,\"numMotives\":1,\"numParams\":1,\"rules\":[{{\"ctor\":{mk_n},\"nfields\":1,\"rhs\":{rule_rhs}}}],\"type\":{rec_ty}}}],\"types\":[{{\"all\":[{box_n}],\"ctors\":[{mk_n}],\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[{u_name}],\"name\":{box_n},\"numIndices\":0,\"numNested\":0,\"numParams\":1,\"type\":{ind_ty}}}]}}}}"
+        )
+        .unwrap();
+
+        // `def unbox.{u} (a : Type u) (b : PolyBox.{u} a) : a := PolyBox.0 b`
+        let unbox_n = b.name_str(0, "unbox");
+        let unbox_ty = {
+            let box_a = b.app(box_u, bv0);
+            let inner = b.forall_e(b_n, box_a, bv1);
+            b.forall_e(a_n, type_u, inner)
+        };
+        let unbox_val = {
+            let box_a = b.app(box_u, bv0);
+            let proj = b.proj(box_n, 0, bv0);
+            let inner = b.lam(b_n, box_a, proj);
+            b.lam(a_n, type_u, inner)
+        };
+        b.add_def(unbox_n, &[u_name], unbox_ty, unbox_val, "{\"regular\":1}");
+
+        // Warm `unbox.{0}` (Nat : Type 0) and `unbox.{1}` (Type 0 : Type 1) past `HOT_THRESHOLD = 32`!
+        let unbox_0 = b.cnst(unbox_n, &[0]);
+        let mk_0 = b.cnst(mk_n, &[0]);
+        let unbox_1 = b.cnst(unbox_n, &[p.l1]);
+        let mk_1 = b.cnst(mk_n, &[p.l1]);
+        let eq_1 = b.cnst(p.eq_n, &[p.l1]);
+        let eq_refl_1 = b.cnst(p.eq_refl_n, &[p.l1]);
+        let eq_2 = b.cnst(p.eq_n, &[l2]);
+        let eq_refl_2 = b.cnst(p.eq_refl_n, &[l2]);
+
+        let mut cur_nat = p.nat_zero_c;
+        for i in 0..40u32 {
+            let boxed = b.apps(mk_0, &[p.nat_c, cur_nat]);
+            let unboxed = b.apps(unbox_0, &[p.nat_c, boxed]);
+            let tn = b.name_str(0, &format!("warm_u0_{i}"));
+            let ty = b.apps(eq_1, &[p.nat_c, unboxed, cur_nat]);
+            let pf = b.apps(eq_refl_1, &[p.nat_c, cur_nat]);
+            b.add_thm(tn, &[], ty, pf);
+            cur_nat = b.app(p.nat_succ_c, cur_nat);
+        }
+
+        // Now exercise `unbox.{1}` across `Type 0` (distinct universe level!) 40 times
+        let boxed_nat_ty = b.apps(mk_1, &[p.type0, p.nat_c]);
+        let mut cur_ty = p.nat_c;
+        for i in 0..40u32 {
+            let bx = b.apps(mk_1, &[p.type0, cur_ty]);
+            let ub = b.apps(unbox_1, &[p.type0, bx]);
+            let tn = b.name_str(0, &format!("warm_u1_{i}"));
+            let target = if corrupt && i == 39 { p.prop } else { p.nat_c };
+            let ty = b.apps(eq_2, &[p.type0, ub, target]);
+            let pf = b.apps(eq_refl_2, &[p.type0, target]);
+            b.add_thm(tn, &[], ty, pf);
+            cur_ty = ub;
+        }
+        // Transitive E-graph chain: `unbox.{1} (mk.{1} Nat) == Nat`
+        let ub_final = b.apps(unbox_1, &[p.type0, boxed_nat_ty]);
+        let tn_trans = b.name_str(0, "egraph_trans");
+        let ty_trans = b.apps(eq_2, &[p.type0, cur_ty, ub_final]);
+        let pf_trans = b.apps(eq_refl_2, &[p.type0, p.nat_c]);
+        b.add_thm(tn_trans, &[], ty_trans, pf_trans);
+        b.finish()
+    };
+
+    assert_all_modes_exit(
+        "spec_poly_struct_derive_and_egraph_ok",
+        &make_case(false),
+        0,
+    );
+    assert_all_modes_exit(
+        "spec_poly_struct_derive_mismatch_reject",
+        &make_case(true),
+        1,
+    );
+}

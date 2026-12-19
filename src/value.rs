@@ -200,12 +200,15 @@ impl BigNatArena {
     }
 }
 
-/// Two-array SoA semantic value & environment store (`recs` 16B + `memos` 16B).
+/// Two-array SoA semantic value & environment store (`recs` 16B + `memos` 16B) plus
+/// compact 4B/val Union-Find equivalence-class parent links (`uf_parent`, 0 = root)
+/// for O(α(n)) transitive definitional equality and congruence closure.
 /// Index 0 in `recs` is NONE sentinel; index 1 is UNUSED sentinel.
 /// Index 0 in `envs` is EMPTY sentinel.
 pub struct Store {
     pub recs: Vec<ValRec>,
     pub memos: Vec<ValMemo>,
+    pub uf_parent: Vec<ValId>,
     pub args: Vec<ValId>,
     pub envs: Vec<EnvRec>,
     pub bignats: BigNatArena,
@@ -216,6 +219,7 @@ impl Store {
         let mut s = Self {
             recs: Vec::with_capacity(cap),
             memos: Vec::with_capacity(cap),
+            uf_parent: Vec::with_capacity(cap),
             args: Vec::with_capacity(cap * 2),
             envs: Vec::with_capacity(cap / 2 + 64),
             bignats: BigNatArena::new(),
@@ -228,6 +232,7 @@ impl Store {
         // Val 0 = NONE
         self.recs.push(ValRec::default());
         self.memos.push(ValMemo::default());
+        self.uf_parent.push(0);
         // Val 1 = UNUSED
         self.recs.push(ValRec::pack(ValKind::Unused, 0, 0, 0, 0, 0));
         self.memos.push(ValMemo {
@@ -236,6 +241,7 @@ impl Store {
             ty: 0,
             unfold: UNFOLD_NO,
         });
+        self.uf_parent.push(0);
         // Env 0 = EMPTY
         self.envs.push(EnvRec::default());
     }
@@ -243,6 +249,7 @@ impl Store {
     pub fn clear(&mut self) {
         self.recs.clear();
         self.memos.clear();
+        self.uf_parent.clear();
         self.args.clear();
         self.envs.clear();
         self.bignats.clear();
@@ -253,11 +260,14 @@ impl Store {
         if self.recs.capacity() > max_vals {
             self.recs = Vec::new();
             self.memos = Vec::new();
+            self.uf_parent = Vec::new();
             self.recs = Vec::with_capacity(keep_vals);
             self.memos = Vec::with_capacity(keep_vals);
+            self.uf_parent = Vec::with_capacity(keep_vals);
         } else {
             self.recs.clear();
             self.memos.clear();
+            self.uf_parent.clear();
         }
         if self.args.capacity() > max_vals.saturating_mul(4) {
             self.args = Vec::new();
@@ -286,6 +296,8 @@ impl Store {
             self.recs.set_len(len + 1);
             self.memos.as_mut_ptr().add(len).write(ValMemo::default());
             self.memos.set_len(len + 1);
+            self.uf_parent.as_mut_ptr().add(len).write(0);
+            self.uf_parent.set_len(len + 1);
         }
         len as ValId
     }
@@ -295,14 +307,60 @@ impl Store {
     fn grow_vals(&mut self) {
         let add = self.recs.capacity().max(1024);
         self.recs.reserve(add);
-        let need_memos = self.recs.capacity().saturating_sub(self.memos.len());
+        let target_cap = self.recs.capacity();
+        let need_memos = target_cap.saturating_sub(self.memos.len());
         self.memos.reserve(need_memos);
+        let need_uf = target_cap.saturating_sub(self.uf_parent.len());
+        self.uf_parent.reserve(need_uf);
     }
 
     pub fn reserve_vals(&mut self, add: usize) {
         self.recs.reserve(add);
-        let need_memos = self.recs.capacity().saturating_sub(self.memos.len());
+        let target_cap = self.recs.capacity();
+        let need_memos = target_cap.saturating_sub(self.memos.len());
         self.memos.reserve(need_memos);
+        let need_uf = target_cap.saturating_sub(self.uf_parent.len());
+        self.uf_parent.reserve(need_uf);
+    }
+
+    /// Find canonical E-class representative for `v` with Tarjan path halving.
+    #[inline(always)]
+    pub fn uf_find(&mut self, v: ValId) -> ValId {
+        let p = unsafe { *self.uf_parent.get_unchecked(v as usize) };
+        if p == 0 {
+            return v;
+        }
+        self.uf_find_slow(v, p)
+    }
+
+    #[inline(never)]
+    fn uf_find_slow(&mut self, mut v: ValId, mut p: ValId) -> ValId {
+        loop {
+            let gp = unsafe { *self.uf_parent.get_unchecked(p as usize) };
+            if gp == 0 {
+                return p;
+            }
+            unsafe {
+                *self.uf_parent.get_unchecked_mut(v as usize) = gp;
+            }
+            v = gp;
+            p = unsafe { *self.uf_parent.get_unchecked(v as usize) };
+            if p == 0 {
+                return v;
+            }
+        }
+    }
+
+    /// Merge `a`'s E-class into `b`'s E-class, keeping `b`'s root as representative.
+    #[inline(always)]
+    pub fn uf_union_into(&mut self, a: ValId, b: ValId) {
+        let ra = self.uf_find(a);
+        let rb = self.uf_find(b);
+        if ra != rb {
+            unsafe {
+                *self.uf_parent.get_unchecked_mut(ra as usize) = rb;
+            }
+        }
     }
 
     #[inline(always)]
@@ -550,7 +608,7 @@ impl Tables {
     pub fn clear_and_cap(&mut self, retention_limit: usize) {
         let envs_cap = ((retention_limit * 2) / 3)
             .next_power_of_two()
-            .clamp(1 << 14, 1 << 21);
+            .clamp(1 << 14, 1 << 20);
         let spines_cap = (retention_limit / 2)
             .next_power_of_two()
             .clamp(1 << 14, 1 << 21);
@@ -571,8 +629,8 @@ impl Tables {
         self.evals.recycle_capped(mid_cap);
         self.checked.recycle_capped(small_cap);
         self.inferred.recycle_capped(small_cap >> 1);
-        self.verdicts.recycle_capped(mid_cap);
-        self.failures.recycle_capped(1 << 14);
+        self.verdicts.recycle_capped(1 << 12);
+        self.failures.recycle_capped(1 << 12);
         self.agrees.clear();
         self.infer_agrees.clear();
         self.heads.clear();
@@ -607,8 +665,7 @@ impl Tables {
         self.closures
             .reserve_empty((n >> 1).clamp(1 << 14, 1 << 23));
         self.checked.reserve_empty((n >> 2).clamp(1 << 13, 1 << 21));
-        self.verdicts
-            .reserve_empty((n >> 2).clamp(1 << 13, 1 << 22));
+        self.verdicts.reserve_empty(1 << 12);
         self.inferred
             .reserve_empty((n >> 3).clamp(1 << 12, 1 << 20));
         self.consts.reserve_empty((n >> 4).clamp(1 << 12, 1 << 19));
@@ -638,7 +695,7 @@ impl Tables {
         // eliminating mid-cycle 4x reallocs and `recycle_capped` munmap/mmap page-fault churn.
         let envs_cap = ((retention_limit * 2) / 3)
             .next_power_of_two()
-            .clamp(1 << 14, 1 << 21);
+            .clamp(1 << 14, 1 << 20);
         let spines_cap = (retention_limit / 2)
             .next_power_of_two()
             .clamp(1 << 14, 1 << 21);
@@ -652,7 +709,7 @@ impl Tables {
         self.spines.reserve_empty(spines_cap);
         self.evals.reserve_empty(mid_cap);
         self.closures.reserve_empty(mid_cap);
-        self.verdicts.reserve_empty(mid_cap);
+        self.verdicts.reserve_empty(1 << 12);
         self.checked.reserve_empty(small_cap);
         self.inferred.reserve_empty(small_cap >> 1);
         self.consts

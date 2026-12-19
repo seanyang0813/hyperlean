@@ -46,6 +46,18 @@ impl Kernel {
             let v = self.env_get(env, n.a)?;
             return self.bound_type(v);
         }
+        if n.tag == TermTag::Const && !n.is_level_dep() && !self.nomemo {
+            let key = pack_u64(id, 0);
+            let h = mix_key(key);
+            let c = self.tables.heads.get(key, h) as ValId;
+            if c != VAL_NONE {
+                let ty = self.store.get_ty(c);
+                if ty != VAL_NONE {
+                    return Ok(ty);
+                }
+            }
+            return self.infer_const_mono(n, key, h);
+        }
         if n.tag == TermTag::App && !n.is_closed() {
             return self.infer_open_app(id, n, env, sub, check);
         }
@@ -258,6 +270,32 @@ impl Kernel {
                 self.bound_type(v)
             }
         }
+    }
+
+    #[inline(never)]
+    fn infer_const_mono(&mut self, n: Node, key: u64, h: u64) -> FResult<ValId> {
+        let Some(d) = self.get_decl(n.a) else {
+            if self.unsafe_names.contains(&n.a) {
+                return Err(self.reject("safe declaration uses unsafe constant"));
+            }
+            let name = self.names.format_name(n.a);
+            return Err(self.reject(format!("undeclared constant {name}")));
+        };
+        let expected_n = self.levels.list_slice(d.params_id).len();
+        let got_n = self.levels.list_slice(n.b).len();
+        if unlikely(expected_n != got_n) {
+            return Err(self.reject("constant universe parameter count mismatch"));
+        }
+        let c = self.mk_const(n.a, n.b);
+        self.tables.heads.put(key, h, c as u64);
+        let known = self.store.get_ty(c);
+        if known != VAL_NONE {
+            return Ok(known);
+        }
+        let csub = self.levels.intern_sub(d.params_id, n.b);
+        let ty = self.eval(d.ty, ENV_EMPTY, csub)?;
+        self.store.set_ty(c, ty);
+        Ok(ty)
     }
 
     fn infer_const(&mut self, n: Node, sub: u32, check: bool) -> FResult<ValId> {
@@ -1004,6 +1042,11 @@ impl Kernel {
                 let Some(d) = self.get_decl(r.a) else {
                     return Err(self.reject("undeclared constant in value_type"));
                 };
+                if unlikely(
+                    self.levels.list_slice(d.params_id).len() != self.levels.list_slice(r.b).len(),
+                ) {
+                    return Err(self.reject("constant universe parameter count mismatch"));
+                }
                 let sub = self.levels.intern_sub(d.params_id, r.b);
                 self.eval(d.ty, ENV_EMPTY, sub)
             }

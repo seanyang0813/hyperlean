@@ -23,6 +23,10 @@ const TEMPLATE_NODES: usize = 256;
 const MAX_CTORS: usize = 8;
 const MAX_VREGS: usize = 255;
 const MAX_EREGS: usize = 128;
+/// Wildcard constructor universe list for parametric `Proj`-only polymorphic structure splits.
+const WILDCARD_LEVELS: u32 = u32::MAX;
+/// Uninhabited sentinel universe parameter name used to prove parametricity of polymorphic `Struct` splits.
+const SENTINEL_PARAM: u32 = u32::MAX - 1;
 
 #[derive(Clone, Copy)]
 enum DeriveBlocker {
@@ -57,6 +61,7 @@ impl Kernel {
         levels: u32,
         v: ValId,
         decl: Declaration,
+        allow_leaf_only: bool,
     ) -> FResult<Option<ValId>> {
         let key = pack_u64(name, levels);
         let h = mix_key(key);
@@ -65,9 +70,9 @@ impl Kernel {
             return Ok(None);
         }
         if st >= HOT_RULE_BASE {
-            return self.fire_rule((st - HOT_RULE_BASE) as u32, v);
+            return self.fire_rule((st - HOT_RULE_BASE) as u32, v, allow_leaf_only);
         }
-        self.hot_step_slow(name, levels, v, decl, key, h, st)
+        self.hot_step_slow(name, levels, v, decl, key, h, st, allow_leaf_only)
     }
 
     #[inline(never)]
@@ -81,6 +86,7 @@ impl Kernel {
         key: u64,
         h: u64,
         st: u64,
+        allow_leaf_only: bool,
     ) -> FResult<Option<ValId>> {
         if st == 0 {
             if self.native_nat_ops.contains(name) || self.node(decl.body).tag != TermTag::Lam {
@@ -102,14 +108,27 @@ impl Kernel {
         let new_st = self.derive_rule(name, levels, decl)?;
         self.derive.hot.put(key, h, new_st);
         if new_st >= HOT_RULE_BASE {
-            self.fire_rule((new_st - HOT_RULE_BASE) as u32, v)
+            self.fire_rule((new_st - HOT_RULE_BASE) as u32, v, allow_leaf_only)
         } else {
             Ok(None)
         }
     }
 
-    fn fire_rule(&mut self, rule_idx: u32, v: ValId) -> FResult<Option<ValId>> {
+    fn fire_rule(
+        &mut self,
+        rule_idx: u32,
+        v: ValId,
+        allow_leaf_only: bool,
+    ) -> FResult<Option<ValId>> {
         let rule = unsafe { *self.derive.rules.get_unchecked(rule_idx as usize) };
+        if !allow_leaf_only
+            && matches!(
+                unsafe { *self.derive.nodes.get_unchecked(rule.root as usize) },
+                DeriveNode::Leaf { .. }
+            )
+        {
+            return Ok(None);
+        }
         let arity = rule.arity as usize;
         let nargs = self.app_nargs(v);
         if nargs < arity {
@@ -197,7 +216,8 @@ impl Kernel {
                                     let br = unsafe { *self.derive.branches.get_unchecked(bi) };
                                     if br.ctor == hr.a
                                         && br.nargs as usize == wn
-                                        && self.levels.lists_eq(br.levels, hr.b)
+                                        && (br.levels == WILDCARD_LEVELS
+                                            || self.levels.lists_eq(br.levels, hr.b))
                                     {
                                         if slot_len + wn > env_slots.len() {
                                             if !did_tco {
@@ -378,25 +398,38 @@ impl Kernel {
                     head,
                     args_start,
                 } => {
-                    let vbase = self.val_stack.len();
                     let len = args_len as usize;
                     let astart = args_start as usize;
-                    self.val_stack.reserve(len);
-                    unsafe {
-                        let dst_ptr = self.val_stack.as_mut_ptr().add(vbase);
-                        let reg_ptr = self.derive.op_args.as_ptr().add(astart);
-                        let mut j = 0usize;
-                        while j < len {
-                            let r = *reg_ptr.add(j) as usize;
-                            *dst_ptr.add(j) = *vregs.get_unchecked(r);
-                            j += 1;
+                    let res = if len == 1 {
+                        let r0 = unsafe { *self.derive.op_args.get_unchecked(astart) } as usize;
+                        let a0 = unsafe { *vregs.get_unchecked(r0) };
+                        self.mk_app1(head, a0, false)?
+                    } else if len == 2 {
+                        let r0 = unsafe { *self.derive.op_args.get_unchecked(astart) } as usize;
+                        let r1 = unsafe { *self.derive.op_args.get_unchecked(astart + 1) } as usize;
+                        let a0 = unsafe { *vregs.get_unchecked(r0) };
+                        let a1 = unsafe { *vregs.get_unchecked(r1) };
+                        self.mk_app2(head, a0, a1, false)?
+                    } else {
+                        let vbase = self.val_stack.len();
+                        self.val_stack.reserve(len);
+                        unsafe {
+                            let dst_ptr = self.val_stack.as_mut_ptr().add(vbase);
+                            let reg_ptr = self.derive.op_args.as_ptr().add(astart);
+                            let mut j = 0usize;
+                            while j < len {
+                                let r = *reg_ptr.add(j) as usize;
+                                *dst_ptr.add(j) = *vregs.get_unchecked(r);
+                                j += 1;
+                            }
+                            self.val_stack.set_len(vbase + len);
                         }
-                        self.val_stack.set_len(vbase + len);
-                    }
-                    let res = self.mk_app_from_stack(head, vbase, vbase + len);
-                    self.val_stack.truncate(vbase);
+                        let r = self.mk_app_from_stack(head, vbase, vbase + len);
+                        self.val_stack.truncate(vbase);
+                        r?
+                    };
                     unsafe {
-                        *vregs.get_unchecked_mut(dst as usize) = res?;
+                        *vregs.get_unchecked_mut(dst as usize) = res;
                     }
                 }
                 TemplateOp::Apply {
@@ -405,26 +438,33 @@ impl Kernel {
                     args_len,
                     args_start,
                 } => {
-                    let vbase = self.val_stack.len();
                     let len = args_len as usize;
                     let astart = args_start as usize;
-                    self.val_stack.reserve(len);
-                    unsafe {
-                        let dst_ptr = self.val_stack.as_mut_ptr().add(vbase);
-                        let reg_ptr = self.derive.op_args.as_ptr().add(astart);
-                        let mut j = 0usize;
-                        while j < len {
-                            let r = *reg_ptr.add(j) as usize;
-                            *dst_ptr.add(j) = *vregs.get_unchecked(r);
-                            j += 1;
-                        }
-                        self.val_stack.set_len(vbase + len);
-                    }
                     let hval = unsafe { *vregs.get_unchecked(head_reg as usize) };
-                    let res = self.apply_from_stack(hval, vbase);
-                    self.val_stack.truncate(vbase);
+                    let res = if len == 1 {
+                        let r0 = unsafe { *self.derive.op_args.get_unchecked(astart) } as usize;
+                        let a0 = unsafe { *vregs.get_unchecked(r0) };
+                        self.apply1(hval, a0)?
+                    } else {
+                        let vbase = self.val_stack.len();
+                        self.val_stack.reserve(len);
+                        unsafe {
+                            let dst_ptr = self.val_stack.as_mut_ptr().add(vbase);
+                            let reg_ptr = self.derive.op_args.as_ptr().add(astart);
+                            let mut j = 0usize;
+                            while j < len {
+                                let r = *reg_ptr.add(j) as usize;
+                                *dst_ptr.add(j) = *vregs.get_unchecked(r);
+                                j += 1;
+                            }
+                            self.val_stack.set_len(vbase + len);
+                        }
+                        let r = self.apply_from_stack(hval, vbase);
+                        self.val_stack.truncate(vbase);
+                        r?
+                    };
                     unsafe {
-                        *vregs.get_unchecked_mut(dst as usize) = res?;
+                        *vregs.get_unchecked_mut(dst as usize) = res;
                     }
                 }
                 TemplateOp::Proj {
@@ -778,6 +818,7 @@ impl Kernel {
 
         let saved_deriving = self.deriving;
         let saved_nomemo = self.nomemo;
+        let saved_ite = self.ite_active;
         let outer_fuel = self.fuel;
         let saved_probe = self.probe_fuel;
         let saved_exh = self.probe_exhausted;
@@ -790,6 +831,7 @@ impl Kernel {
         }
         self.deriving = true;
         self.nomemo = true;
+        self.ite_active = 0;
         self.fuel = budget;
         self.probe_fuel = outer_fuel;
         self.probe_exhausted = false;
@@ -802,6 +844,7 @@ impl Kernel {
             &mut slots,
             0,
             nodes_before,
+            false,
         );
 
         let spent = budget - self.fuel;
@@ -810,13 +853,42 @@ impl Kernel {
         self.probe_exhausted = saved_exh;
         self.deriving = saved_deriving;
         self.nomemo = saved_nomemo;
+        self.ite_active = saved_ite;
         self.val_stack.truncate(saved_vstack);
         self.expr_stack.truncate(saved_estack);
         self.succ_stack.truncate(saved_sstack);
 
         match res {
             Ok(Some(root)) => {
-                let keep = matches!(self.derive.nodes[root as usize], DeriveNode::Split { .. });
+                let keep = match self.derive.nodes[root as usize] {
+                    DeriveNode::Split { .. } => true,
+                    DeriveNode::Leaf {
+                        direct,
+                        ops_start,
+                        ops_len,
+                        out_reg,
+                        neregs,
+                        ..
+                    } => {
+                        // Only keep pure non-branching supercombinators (`neregs == 0`, no untrimmed
+                        // Binder/Delayed env construction) that make progress without self-TCO.
+                        let usable = neregs == 0
+                            && (ops_len > 0 || direct != VAL_NONE || (out_reg & 0x8000) != 0);
+                        let self_tco = ops_len > 0
+                            && matches!(
+                                self.derive.ops[ops_start as usize + ops_len as usize - 1],
+                                TemplateOp::ConstApp {
+                                    dst,
+                                    head,
+                                    args_len,
+                                    ..
+                                } if (dst as u16) == out_reg
+                                    && head == f_val
+                                    && (args_len as usize) == arity
+                            );
+                        usable && !self_tco
+                    }
+                };
                 if !keep {
                     self.derive.nodes.truncate(nodes_before);
                     self.derive.branches.truncate(branches_before);
@@ -841,6 +913,64 @@ impl Kernel {
                 Ok(HOT_NEVER)
             }
         }
+    }
+
+    /// Soundly verify that a compiled leaf value `v` does NOT mention `SENTINEL_PARAM`
+    /// anywhere (in any Sort, Const level list, Binder/Delayed sub, or captured Env).
+    /// Returns `true` if the sentinel might be mentioned (conservative on budget exhaustion).
+    fn val_mentions_sentinel(&self, v: ValId, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        let r = self.rec(v);
+        match r.kind() {
+            ValKind::Sort => self.levels.level_mentions_param(r.a, SENTINEL_PARAM),
+            ValKind::Const => self.levels.list_mentions_param(r.b, SENTINEL_PARAM),
+            ValKind::App => {
+                if self.val_mentions_sentinel(r.a, budget) {
+                    return true;
+                }
+                let start = r.b as usize;
+                let len = r.d() as usize;
+                for i in 0..len {
+                    if self.val_mentions_sentinel(self.store.args[start + i], budget) {
+                        return true;
+                    }
+                }
+                false
+            }
+            ValKind::Proj => self.val_mentions_sentinel(r.b, budget),
+            ValKind::Binder => {
+                self.levels.sub_mentions_param(r.d(), SENTINEL_PARAM)
+                    || self.val_mentions_sentinel(r.b, budget)
+                    || self.env_mentions_sentinel(r.c, budget)
+            }
+            ValKind::Delayed => {
+                self.levels.sub_mentions_param(r.d(), SENTINEL_PARAM)
+                    || self.env_mentions_sentinel(r.c, budget)
+            }
+            ValKind::Var => {
+                self.val_mentions_sentinel(r.b, budget)
+                    || (r.has_let_val() && self.val_mentions_sentinel(r.c, budget))
+            }
+            _ => false,
+        }
+    }
+
+    fn env_mentions_sentinel(&self, mut env: EnvId, budget: &mut usize) -> bool {
+        while env != crate::value::ENV_EMPTY {
+            if *budget == 0 {
+                return true;
+            }
+            *budget -= 1;
+            let er = self.store.env_rec(env);
+            if self.val_mentions_sentinel(er.head, budget) {
+                return true;
+            }
+            env = er.tail;
+        }
+        false
     }
 
     fn resolve_slot(&mut self, slots: &[DSlot], idx: usize) -> FResult<ValId> {
@@ -966,6 +1096,7 @@ impl Kernel {
         slots: &mut Vec<DSlot>,
         depth: u32,
         nodes_base: usize,
+        sentinel_active: bool,
     ) -> FResult<Option<u32>> {
         if self.derive.nodes.len() - nodes_base >= MAX_NODES {
             return Ok(None);
@@ -983,19 +1114,29 @@ impl Kernel {
         };
         let cur_nslots = slots.len();
         let make_leaf = |k: &mut Kernel| -> DeriveNode {
+            let unusable = DeriveNode::Leaf {
+                direct: VAL_NONE,
+                ops_start: 0,
+                ops_len: 0,
+                out_reg: 0,
+                nvregs: 0,
+                neregs: 0,
+            };
+            if depth == 0 && r == app {
+                return unusable;
+            }
+            if sentinel_active {
+                let mut check_budget = TEMPLATE_NODES * 4;
+                if k.val_mentions_sentinel(r, &mut check_budget) {
+                    return unusable;
+                }
+            }
             let mut sz = 0usize;
             k.template_size(r, &mut sz);
             if sz <= TEMPLATE_NODES {
                 k.compile_leaf(r, base_depth, cur_nslots)
             } else {
-                DeriveNode::Leaf {
-                    direct: VAL_NONE,
-                    ops_start: 0,
-                    ops_len: 0,
-                    out_reg: 0,
-                    nvregs: 0,
-                    neregs: 0,
-                }
+                unusable
             }
         };
         let Some((slot_idx, blocker)) = split else {
@@ -1009,6 +1150,12 @@ impl Kernel {
                 rec_name,
                 rec_levels,
             } => {
+                if sentinel_active && self.levels.list_mentions_param(rec_levels, SENTINEL_PARAM) {
+                    let leaf_node = make_leaf(self);
+                    let idx = self.derive.nodes.len() as u32;
+                    self.derive.nodes.push(leaf_node);
+                    return Ok(Some(idx));
+                }
                 let Some(ri) = self.recursors.get(rec_name) else {
                     let leaf_node = make_leaf(self);
                     let idx = self.derive.nodes.len() as u32;
@@ -1058,13 +1205,14 @@ impl Kernel {
             self.derive.nodes.push(leaf_node);
             return Ok(Some(idx));
         }
-        let ctor_levels = match rec_levels_opt {
+        let (ctor_levels, branch_levels, child_sentinel) = match rec_levels_opt {
             Some(rec_levels) => {
                 let rec_ls = self.levels.list_slice(rec_levels).to_vec();
                 if rec_ls.len() == ind_nlevels {
-                    rec_levels
+                    (rec_levels, rec_levels, sentinel_active)
                 } else if rec_ls.len() == ind_nlevels + 1 {
-                    self.levels.intern_list(&rec_ls[1..])
+                    let cl = self.levels.intern_list(&rec_ls[1..]);
+                    (cl, cl, sentinel_active)
                 } else {
                     let leaf_node = make_leaf(self);
                     let idx = self.derive.nodes.len() as u32;
@@ -1073,9 +1221,16 @@ impl Kernel {
                 }
             }
             None => {
-                // Proj does not carry universe levels: split monomorphic structures directly (levels = 0).
+                // Proj does not inspect constructor universe levels: split monomorphic structures
+                // directly, and split universe-polymorphic structures (typeclasses, Prod, Subtype,
+                // etc.) using an uninhabited sentinel universe param verified absent from all leaves!
                 if ind_nlevels == 0 {
-                    0
+                    (0, 0, sentinel_active)
+                } else if ind_nlevels <= 16 {
+                    let sp = self.levels.mk_param(SENTINEL_PARAM);
+                    let buf = [sp; 16];
+                    let cl = self.levels.intern_list(&buf[..ind_nlevels]);
+                    (cl, WILDCARD_LEVELS, true)
                 } else {
                     let leaf_node = make_leaf(self);
                     let idx = self.derive.nodes.len() as u32;
@@ -1120,6 +1275,7 @@ impl Kernel {
                 slots,
                 depth + 1,
                 nodes_base,
+                child_sentinel,
             )?;
 
             slots[slot_idx].head = 0;
@@ -1132,7 +1288,7 @@ impl Kernel {
             };
             local_branches.push(DeriveBranch {
                 ctor: cid,
-                levels: ctor_levels,
+                levels: branch_levels,
                 nargs: nargs as u16,
                 node: cn,
             });

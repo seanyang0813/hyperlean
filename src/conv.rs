@@ -6,30 +6,31 @@ use crate::value::{EnvId, ValId, ValKind, ValRec, ENV_EMPTY, VAL_NONE};
 
 const SAME_FUEL: u32 = 512;
 const PAST_CAP: usize = 4;
-/// Positive `def_eq` verdict sentinel (monotonically valid across declarations within `env_epoch`).
-/// Negative `def_eq` verdicts store `self.decl_epoch as u64` (`1..=u32::MAX`) so they expire in
-/// O(1) at every declaration boundary without zeroing the hash table.
-const VERDICT_POS: u64 = u64::MAX;
+// Negative `def_eq` verdicts store `self.decl_epoch as u64` (`1..=u32::MAX`) so they expire in
+// O(1) at every declaration boundary without zeroing the hash table. Positive equalities live in
+// `Store::uf_parent` (Union-Find E-classes) for O(α(n)) transitivity and congruence closure.
 
 impl Kernel {
-    /// Full definitional equality check (`def_eq`), memoized in `tables.verdicts`.
+    /// Full definitional equality check (`def_eq`), using Union-Find E-classes for positive
+    /// equalities and `tables.verdicts` (keyed on canonical E-class roots) for negative verdicts.
     #[inline(always)]
     pub fn def_eq(&mut self, t: ValId, s: ValId) -> FResult<bool> {
         if t == s {
             return Ok(true);
         }
-        let key = ordered_pair(t, s);
-        let h = mix_key(key);
-        let known = self.tables.verdicts.get(key, h);
-        if known != 0 {
-            if known == VERDICT_POS {
-                return Ok(true);
-            }
-            if known == self.decl_epoch as u64 {
+        let rt = self.store.uf_find(t);
+        let rs = self.store.uf_find(s);
+        if rt == rs {
+            return Ok(true);
+        }
+        if self.neg_verdict_epoch == self.decl_epoch {
+            let key = ordered_pair(rt, rs);
+            let h = mix_key(key);
+            if self.tables.verdicts.get(key, h) == self.decl_epoch as u64 {
                 return Ok(false);
             }
         }
-        self.def_eq_slow(t, s, key, h)
+        self.def_eq_slow(t, s)
     }
 
     /// Alias used by inductive/quotient validation (rigid equality = def_eq).
@@ -39,31 +40,25 @@ impl Kernel {
     }
 
     #[inline(never)]
-    fn def_eq_slow(&mut self, t: ValId, s: ValId, key: u64, h: u64) -> FResult<bool> {
+    fn def_eq_slow(&mut self, t: ValId, s: ValId) -> FResult<bool> {
         self.tick()?;
         let t = self.force(t)?;
         let s = self.force(s)?;
-        if t == s {
+        if t == s || self.store.uf_find(t) == self.store.uf_find(s) {
             return Ok(true);
         }
-        // Quick bounded structural equality (reusing positive verdicts on nested Apps)
+        // Quick bounded structural equality (reusing E-class congruence on nested Apps)
         self.same_fuel = SAME_FUEL;
         if self.same_conv(t, s) {
             if !self.nomemo {
-                self.tables.verdicts.put(key, h, VERDICT_POS);
-            }
-            return Ok(true);
-        }
-        if self.cached_whnf_equal(t, s) {
-            if !self.nomemo {
-                self.tables.verdicts.put(key, h, VERDICT_POS);
+                self.store.uf_union_into(t, s);
             }
             return Ok(true);
         }
         let r = self.def_eq_core(t, s)?;
         if !self.nomemo {
             if r {
-                self.tables.verdicts.put(key, h, VERDICT_POS);
+                self.store.uf_union_into(t, s);
             } else if !self.deriving {
                 // Do not cache negative verdicts on lambdas (their domains might not have been checked)
                 // and never cache negative verdicts while deriving.
@@ -72,24 +67,21 @@ impl Kernel {
                 let is_lam = (rt.kind() == ValKind::Binder && !rt.is_pi())
                     || (rs.kind() == ValKind::Binder && !rs.is_pi());
                 if !is_lam {
-                    self.tables.verdicts.put(key, h, self.decl_epoch as u64);
+                    let ut = self.store.uf_find(t);
+                    let us = self.store.uf_find(s);
+                    if ut != us {
+                        let key = ordered_pair(ut, us);
+                        let h = mix_key(key);
+                        self.tables.verdicts.put(key, h, self.decl_epoch as u64);
+                        self.neg_verdict_epoch = self.decl_epoch;
+                    }
                 }
             }
         }
         Ok(r)
     }
 
-    #[inline(always)]
-    fn cached_whnf_equal(&self, t: ValId, s: ValId) -> bool {
-        if self.val_kind(t) != ValKind::App || self.val_kind(s) != ValKind::App {
-            return false;
-        }
-        let a = self.store.get_whnf(t);
-        let b = self.store.get_whnf(s);
-        (a != VAL_NONE && (a == s || a == b)) || (b != VAL_NONE && b == t)
-    }
-
-    fn cached_unary(&self, t: ValId, s: ValId) -> bool {
+    fn cached_unary(&mut self, t: ValId, s: ValId) -> bool {
         let a = self.store.get_whnf(t);
         let b = self.store.get_whnf(s);
         if a == VAL_NONE || b == VAL_NONE {
@@ -105,11 +97,11 @@ impl Kernel {
         }
         let x = self.store.app_arg(a, 0);
         let y = self.store.app_arg(b, 0);
-        x == y || self.cached_whnf_equal(x, y)
+        x == y || self.store.uf_find(x) == self.store.uf_find(y)
     }
 
     fn same_conv(&mut self, a: ValId, b: ValId) -> bool {
-        if a == b {
+        if a == b || self.store.uf_find(a) == self.store.uf_find(b) {
             return true;
         }
         if self.same_fuel == 0 {
@@ -125,7 +117,7 @@ impl Kernel {
     }
 
     fn same_conv_arg(&mut self, a: ValId, b: ValId) -> bool {
-        if a == b {
+        if a == b || self.store.uf_find(a) == self.store.uf_find(b) {
             return true;
         }
         if self.val_kind(a) != ValKind::App || self.val_kind(b) != ValKind::App {
@@ -134,17 +126,11 @@ impl Kernel {
         if self.same_fuel == 0 {
             return false;
         }
-        let key = ordered_pair(a, b);
-        let h = mix_key(key);
-        if self.tables.verdicts.get(key, h) == VERDICT_POS {
-            self.same_fuel -= 1;
-            return true;
-        }
         self.same_conv(a, b)
     }
 
     fn same(&mut self, a: ValId, b: ValId) -> bool {
-        if a == b {
+        if a == b || self.store.uf_find(a) == self.store.uf_find(b) {
             return true;
         }
         if self.same_fuel == 0 {
@@ -242,7 +228,7 @@ impl Kernel {
         }
         let t1 = self.whnf_core(t)?;
         let s1 = self.whnf_core(s)?;
-        if t1 == s1 {
+        if t1 == s1 || self.store.uf_find(t1) == self.store.uf_find(s1) {
             return Ok(true);
         }
         if t1 != t || s1 != s {
@@ -461,7 +447,7 @@ impl Kernel {
 
         loop {
             self.tick()?;
-            if a == b {
+            if a == b || self.store.uf_find(a) == self.store.uf_find(b) {
                 return Ok(true);
             }
             // Check past unfolded heads for a shared head match
@@ -688,12 +674,16 @@ impl Kernel {
     fn probe_same_head(&mut self, a: ValId, b: ValId, height: u32) -> FResult<bool> {
         let key = ordered_pair(a, b);
         let h = mix_key(key);
-        if !self.projection_retry && self.tables.failures.get(key, h) == self.decl_epoch as u64 {
+        if !self.projection_retry
+            && self.fail_epoch == self.decl_epoch
+            && self.tables.failures.get(key, h) == self.decl_epoch as u64
+        {
             return Ok(false);
         }
         if self.has_distinct_canonical_arg(a, b) {
             if !self.nomemo {
                 self.tables.failures.put(key, h, self.decl_epoch as u64);
+                self.fail_epoch = self.decl_epoch;
             }
             return Ok(false);
         }
@@ -711,6 +701,7 @@ impl Kernel {
         let r = self.bounded_args_probe(a, b, budget)?;
         if r == 0 && !self.nomemo {
             self.tables.failures.put(key, h, self.decl_epoch as u64);
+            self.fail_epoch = self.decl_epoch;
         }
         Ok(r == 1)
     }

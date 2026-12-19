@@ -533,6 +533,8 @@ pub struct Kernel {
     pub depth: u32,
     pub cur_seq: u32, // Only decls with `d.seq < cur_seq` are visible (u32::MAX in Phase 1 / -j 1)
     pub decl_epoch: u32,
+    pub neg_verdict_epoch: u32,
+    pub fail_epoch: u32,
     pub env_epoch: u32,
     pub rec_depth: u32,
     pub same_fuel: u32,
@@ -628,6 +630,8 @@ impl Kernel {
             depth: 0,
             cur_seq: u32::MAX,
             decl_epoch: 1,
+            neg_verdict_epoch: 0,
+            fail_epoch: 0,
             env_epoch: 1,
             rec_depth: 0,
             same_fuel: 512,
@@ -701,7 +705,12 @@ impl Kernel {
     }
 
     /// Create an isolated Phase-2 verification worker sharing the read-only `SharedEnv`.
-    pub fn spawn_worker(shared: Arc<SharedEnv>, levels: LevelStore, size_hint: usize) -> Self {
+    pub fn spawn_worker(
+        shared: Arc<SharedEnv>,
+        levels: LevelStore,
+        size_hint: usize,
+        nthreads: usize,
+    ) -> Self {
         let lit_len = shared.literals.len();
         let mut w = Self {
             fuel: ALPHA_ADAPTIVE_STEPS,
@@ -709,6 +718,8 @@ impl Kernel {
             depth: 0,
             cur_seq: u32::MAX,
             decl_epoch: 1,
+            neg_verdict_epoch: 0,
+            fail_epoch: 0,
             env_epoch: 1,
             rec_depth: 0,
             same_fuel: 512,
@@ -760,7 +771,7 @@ impl Kernel {
             dep_windows: Box::new(HashMap::new()),
             last_err: None,
         };
-        w.reserve_worker_tables(size_hint, true);
+        w.reserve_worker_tables(size_hint, true, nthreads);
         w
     }
 
@@ -812,12 +823,17 @@ impl Kernel {
         }
     }
 
-    pub fn reserve_worker_tables(&mut self, size_hint: usize, parallel: bool) {
+    pub fn reserve_worker_tables(&mut self, size_hint: usize, parallel: bool, nthreads: usize) {
         if parallel {
+            let default_ret = if nthreads <= 2 {
+                900_000
+            } else {
+                (1_800_000 / nthreads).clamp(250_000, 900_000)
+            };
             let ret = std::env::var("HYPERLEAN_WORKER_RETENTION")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(900_000);
+                .unwrap_or(default_ret);
             self.retention_limit = ret;
             if size_hint >= (256 << 10) {
                 let v_hint = (ret / 2).clamp(1 << 12, 1 << 21);
@@ -869,7 +885,7 @@ impl Kernel {
         self.exp_names.reserve(n_hint);
         self.shared_mut().names.reserve(n_hint);
         if !self.defer_decls && self.threads == 1 {
-            self.reserve_worker_tables(size, false);
+            self.reserve_worker_tables(size, false, 1);
         } else {
             self.pending_decls.reserve((size / 4096).clamp(64, 1 << 20));
         }
@@ -1397,6 +1413,8 @@ impl Kernel {
         }
         self.alpha.clear_results();
         self.derive.clear();
+        self.neg_verdict_epoch = 0;
+        self.fail_epoch = 0;
     }
 
     /// Advance per-declaration negative `is_def_eq` epoch in O(1) without zeroing hash tables.
@@ -1407,6 +1425,8 @@ impl Kernel {
             self.tables.verdicts.clear();
             self.tables.failures.clear();
             self.decl_epoch = 1;
+            self.neg_verdict_epoch = 0;
+            self.fail_epoch = 0;
         } else {
             self.decl_epoch = next;
         }
@@ -1417,6 +1437,8 @@ impl Kernel {
     pub fn flush_ephemeral_caches(&mut self) {
         self.env_epoch = self.env_epoch.wrapping_add(1).max(1);
         self.decl_epoch = 1;
+        self.neg_verdict_epoch = 0;
+        self.fail_epoch = 0;
         self.reset_durable_values();
         self.string_ops = None;
         self.typeformers.clear();

@@ -126,6 +126,9 @@ impl Kernel {
         };
         if !self.nomemo {
             self.store.set_core(v, res);
+            if res != v {
+                self.store.uf_union_into(v, res);
+            }
         }
         Ok(res)
     }
@@ -146,6 +149,9 @@ impl Kernel {
         };
         if !self.nomemo {
             self.store.set_core(v, res);
+            if res != v {
+                self.store.uf_union_into(v, res);
+            }
         }
         Ok(res)
     }
@@ -626,6 +632,9 @@ impl Kernel {
             for i in base..self.val_stack.len() {
                 let x = unsafe { *self.val_stack.get_unchecked(i) };
                 self.store.set_whnf(x, res);
+                if x != res {
+                    self.store.uf_union_into(x, res);
+                }
             }
         }
         self.val_stack.truncate(base);
@@ -826,7 +835,7 @@ impl Kernel {
             return Ok(VAL_NONE);
         }
         if is_app && !self.deriving && !self.is_scratch {
-            if let Some(fired) = self.try_fire_or_derive(name, levels, v, decl)? {
+            if let Some(fired) = self.try_fire_or_derive(name, levels, v, decl, ALLOW_REC_JUMP)? {
                 if ALLOW_REC_JUMP {
                     return Ok(fired);
                 }
@@ -835,6 +844,9 @@ impl Kernel {
                 if !is_rec_jump {
                     if !self.nomemo {
                         self.store.set_unfold(v, fired);
+                        if fired != v {
+                            self.store.uf_union_into(v, fired);
+                        }
                     }
                     return Ok(fired);
                 }
@@ -852,8 +864,14 @@ impl Kernel {
         }
         let res = self.unfold_plain(v, decl, levels)?;
         if !self.nomemo {
-            self.store
-                .set_unfold(v, if res == VAL_NONE { UNFOLD_NO } else { res });
+            if res == VAL_NONE {
+                self.store.set_unfold(v, UNFOLD_NO);
+            } else {
+                self.store.set_unfold(v, res);
+                if res != v {
+                    self.store.uf_union_into(v, res);
+                }
+            }
         }
         Ok(res)
     }
