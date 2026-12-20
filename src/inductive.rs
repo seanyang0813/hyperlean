@@ -771,15 +771,56 @@ impl Kernel {
                     sh.bool_false = ctor_ids[0];
                     sh.bool_true = ctor_ids[1];
                 }
-            } else if ctor_infos.len() == 1 {
-                if self.names.lookup_str(0, b"String") == Some(id) {
-                    let sh = self.shared_mut();
-                    sh.string_ty = id;
-                    sh.string_seq = ind_seq;
-                } else if self.names.lookup_str(0, b"ByteArray") == Some(id) {
-                    let sh = self.shared_mut();
-                    sh.byte_array_ty = id;
-                    sh.byte_array_seq = ind_seq;
+            } else if ctor_infos.len() == 1
+                && !is_rec
+                && !reflexive
+                && (!flagged || (has_projections_flag && has_eta_flag))
+            {
+                if self.names.lookup_str(0, b"ByteArray") == Some(id)
+                    && self.names.lookup_str(id, b"mk") == Some(ctor_ids[0])
+                    && ctor_infos[0].fields.len() == 1
+                {
+                    if let (Some(arr_id), Some(u8_id)) = (
+                        self.names.lookup_str(0, b"Array"),
+                        self.names.lookup_str(0, b"UInt8"),
+                    ) {
+                        if self.families.contains(arr_id) && self.families.contains(u8_id) {
+                            let u0 = self.levels.intern_list(&[LEVEL_ZERO]);
+                            let arr_c = self.mk_const(arr_id, u0);
+                            let u8_c = self.mk_const(u8_id, 0);
+                            let expected = crate::kfast!(self, self.apply1(arr_c, u8_c));
+                            let f0_ty = self.rec(ctor_infos[0].fields[0]).b;
+                            if crate::kfast!(self, self.rigid(f0_ty, expected)) {
+                                let sh = self.shared_mut();
+                                sh.byte_array_ty = id;
+                                sh.byte_array_seq = ind_seq;
+                            }
+                        }
+                    }
+                } else if self.names.lookup_str(0, b"String") == Some(id) {
+                    let is_of_byte_array = self.names.lookup_str(id, b"ofByteArray")
+                        == Some(ctor_ids[0])
+                        && ctor_infos[0].fields.len() == 2
+                        && self.byte_array_ty != 0
+                        && {
+                            let ba_c = self.mk_const(self.byte_array_ty, 0);
+                            let f0_ty = self.rec(ctor_infos[0].fields[0]).b;
+                            let f1_ty = self.rec(ctor_infos[0].fields[1]).b;
+                            crate::kfast!(self, self.rigid(f0_ty, ba_c))
+                                && crate::kfast!(self, self.is_prop(f1_ty))
+                        };
+                    let valid_string = if self.export_version >= (3, 2) {
+                        is_of_byte_array
+                    } else {
+                        is_of_byte_array
+                            || (self.names.lookup_str(id, b"mk") == Some(ctor_ids[0])
+                                && ctor_infos[0].fields.len() == 1)
+                    };
+                    if valid_string {
+                        let sh = self.shared_mut();
+                        sh.string_ty = id;
+                        sh.string_seq = ind_seq;
+                    }
                 }
             }
         }

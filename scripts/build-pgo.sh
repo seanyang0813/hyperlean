@@ -9,14 +9,14 @@ if [ -z "$LLVM_PROFDATA" ]; then
 fi
 
 CORPUS="${PGO_CORPUS:-}"
-PGO_URL="${PGO_URL:-https://github.com/sdiehl/nano-lean/releases/download/pgo-data-2/init.ndjson.gz}"
-PGO_SHA256="${PGO_SHA256:-8fd52770281a3416dfd3712a82958a5987cf238bf665c66a56f1b09cd9498c4e}"
+PGO_URL="${PGO_URL:-https://github.com/vjeux/slean-cdn/releases/download/pgo-data-v4.38.0/init.ndjson.gz}"
+PGO_SHA256="${PGO_SHA256:-9a7a0c576098024043915bee6fda83a082b91c1457614d52e624117b505e3ae9}"
 
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 if [ -z "$CORPUS" ] || [ ! -f "$CORPUS" ]; then
-    echo "Downloading Lean 4.36.0 Init export for PGO training..." >&2
+    echo "Downloading Lean v4.38.0-rc1 Init export for PGO training..." >&2
     curl -sSfL -o "$TMP_DIR/init.ndjson.gz" "$PGO_URL"
     if [ -n "$PGO_SHA256" ] && command -v sha256sum >/dev/null 2>&1; then
         echo "${PGO_SHA256}  $TMP_DIR/init.ndjson.gz" | sha256sum -c - >&2

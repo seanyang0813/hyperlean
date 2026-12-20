@@ -879,27 +879,113 @@ fn byte_array_literals_string_proj_and_strict_validation() {
         let b = ExportBuilder::new("3.2.0");
         let (n_eq, n_refl, _) = b.add_eq();
         let l1 = b.succ(0);
+        let prop = b.sort(0);
         let type0 = b.sort(l1);
-        // Declare ByteArray : Type 0 and String : Type 0 (as axioms or 1-ctor structures)
-        let n_ba = b.name(0, "ByteArray");
-        let n_str = b.name(0, "String");
-        let n_str_mk = b.name(n_str, "ofByteArray");
-        let n_str_rec = b.name(n_str, "rec");
         let n_u = b.name(0, "u");
+        let n_u1 = b.name(0, "u_1");
         let lu = b.param(n_u);
+        let lu1 = b.param(n_u1);
         let sort_u = b.sort(lu);
+        let sort_u1 = b.sort(lu1);
+        let type_u = b.sort(b.succ(lu));
         let b0 = b.bvar(0);
         let b1 = b.bvar(1);
         let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+
+        // Array.{u} (α : Type u) : Type u | mk (x : α) : Array α
+        let n_arr = b.name(0, "Array");
+        let n_arr_mk = b.name(n_arr, "mk");
+        let n_arr_rec = b.name(n_arr, "rec");
+        let arr_u = b.cnst(n_arr, &[lu]);
+        let arr_mk_u = b.cnst(n_arr_mk, &[lu]);
+        let arr_ty = b.pi(0, type_u, type_u);
+        let arr_mk_ty = b.pi(0, type_u, b.pi(0, b0, b.app(arr_u, b1)));
+        let arr_mot = b.pi(0, b.app(arr_u, b0), sort_u1);
+        let arr_minor = b.pi(0, b1, b.app(b1, b.app(b.app(arr_mk_u, b2), b0)));
+        let arr_rec_ty = b.pi(
+            0,
+            type_u,
+            b.pi(
+                0,
+                arr_mot,
+                b.pi(0, arr_minor, b.pi(0, b.app(arr_u, b2), b.app(b2, b0))),
+            ),
+        );
+        let arr_rhs = b.lam(
+            0,
+            type_u,
+            b.lam(0, arr_mot, b.lam(0, arr_minor, b.lam(0, b2, b.app(b1, b0)))),
+        );
         b.raw_line(format!(
-            r#"{{"axiom":{{"name":{n_ba},"levelParams":[],"type":{type0},"isUnsafe":false}}}}"#
+            r#"{{"inductive":{{"types":[{{"name":{n_arr},"levelParams":[{n_u}],"type":{arr_ty},"numParams":1,"numIndices":0,"all":[{n_arr}],"ctors":[{n_arr_mk}],"numNested":0,"isRec":false,"isUnsafe":false,"isImpredicative":false,"isK":false,"hasProjections":true,"hasEta":true,"hasLargeElim":true}}],"ctors":[{{"name":{n_arr_mk},"levelParams":[{n_u}],"type":{arr_mk_ty},"induct":{n_arr},"cidx":0,"numParams":1,"numFields":1,"isUnsafe":false}}],"recs":[{{"name":{n_arr_rec},"levelParams":[{n_u1},{n_u}],"type":{arr_rec_ty},"all":[{n_arr}],"numParams":1,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{{"ctor":{n_arr_mk},"nfields":1,"rhs":{arr_rhs}}}],"k":false,"isUnsafe":false}}]}}}}"#
         ));
+
+        // UInt8 : Type 0 | mk : UInt8
+        let n_u8 = b.name(0, "UInt8");
+        let n_u8_mk = b.name(n_u8, "mk");
+        let n_u8_rec = b.name(n_u8, "rec");
+        let u8_c = b.cnst(n_u8, &[]);
+        let u8_mk_c = b.cnst(n_u8_mk, &[]);
+        let u8_mot = b.pi(0, u8_c, sort_u);
+        let u8_minor = b.app(b0, u8_mk_c);
+        let u8_rec_ty = b.pi(0, u8_mot, b.pi(0, u8_minor, b.pi(0, u8_c, b.app(b2, b0))));
+        let u8_rhs = b.lam(0, u8_mot, b.lam(0, u8_minor, b0));
+        b.raw_line(format!(
+            r#"{{"inductive":{{"types":[{{"name":{n_u8},"levelParams":[],"type":{type0},"numParams":0,"numIndices":0,"all":[{n_u8}],"ctors":[{n_u8_mk}],"numNested":0,"isRec":false,"isUnsafe":false,"isImpredicative":false,"isK":false,"hasProjections":true,"hasEta":true,"hasLargeElim":true}}],"ctors":[{{"name":{n_u8_mk},"levelParams":[],"type":{u8_c},"induct":{n_u8},"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}}],"recs":[{{"name":{n_u8_rec},"levelParams":[{n_u}],"type":{u8_rec_ty},"all":[{n_u8}],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{{"ctor":{n_u8_mk},"nfields":0,"rhs":{u8_rhs}}}],"k":false,"isUnsafe":false}}]}}}}"#
+        ));
+
+        // ByteArray : Type 0 | mk (data : Array.{0} UInt8) : ByteArray
+        let n_ba = b.name(0, "ByteArray");
+        let n_ba_mk = b.name(n_ba, "mk");
+        let n_ba_rec = b.name(n_ba, "rec");
+        let arr_u8 = b.app(b.cnst(n_arr, &[0]), u8_c);
         let ba_c = b.cnst(n_ba, &[]);
+        let ba_mk_c = b.cnst(n_ba_mk, &[]);
+        let ba_mk_ty = b.pi(0, arr_u8, ba_c);
+        let ba_mot = b.pi(0, ba_c, sort_u);
+        let ba_minor = b.pi(0, arr_u8, b.app(b1, b.app(ba_mk_c, b0)));
+        let ba_rec_ty = b.pi(0, ba_mot, b.pi(0, ba_minor, b.pi(0, ba_c, b.app(b2, b0))));
+        let ba_rhs = b.lam(
+            0,
+            ba_mot,
+            b.lam(0, ba_minor, b.lam(0, arr_u8, b.app(b1, b0))),
+        );
+        b.raw_line(format!(
+            r#"{{"inductive":{{"types":[{{"name":{n_ba},"levelParams":[],"type":{type0},"numParams":0,"numIndices":0,"all":[{n_ba}],"ctors":[{n_ba_mk}],"numNested":0,"isRec":false,"isUnsafe":false,"isImpredicative":false,"isK":false,"hasProjections":true,"hasEta":true,"hasLargeElim":true}}],"ctors":[{{"name":{n_ba_mk},"levelParams":[],"type":{ba_mk_ty},"induct":{n_ba},"cidx":0,"numParams":0,"numFields":1,"isUnsafe":false}}],"recs":[{{"name":{n_ba_rec},"levelParams":[{n_u}],"type":{ba_rec_ty},"all":[{n_ba}],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{{"ctor":{n_ba_mk},"nfields":1,"rhs":{ba_rhs}}}],"k":false,"isUnsafe":false}}]}}}}"#
+        ));
+
+        // True : Prop | intro : True
+        let n_true = b.name(0, "True");
+        let n_intro = b.name(n_true, "intro");
+        let n_true_rec = b.name(n_true, "rec");
+        let true_c = b.cnst(n_true, &[]);
+        let intro_c = b.cnst(n_intro, &[]);
+        let true_mot = b.pi(0, true_c, sort_u);
+        let true_minor = b.app(b0, intro_c);
+        let true_rec_ty = b.pi(
+            0,
+            true_mot,
+            b.pi(0, true_minor, b.pi(0, true_c, b.app(b2, b0))),
+        );
+        let true_rhs = b.lam(0, true_mot, b.lam(0, true_minor, b0));
+        b.raw_line(format!(
+            r#"{{"inductive":{{"types":[{{"name":{n_true},"levelParams":[],"type":{prop},"numParams":0,"numIndices":0,"all":[{n_true}],"ctors":[{n_intro}],"numNested":0,"isRec":false,"isUnsafe":false,"isImpredicative":false,"isK":true,"hasProjections":true,"hasEta":true,"hasLargeElim":true}}],"ctors":[{{"name":{n_intro},"levelParams":[],"type":{true_c},"induct":{n_true},"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}}],"recs":[{{"name":{n_true_rec},"levelParams":[{n_u}],"type":{true_rec_ty},"all":[{n_true}],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{{"ctor":{n_intro},"nfields":0,"rhs":{true_rhs}}}],"k":true,"isUnsafe":false}}]}}}}"#
+        ));
+
+        // String : Type 0 | ofByteArray (toByteArray : ByteArray) (isValidUTF8 : True) : String
+        let n_str = b.name(0, "String");
+        let n_str_mk = b.name(n_str, "ofByteArray");
+        let n_str_rec = b.name(n_str, "rec");
         let str_c = b.cnst(n_str, &[]);
         let str_mk_c = b.cnst(n_str_mk, &[]);
-        let str_mk_ty = b.pi(0, ba_c, str_c);
+        let str_mk_ty = b.pi(0, ba_c, b.pi(0, true_c, str_c));
         let mot_dom = b.pi(0, str_c, sort_u);
-        let minor_dom = b.pi(0, ba_c, b.app(b1, b.app(str_mk_c, b0)));
+        let minor_dom = b.pi(
+            0,
+            ba_c,
+            b.pi(0, true_c, b.app(b2, b.app(b.app(str_mk_c, b1), b0))),
+        );
         let rec_ty = b.pi(
             0,
             mot_dom,
@@ -908,11 +994,16 @@ fn byte_array_literals_string_proj_and_strict_validation() {
         let rhs = b.lam(
             0,
             mot_dom,
-            b.lam(0, minor_dom, b.lam(0, ba_c, b.app(b1, b0))),
+            b.lam(
+                0,
+                minor_dom,
+                b.lam(0, ba_c, b.lam(0, true_c, b.app(b.app(b2, b1), b0))),
+            ),
         );
         b.raw_line(format!(
-            r#"{{"inductive":{{"types":[{{"name":{n_str},"levelParams":[],"type":{type0},"numParams":0,"numIndices":0,"all":[{n_str}],"ctors":[{n_str_mk}],"numNested":0,"isRec":false,"isUnsafe":false,"isImpredicative":false,"isK":false,"hasProjections":true,"hasEta":true,"hasLargeElim":true}}],"ctors":[{{"name":{n_str_mk},"levelParams":[],"type":{str_mk_ty},"induct":{n_str},"cidx":0,"numParams":0,"numFields":1,"isUnsafe":false}}],"recs":[{{"name":{n_str_rec},"levelParams":[{n_u}],"type":{rec_ty},"all":[{n_str}],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{{"ctor":{n_str_mk},"nfields":1,"rhs":{rhs}}}],"k":false,"isUnsafe":false}}]}}}}"#
+            r#"{{"inductive":{{"types":[{{"name":{n_str},"levelParams":[],"type":{type0},"numParams":0,"numIndices":0,"all":[{n_str}],"ctors":[{n_str_mk}],"numNested":0,"isRec":false,"isUnsafe":false,"isImpredicative":false,"isK":false,"hasProjections":true,"hasEta":true,"hasLargeElim":true}}],"ctors":[{{"name":{n_str_mk},"levelParams":[],"type":{str_mk_ty},"induct":{n_str},"cidx":0,"numParams":0,"numFields":2,"isUnsafe":false}}],"recs":[{{"name":{n_str_rec},"levelParams":[{n_u}],"type":{rec_ty},"all":[{n_str}],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{{"ctor":{n_str_mk},"nfields":2,"rhs":{rhs}}}],"k":false,"isUnsafe":false}}]}}}}"#
         ));
+        let _ = b3;
         let eq_c = b.cnst(n_eq, &[l1]);
         let refl_c = b.cnst(n_refl, &[l1]);
         let (lhs, rhs_v) = expr_fn(&b, n_str, ba_c, eq_c, refl_c);
@@ -1066,4 +1157,129 @@ fn nested_inductive_index_type_param_rejected() {
         r#"{{"inductive":{{"types":[{{"name":{n_t},"levelParams":[],"type":{type0},"numParams":0,"numIndices":0,"all":[{n_t}],"ctors":[{n_leaf},{n_node}],"numNested":1,"isRec":true,"isUnsafe":false,"isImpredicative":false,"isK":false,"hasProjections":false,"hasEta":false,"hasLargeElim":true}}],"ctors":[{{"name":{n_leaf},"levelParams":[],"type":{t_c},"induct":{n_t},"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}},{{"name":{n_node},"levelParams":[],"type":{node_ty},"induct":{n_t},"cidx":1,"numParams":0,"numFields":2,"isUnsafe":false}}],"recs":[{{"name":{n_trec},"levelParams":[{n_u}],"type":{type0},"all":[{n_t}],"numParams":0,"numIndices":0,"numMotives":2,"numMinors":3,"rules":[],"k":false,"isUnsafe":false}},{{"name":{n_trec1},"levelParams":[{n_u}],"type":{type0},"all":[{n_t}],"numParams":0,"numIndices":1,"numMotives":2,"numMinors":3,"rules":[],"k":false,"isUnsafe":false}}]}}}}"#
     ));
     assert_reject("nested-index-type-param", &b.finish());
+}
+
+#[test]
+fn bad_prelude_forged_string_and_bytearray_rejected() {
+    // 1. 0-constructor `inductive String : Type` inhabited by "" (str-empty-type-lit)
+    {
+        let b = ExportBuilder::new("3.2.0");
+        let l1 = b.succ(0);
+        let type0 = b.sort(l1);
+        let n_u = b.name(0, "u");
+        let lu = b.param(n_u);
+        let sort_u = b.sort(lu);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let n_str = b.name(0, "String");
+        let n_rec = b.name(n_str, "rec");
+        let str_c = b.cnst(n_str, &[]);
+        let mot_dom = b.pi(0, str_c, sort_u);
+        let rec_ty = b.pi(0, mot_dom, b.pi(0, str_c, b.app(b1, b0)));
+        b.raw_line(format!(
+            r#"{{"inductive":{{"types":[{{"name":{n_str},"levelParams":[],"type":{type0},"numParams":0,"numIndices":0,"all":[{n_str}],"ctors":[],"numNested":0,"isRec":false,"isUnsafe":false,"isImpredicative":false,"isK":false,"hasProjections":false,"hasEta":false,"hasLargeElim":true}}],"ctors":[],"recs":[{{"name":{n_rec},"levelParams":[{n_u}],"type":{rec_ty},"all":[{n_str}],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":0,"rules":[],"k":false,"isUnsafe":false}}]}}}}"#
+        ));
+        let s = b.str_lit("");
+        let n_d = b.name(0, "s");
+        b.raw_line(format!(
+            r#"{{"def":{{"name":{n_d},"levelParams":[],"type":{str_c},"value":{s},"hints":{{"regular":1}},"safety":"safe","all":[{n_d}]}}}}"#
+        ));
+        assert_reject("0-ctor inductive String with strVal", &b.finish());
+    }
+
+    // 2. 1-nullary-ctor `inductive String : Type | empty : String` with "abc" (str-wrong-ctor-lit)
+    {
+        let b = ExportBuilder::new("3.2.0");
+        let l1 = b.succ(0);
+        let type0 = b.sort(l1);
+        let n_u = b.name(0, "u");
+        let lu = b.param(n_u);
+        let sort_u = b.sort(lu);
+        let b0 = b.bvar(0);
+        let b2 = b.bvar(2);
+        let n_str = b.name(0, "String");
+        let n_emp = b.name(n_str, "empty");
+        let n_rec = b.name(n_str, "rec");
+        let str_c = b.cnst(n_str, &[]);
+        let emp_c = b.cnst(n_emp, &[]);
+        let mot_dom = b.pi(0, str_c, sort_u);
+        let minor_dom = b.app(b0, emp_c);
+        let rec_ty = b.pi(
+            0,
+            mot_dom,
+            b.pi(0, minor_dom, b.pi(0, str_c, b.app(b2, b0))),
+        );
+        let rhs = b.lam(0, mot_dom, b.lam(0, minor_dom, b0));
+        b.raw_line(format!(
+            r#"{{"inductive":{{"types":[{{"name":{n_str},"levelParams":[],"type":{type0},"numParams":0,"numIndices":0,"all":[{n_str}],"ctors":[{n_emp}],"numNested":0,"isRec":false,"isUnsafe":false,"isImpredicative":false,"isK":false,"hasProjections":false,"hasEta":false,"hasLargeElim":true}}],"ctors":[{{"name":{n_emp},"levelParams":[],"type":{str_c},"induct":{n_str},"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}}],"recs":[{{"name":{n_rec},"levelParams":[{n_u}],"type":{rec_ty},"all":[{n_str}],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{{"ctor":{n_emp},"nfields":0,"rhs":{rhs}}}],"k":false,"isUnsafe":false}}]}}}}"#
+        ));
+        let s = b.str_lit("abc");
+        let n_d = b.name(0, "s");
+        b.raw_line(format!(
+            r#"{{"def":{{"name":{n_d},"levelParams":[],"type":{str_c},"value":{s},"hints":{{"regular":1}},"safety":"safe","all":[{n_d}]}}}}"#
+        ));
+        assert_reject("1-nullary-ctor String with strVal", &b.finish());
+    }
+
+    // 3. `axiom String : Type` with "abc"
+    {
+        let b = ExportBuilder::new("3.2.0");
+        let l1 = b.succ(0);
+        let type0 = b.sort(l1);
+        let n_str = b.name(0, "String");
+        let str_c = b.cnst(n_str, &[]);
+        b.raw_line(format!(
+            r#"{{"axiom":{{"name":{n_str},"levelParams":[],"type":{type0},"isUnsafe":false}}}}"#
+        ));
+        let s = b.str_lit("abc");
+        let n_d = b.name(0, "s");
+        b.raw_line(format!(
+            r#"{{"def":{{"name":{n_d},"levelParams":[],"type":{str_c},"value":{s},"hints":{{"regular":1}},"safety":"safe","all":[{n_d}]}}}}"#
+        ));
+        assert_reject("axiom String with strVal", &b.finish());
+    }
+
+    // 4. 0-constructor `inductive ByteArray : Type` with byteArrayVal "00"
+    {
+        let b = ExportBuilder::new("3.2.0");
+        let l1 = b.succ(0);
+        let type0 = b.sort(l1);
+        let n_u = b.name(0, "u");
+        let lu = b.param(n_u);
+        let sort_u = b.sort(lu);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let n_ba = b.name(0, "ByteArray");
+        let n_rec = b.name(n_ba, "rec");
+        let ba_c = b.cnst(n_ba, &[]);
+        let mot_dom = b.pi(0, ba_c, sort_u);
+        let rec_ty = b.pi(0, mot_dom, b.pi(0, ba_c, b.app(b1, b0)));
+        b.raw_line(format!(
+            r#"{{"inductive":{{"types":[{{"name":{n_ba},"levelParams":[],"type":{type0},"numParams":0,"numIndices":0,"all":[{n_ba}],"ctors":[],"numNested":0,"isRec":false,"isUnsafe":false,"isImpredicative":false,"isK":false,"hasProjections":false,"hasEta":false,"hasLargeElim":true}}],"ctors":[],"recs":[{{"name":{n_rec},"levelParams":[{n_u}],"type":{rec_ty},"all":[{n_ba}],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":0,"rules":[],"k":false,"isUnsafe":false}}]}}}}"#
+        ));
+        let ba = b.byte_array_lit("00");
+        let n_d = b.name(0, "x");
+        b.raw_line(format!(
+            r#"{{"def":{{"name":{n_d},"levelParams":[],"type":{ba_c},"value":{ba},"hints":{{"regular":1}},"safety":"safe","all":[{n_d}]}}}}"#
+        ));
+        assert_reject("0-ctor ByteArray with byteArrayVal", &b.finish());
+    }
+
+    // 5. `axiom ByteArray : Type` with byteArrayVal "00"
+    {
+        let b = ExportBuilder::new("3.2.0");
+        let l1 = b.succ(0);
+        let type0 = b.sort(l1);
+        let n_ba = b.name(0, "ByteArray");
+        let ba_c = b.cnst(n_ba, &[]);
+        b.raw_line(format!(
+            r#"{{"axiom":{{"name":{n_ba},"levelParams":[],"type":{type0},"isUnsafe":false}}}}"#
+        ));
+        let ba = b.byte_array_lit("00");
+        let n_d = b.name(0, "x");
+        b.raw_line(format!(
+            r#"{{"def":{{"name":{n_d},"levelParams":[],"type":{ba_c},"value":{ba},"hints":{{"regular":1}},"safety":"safe","all":[{n_d}]}}}}"#
+        ));
+        assert_reject("axiom ByteArray with byteArrayVal", &b.finish());
+    }
 }

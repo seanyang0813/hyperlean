@@ -1484,12 +1484,9 @@ impl Kernel {
                 {
                     let ok = if self.export_version >= (3, 2) {
                         self.string_ty != 0
-                            || self
-                                .names
-                                .lookup_path(&[b"String"])
-                                .is_some_and(|id| self.decls.contains(id))
                     } else {
                         self.nat_ty != 0
+                            && self.string_ty != 0
                             && [
                                 &[b"String".as_slice()][..],
                                 &[b"Char"],
@@ -1518,10 +1515,6 @@ impl Kernel {
                 if (self.defer_decls || self.threads > 1)
                     && !self.has_forward_const
                     && self.byte_array_ty == 0
-                    && !self
-                        .names
-                        .lookup_path(&[b"ByteArray"])
-                        .is_some_and(|id| self.decls.contains(id))
                 {
                     self.has_forward_const = true;
                 }

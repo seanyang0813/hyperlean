@@ -13,6 +13,11 @@ impl Kernel {
         if self.nat_ty == 0 || self.nat_seq >= self.cur_seq {
             return Err(Verdict::reject("string literal without validated Nat"));
         }
+        if self.string_ty == 0 || self.string_seq >= self.cur_seq {
+            return Err(Verdict::reject(
+                "string literal without validated String inductive",
+            ));
+        }
         let get = |k: &Kernel, path: &[&[u8]]| -> KResult<u32> {
             let id = k
                 .names
@@ -131,62 +136,26 @@ impl Kernel {
         Ok(())
     }
 
-    /// Validate `String : Type 0` for export format `3.2.0` string literals.
+    /// Validate `String` for export format `3.2.0` string literals.
+    /// Requires a structurally verified `String` inductive (`String.ofByteArray : ByteArray → ... → String`).
     pub fn ensure_string_type_320(&mut self) -> KResult<u32> {
         if self.string_ty != 0 && self.string_seq < self.cur_seq {
             return Ok(self.string_ty);
         }
-        let id = self
-            .names
-            .lookup_path(&[b"String"])
-            .ok_or_else(|| Verdict::reject("missing String declaration"))?;
-        if self.get_decl(id).is_none() {
-            return Err(Verdict::reject("undeclared String declaration"));
-        }
-        let saved_nomemo = self.nomemo;
-        self.nomemo = true;
-        let r = (|| -> FResult<()> {
-            let one = self.levels.mk_succ(LEVEL_ZERO);
-            let star = self.mk_sort(one);
-            let st = self.prim_type(id, &[])?;
-            if !self.rigid(st, star)? {
-                return Err(self.reject("incorrect String type"));
-            }
-            Ok(())
-        })();
-        let res = self.finish_fast(r);
-        self.nomemo = saved_nomemo;
-        res?;
-        Ok(id)
+        Err(Verdict::reject(
+            "String literal without validated String inductive",
+        ))
     }
 
-    /// Validate `ByteArray : Type 0` for export format `3.2.0` byte array literals.
+    /// Validate `ByteArray` for export format `3.2.0` byte array literals.
+    /// Requires a structurally verified `ByteArray` inductive (`ByteArray.mk : Array UInt8 → ByteArray`).
     pub fn ensure_byte_array_type(&mut self) -> KResult<u32> {
         if self.byte_array_ty != 0 && self.byte_array_seq < self.cur_seq {
             return Ok(self.byte_array_ty);
         }
-        let id = self
-            .names
-            .lookup_path(&[b"ByteArray"])
-            .ok_or_else(|| Verdict::reject("missing ByteArray declaration"))?;
-        if self.get_decl(id).is_none() {
-            return Err(Verdict::reject("undeclared ByteArray declaration"));
-        }
-        let saved_nomemo = self.nomemo;
-        self.nomemo = true;
-        let r = (|| -> FResult<()> {
-            let one = self.levels.mk_succ(LEVEL_ZERO);
-            let star = self.mk_sort(one);
-            let bt = self.prim_type(id, &[])?;
-            if !self.rigid(bt, star)? {
-                return Err(self.reject("incorrect ByteArray type"));
-            }
-            Ok(())
-        })();
-        let res = self.finish_fast(r);
-        self.nomemo = saved_nomemo;
-        res?;
-        Ok(id)
+        Err(Verdict::reject(
+            "ByteArray literal without validated ByteArray inductive",
+        ))
     }
 
     /// Validate and cache `[UInt8, List.nil, List.cons, Array.mk, UInt8.ofNat]` for
