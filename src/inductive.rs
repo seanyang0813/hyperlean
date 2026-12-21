@@ -550,7 +550,7 @@ impl Kernel {
                 let mot_at = crate::kfast!(self, self.apply_slice(motive, rec_args));
                 let x_app = crate::kfast!(self, self.apply_slice(*x, binders));
                 let expected_ih = crate::kfast!(self, self.apply1(mot_at, x_app));
-                if !crate::kfast!(self, self.rigid(ih_target, expected_ih)) {
+                if !crate::kfast!(self, self.rigid_no_proof_irrel(ih_target, expected_ih)) {
                     return Err(Verdict::reject("incorrect induction hypothesis in minor"));
                 }
                 m = crate::kfast!(self, self.enter_binder(ih_pi, ih));
@@ -560,7 +560,7 @@ impl Kernel {
             let ctor_app = crate::kfast!(self, self.apply_slice(ctor_p, &ci.fields));
             let mot_out = crate::kfast!(self, self.apply_slice(motive, &ci.out_indices));
             let expected_minor_ret = crate::kfast!(self, self.apply1(mot_out, ctor_app));
-            if !crate::kfast!(self, self.rigid(m, expected_minor_ret)) {
+            if !crate::kfast!(self, self.rigid_no_proof_irrel(m, expected_minor_ret)) {
                 return Err(Verdict::reject("incorrect minor premise result type"));
             }
             minors.push(minor_v);
@@ -572,7 +572,7 @@ impl Kernel {
         let res_final = self.peel_binder(res_body, major, true)?;
         let mot_idx = crate::kfast!(self, self.apply_slice(motive, &indices));
         let expected_res = crate::kfast!(self, self.apply1(mot_idx, major));
-        if !crate::kfast!(self, self.rigid(res_final, expected_res)) {
+        if !crate::kfast!(self, self.rigid_no_proof_irrel(res_final, expected_res)) {
             return Err(Verdict::reject("incorrect recursor return type"));
         }
         self.shared_mut().decls.insert(rid, rd);
@@ -626,13 +626,13 @@ impl Kernel {
                     body = self.peel_binder(body, x, false)?;
                 }
                 let (bh, bargs) = self.spine_of(body);
-                if !crate::kfast!(self, self.rigid(bh, minors[cidx]))
+                if !crate::kfast!(self, self.rigid_no_proof_irrel(bh, minors[cidx]))
                     || bargs.len() != nf + ci.recursive.len()
                 {
                     return Err(Verdict::reject("incorrect computation rule body"));
                 }
                 for (a, &f) in bargs[..nf].iter().zip(ci.fields.iter()) {
-                    if !crate::kfast!(self, self.rigid(*a, f)) {
+                    if !crate::kfast!(self, self.rigid_no_proof_irrel(*a, f)) {
                         return Err(Verdict::reject("incorrect computation rule field arg"));
                     }
                 }
@@ -646,7 +646,7 @@ impl Kernel {
                     let rec_at = crate::kfast!(self, self.apply_slice(rec_applied, rec_args));
                     let x_at = crate::kfast!(self, self.apply_slice(*x, binders));
                     let expected_call = crate::kfast!(self, self.apply1(rec_at, x_at));
-                    if !crate::kfast!(self, self.rigid(hyp, expected_call)) {
+                    if !crate::kfast!(self, self.rigid_no_proof_irrel(hyp, expected_call)) {
                         return Err(Verdict::reject(
                             "incorrect recursive call in computation rule",
                         ));
@@ -1296,7 +1296,7 @@ impl Kernel {
                             crate::kfast!(self, self.apply_slice(motives[rf.target], &rf.indices));
                         let f_at = crate::kfast!(self, self.apply_slice(rf.field, &rf.binders));
                         let exp_ih = crate::kfast!(self, self.apply1(mot_at, f_at));
-                        if !crate::kfast!(self, self.rigid(ih_target, exp_ih)) {
+                        if !crate::kfast!(self, self.rigid_no_proof_irrel(ih_target, exp_ih)) {
                             return Err(Verdict::reject("incorrect nested induction hypothesis"));
                         }
                         m = crate::kfast!(self, self.enter_binder(ih_pi, ih));
@@ -1304,7 +1304,7 @@ impl Kernel {
                     let mot_res = crate::kfast!(self, self.apply_slice(motives[j], &spec.indices));
                     let ctor_app = crate::kfast!(self, self.apply_slice(spec.ctor, &spec.fields));
                     let exp_m = crate::kfast!(self, self.apply1(mot_res, ctor_app));
-                    if !crate::kfast!(self, self.rigid(m, exp_m)) {
+                    if !crate::kfast!(self, self.rigid_no_proof_irrel(m, exp_m)) {
                         return Err(Verdict::reject("incorrect nested minor premise"));
                     }
                 }
@@ -1315,7 +1315,7 @@ impl Kernel {
             let res_f = self.peel_binder(res_b, major, true)?;
             let mot_i = crate::kfast!(self, self.apply_slice(motives[i], &fam_indices[i]));
             let exp_res = crate::kfast!(self, self.apply1(mot_i, major));
-            if !crate::kfast!(self, self.rigid(res_f, exp_res)) {
+            if !crate::kfast!(self, self.rigid_no_proof_irrel(res_f, exp_res)) {
                 return Err(Verdict::reject("incorrect nested recursor result"));
             }
             self.shared_mut().decls.insert(rid, rd);
@@ -1378,13 +1378,13 @@ impl Kernel {
                         body = self.peel_binder(body, x, false)?;
                     }
                     let (bh, bargs) = self.spine_of(body);
-                    if !crate::kfast!(self, self.rigid(bh, prefix[minor_offset + j]))
+                    if !crate::kfast!(self, self.rigid_no_proof_irrel(bh, prefix[minor_offset + j]))
                         || bargs.len() != nf + spec.recursive.len()
                     {
                         return Err(Verdict::reject("incorrect nested computation rule body"));
                     }
                     for (a, &f) in bargs[..nf].iter().zip(spec.fields.iter()) {
-                        if !crate::kfast!(self, self.rigid(*a, f)) {
+                        if !crate::kfast!(self, self.rigid_no_proof_irrel(*a, f)) {
                             return Err(Verdict::reject("incorrect nested rule field arg"));
                         }
                     }
@@ -1397,7 +1397,7 @@ impl Kernel {
                             crate::kfast!(self, self.apply_slice(rec_vals[rf.target], &rf.indices));
                         let f_at = crate::kfast!(self, self.apply_slice(rf.field, &rf.binders));
                         let expected_call = crate::kfast!(self, self.apply1(rv_at, f_at));
-                        if !crate::kfast!(self, self.rigid(hyp, expected_call)) {
+                        if !crate::kfast!(self, self.rigid_no_proof_irrel(hyp, expected_call)) {
                             return Err(Verdict::reject("incorrect nested recursive call"));
                         }
                     }

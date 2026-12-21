@@ -26,7 +26,8 @@ const MAX_EREGS: usize = 128;
 /// Wildcard constructor universe list for parametric `Proj`-only polymorphic structure splits.
 const WILDCARD_LEVELS: u32 = u32::MAX;
 /// Uninhabited sentinel universe parameter name used to prove parametricity of polymorphic `Struct` splits.
-const SENTINEL_PARAM: u32 = u32::MAX - 1;
+/// Must fit within `LevelStore::intern_node`'s 29-bit field (`a < (1 << 29)`).
+const SENTINEL_PARAM: u32 = (1 << 29) - 1;
 
 #[derive(Clone, Copy)]
 enum DeriveBlocker {

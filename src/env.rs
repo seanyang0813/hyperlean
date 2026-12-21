@@ -599,6 +599,7 @@ pub struct Kernel {
     pub cur_params_id: u32,
     pub next_seq: u32, // Monotonic 1-based declaration sequence counter
     pub nomemo: bool,
+    pub no_proof_irrel: bool,
     pub deriving: bool,
     pub alpha_on: bool,
     pub probe_exhausted: bool,
@@ -707,6 +708,7 @@ impl Kernel {
             cur_params_id: 0,
             next_seq: 1,
             nomemo: false,
+            no_proof_irrel: false,
             deriving: false,
             alpha_on: false,
             probe_exhausted: false,
@@ -805,6 +807,7 @@ impl Kernel {
             cur_params_id: 0,
             next_seq: 1,
             nomemo: false,
+            no_proof_irrel: false,
             deriving: false,
             alpha_on: false,
             probe_exhausted: false,

@@ -18,16 +18,18 @@ impl Kernel {
         if t == s {
             return Ok(true);
         }
-        let rt = self.store.uf_find(t);
-        let rs = self.store.uf_find(s);
-        if rt == rs {
-            return Ok(true);
-        }
-        if self.neg_verdict_epoch == self.decl_epoch {
-            let key = ordered_pair(rt, rs);
-            let h = mix_key(key);
-            if self.tables.verdicts.get(key, h) == self.decl_epoch as u64 {
-                return Ok(false);
+        if !self.no_proof_irrel {
+            let rt = self.store.uf_find(t);
+            let rs = self.store.uf_find(s);
+            if rt == rs {
+                return Ok(true);
+            }
+            if self.neg_verdict_epoch == self.decl_epoch {
+                let key = ordered_pair(rt, rs);
+                let h = mix_key(key);
+                if self.tables.verdicts.get(key, h) == self.decl_epoch as u64 {
+                    return Ok(false);
+                }
             }
         }
         self.def_eq_slow(t, s)
@@ -39,22 +41,38 @@ impl Kernel {
         self.def_eq(t, s)
     }
 
+    /// Strict definitional equality with proof irrelevance and E-class memoization disabled,
+    /// used for validating exported recursor types and computation rule RHSs against
+    /// kernel-generated forms (prevents `rec-rule-proof-irrel` / `rec-type-proof-irrel` forgery).
+    pub fn rigid_no_proof_irrel(&mut self, t: ValId, s: ValId) -> FResult<bool> {
+        let saved_pi = self.no_proof_irrel;
+        let saved_nm = self.nomemo;
+        self.no_proof_irrel = true;
+        self.nomemo = true;
+        let r = self.def_eq(t, s);
+        self.no_proof_irrel = saved_pi;
+        self.nomemo = saved_nm;
+        r
+    }
+
     #[inline(never)]
     fn def_eq_slow(&mut self, t: ValId, s: ValId) -> FResult<bool> {
         self.check_stack()?;
         self.tick()?;
         let t = self.force(t)?;
         let s = self.force(s)?;
-        if t == s || self.store.uf_find(t) == self.store.uf_find(s) {
+        if t == s || (!self.no_proof_irrel && self.store.uf_find(t) == self.store.uf_find(s)) {
             return Ok(true);
         }
         // Quick bounded structural equality (reusing E-class congruence on nested Apps)
-        self.same_fuel = SAME_FUEL;
-        if self.same_conv(t, s) {
-            if !self.nomemo {
-                self.store.uf_union_into(t, s);
+        if !self.no_proof_irrel {
+            self.same_fuel = SAME_FUEL;
+            if self.same_conv(t, s) {
+                if !self.nomemo {
+                    self.store.uf_union_into(t, s);
+                }
+                return Ok(true);
             }
-            return Ok(true);
         }
         let r = self.def_eq_core(t, s)?;
         if !self.nomemo {
@@ -252,7 +270,7 @@ impl Kernel {
         }
         // Proof irrelevance check before whnf_core (Lean PR #15103):
         // syntactically rejected in O(1) for obvious non-proofs.
-        if !self.definitely_non_proof(t) && !self.definitely_non_proof(s) {
+        if !self.no_proof_irrel && !self.definitely_non_proof(t) && !self.definitely_non_proof(s) {
             let tt = self.value_type(t)?;
             if self.is_prop(tt)? {
                 let st = self.value_type(s)?;
@@ -261,7 +279,7 @@ impl Kernel {
         }
         let t1 = self.whnf_core(t)?;
         let s1 = self.whnf_core(s)?;
-        if t1 == s1 || self.store.uf_find(t1) == self.store.uf_find(s1) {
+        if t1 == s1 || (!self.no_proof_irrel && self.store.uf_find(t1) == self.store.uf_find(s1)) {
             return Ok(true);
         }
         if t1 != t || s1 != s {
@@ -987,7 +1005,8 @@ impl Kernel {
         // Extended eta rules (Lean PRs #15372, #15373, #15374, #16896):
         // partial recursor eta, partial/full structure constructor eta, and extended unit-like eta.
         Ok(
-            !(self.deriving && (self.val_is_open(a) || self.val_is_open(b)))
+            !self.no_proof_irrel
+                && !(self.deriving && (self.val_is_open(a) || self.val_is_open(b)))
                 && (self.try_eta_recursor(a, b)?
                     || self.try_eta_recursor(b, a)?
                     || self.try_eta_struct_core(a, b)?
