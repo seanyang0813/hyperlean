@@ -230,6 +230,13 @@ impl<T> NameTable<T> {
     pub fn clear(&mut self) {
         self.slots.clear();
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &T)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.as_ref().map(|x| (i as u32, x)))
+    }
 }
 
 /// Compact sparse lookup table indexed by dense NameId (`u32`), storing only 4 bytes (`u32`) per

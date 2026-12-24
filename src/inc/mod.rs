@@ -15,8 +15,10 @@
 
 pub mod audit;
 pub mod deps;
+pub mod disk_cache;
 pub mod hash;
 pub mod index;
+pub mod low_ram;
 pub mod rpc;
 pub mod snapshot;
 

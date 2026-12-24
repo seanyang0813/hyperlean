@@ -7,6 +7,8 @@
 
 use hyperlean::core::{KResult, Kernel, MmapGuard, Verdict, VerdictKind};
 use hyperlean::inc::audit::{audit_ndjson, json_escape, AxiomAuditReport};
+use hyperlean::inc::disk_cache::{check_with_disk_cache, DiskCacheStats};
+use hyperlean::inc::low_ram::{verify_low_ram, verify_only_targets, LowRamStats, SliceStats};
 use hyperlean::sys::{
     hint_hugepage, madvise, mmap, MADV_SEQUENTIAL, MAP_FAILED, MAP_PRIVATE, PROT_READ,
     THP_THRESHOLD,
@@ -15,6 +17,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::io::AsRawFd;
+use std::path::PathBuf;
 use std::time::Instant;
 
 struct ThpAlloc;
@@ -66,12 +69,27 @@ struct CliOpts {
     json: bool,
     max_steps: Option<i64>,
     timeout_ms: Option<u64>,
+    cache_dir: Option<PathBuf>,
+    only_targets: Vec<String>,
+    slice_out: Option<PathBuf>,
+    low_ram: bool,
+    mem_budget_mb: usize,
+    partition_decls: Option<usize>,
+    stats: bool,
+}
+
+enum ExtraStats {
+    None,
+    DiskCache(DiskCacheStats),
+    Slice(SliceStats),
+    LowRam(LowRamStats),
 }
 
 struct RunOutput {
     verdict: KResult<()>,
     decls: u64,
     audit_report: Option<AxiomAuditReport>,
+    extra_stats: ExtraStats,
 }
 
 fn read_all_bytes(path: Option<&str>) -> KResult<Vec<u8>> {
@@ -104,6 +122,83 @@ fn read_all_bytes(path: Option<&str>) -> KResult<Vec<u8>> {
 }
 
 fn run_checker(opts: CliOpts) -> RunOutput {
+    // 1. Target-cone partial verification (`--only <NAME>` / `--slice-out <FILE>`)
+    if !opts.only_targets.is_empty() {
+        let Some(ref p) = opts.path else {
+            return RunOutput {
+                verdict: Err(Verdict::decline("--only requires an input file path")),
+                decls: 0,
+                audit_report: None,
+                extra_stats: ExtraStats::None,
+            };
+        };
+        let (verdict, sstats) = verify_only_targets(
+            std::path::Path::new(p),
+            &opts.only_targets,
+            opts.slice_out.as_deref(),
+            opts.cache_dir.as_deref(),
+            opts.threads,
+            opts.max_steps,
+            opts.timeout_ms,
+        );
+        return RunOutput {
+            verdict,
+            decls: sstats.kept_decls as u64,
+            audit_report: None,
+            extra_stats: ExtraStats::Slice(sstats),
+        };
+    }
+
+    // 2. Bounded-RAM partitioned whole-file verification (`--low-ram`)
+    if opts.low_ram {
+        let Some(ref p) = opts.path else {
+            return RunOutput {
+                verdict: Err(Verdict::decline("--low-ram requires an input file path")),
+                decls: 0,
+                audit_report: None,
+                extra_stats: ExtraStats::None,
+            };
+        };
+        let (verdict, lstats) = verify_low_ram(
+            std::path::Path::new(p),
+            opts.mem_budget_mb,
+            opts.partition_decls,
+            opts.cache_dir.as_deref(),
+            opts.threads,
+            opts.max_steps,
+            opts.timeout_ms,
+        );
+        return RunOutput {
+            verdict,
+            decls: lstats.total_decls as u64,
+            audit_report: None,
+            extra_stats: ExtraStats::LowRam(lstats),
+        };
+    }
+
+    // 3. Persistent BLAKE3 disk-cached verification (`--cache-dir <DIR>`)
+    if let Some(ref cdir) = opts.cache_dir {
+        let bytes = match read_all_bytes(opts.path.as_deref()) {
+            Ok(b) => b,
+            Err(e) => {
+                return RunOutput {
+                    verdict: Err(e),
+                    decls: 0,
+                    audit_report: None,
+                    extra_stats: ExtraStats::None,
+                };
+            }
+        };
+        let (verdict, dstats) =
+            check_with_disk_cache(&bytes, cdir, opts.threads, opts.max_steps, opts.timeout_ms);
+        return RunOutput {
+            verdict,
+            decls: dstats.total_decls as u64,
+            audit_report: None,
+            extra_stats: ExtraStats::DiskCache(dstats),
+        };
+    }
+
     let want_audit = opts.audit || opts.audit_json || opts.strict_axioms;
     let mut kernel = Kernel::new(opts.threads);
     if let Some(steps) = opts.max_steps {
@@ -123,6 +218,7 @@ fn run_checker(opts: CliOpts) -> RunOutput {
                     verdict: Err(e),
                     decls: 0,
                     audit_report: None,
+                    extra_stats: ExtraStats::None,
                 };
             }
         };
@@ -137,6 +233,7 @@ fn run_checker(opts: CliOpts) -> RunOutput {
                 verdict: Err(e),
                 decls,
                 audit_report: None,
+                extra_stats: ExtraStats::None,
             };
         }
         return match audit_ndjson(&bytes, opts.threads) {
@@ -156,12 +253,14 @@ fn run_checker(opts: CliOpts) -> RunOutput {
                     verdict,
                     decls,
                     audit_report: Some(rep),
+                    extra_stats: ExtraStats::None,
                 }
             }
             Err(e) => RunOutput {
                 verdict: Err(e),
                 decls,
                 audit_report: None,
+                extra_stats: ExtraStats::None,
             },
         };
     }
@@ -177,6 +276,7 @@ fn run_checker(opts: CliOpts) -> RunOutput {
                         verdict: Err(Verdict::decline(format!("cannot open {p}: {e}"))),
                         decls: 0,
                         audit_report: None,
+                        extra_stats: ExtraStats::None,
                     };
                 }
             };
@@ -188,6 +288,7 @@ fn run_checker(opts: CliOpts) -> RunOutput {
                         verdict: Err(Verdict::decline(format!("cannot stat {p}: {e}"))),
                         decls: 0,
                         audit_report: None,
+                        extra_stats: ExtraStats::None,
                     };
                 }
             };
@@ -198,6 +299,7 @@ fn run_checker(opts: CliOpts) -> RunOutput {
                     verdict: Err(Verdict::reject("empty export")),
                     decls: 0,
                     audit_report: None,
+                    extra_stats: ExtraStats::None,
                 };
             }
             if meta.is_file() {
@@ -251,6 +353,7 @@ fn run_checker(opts: CliOpts) -> RunOutput {
         verdict: res,
         decls,
         audit_report: None,
+        extra_stats: ExtraStats::None,
     }
 }
 
@@ -288,6 +391,13 @@ fn main() {
         json: false,
         max_steps: None,
         timeout_ms: None,
+        cache_dir: None,
+        only_targets: Vec::new(),
+        slice_out: None,
+        low_ram: false,
+        mem_budget_mb: 256,
+        partition_decls: None,
+        stats: false,
     };
 
     let mut args = std::env::args().skip(1);
@@ -310,6 +420,54 @@ fn main() {
             opts.strict_axioms = true;
         } else if arg == "--json" {
             opts.json = true;
+        } else if arg == "--stats" {
+            opts.stats = true;
+        } else if arg == "--cache-dir" {
+            let Some(val) = args.next() else {
+                eprintln!("missing argument for --cache-dir");
+                std::process::exit(3);
+            };
+            opts.cache_dir = Some(PathBuf::from(val));
+        } else if let Some(rest) = arg.strip_prefix("--cache-dir=") {
+            opts.cache_dir = Some(PathBuf::from(rest));
+        } else if arg == "--only" {
+            let Some(val) = args.next() else {
+                eprintln!("missing argument for --only");
+                std::process::exit(3);
+            };
+            opts.only_targets.push(val);
+        } else if let Some(rest) = arg.strip_prefix("--only=") {
+            opts.only_targets.push(rest.to_string());
+        } else if arg == "--slice-out" {
+            let Some(val) = args.next() else {
+                eprintln!("missing argument for --slice-out");
+                std::process::exit(3);
+            };
+            opts.slice_out = Some(PathBuf::from(val));
+        } else if let Some(rest) = arg.strip_prefix("--slice-out=") {
+            opts.slice_out = Some(PathBuf::from(rest));
+        } else if arg == "--low-ram" {
+            opts.low_ram = true;
+        } else if arg == "--mem-budget-mb" {
+            let Some(val) = args.next() else {
+                eprintln!("missing argument for --mem-budget-mb");
+                std::process::exit(3);
+            };
+            opts.low_ram = true;
+            opts.mem_budget_mb = parse_u64_flag("--mem-budget-mb", &val) as usize;
+        } else if let Some(rest) = arg.strip_prefix("--mem-budget-mb=") {
+            opts.low_ram = true;
+            opts.mem_budget_mb = parse_u64_flag("--mem-budget-mb", rest) as usize;
+        } else if arg == "--partition-decls" {
+            let Some(val) = args.next() else {
+                eprintln!("missing argument for --partition-decls");
+                std::process::exit(3);
+            };
+            opts.low_ram = true;
+            opts.partition_decls = Some(parse_u64_flag("--partition-decls", &val) as usize);
+        } else if let Some(rest) = arg.strip_prefix("--partition-decls=") {
+            opts.low_ram = true;
+            opts.partition_decls = Some(parse_u64_flag("--partition-decls", rest) as usize);
         } else if arg == "--max-steps" {
             let Some(val) = args.next() else {
                 eprintln!("missing argument for --max-steps");
@@ -341,6 +499,8 @@ fn main() {
         } else if arg == "-h" || arg == "--help" {
             eprintln!(
                 "usage: hyperlean [-j N|--jobs N] [--audit|--audit-json] [--strict-axioms] \
+                 [--cache-dir DIR] [--only NAME ...] [--slice-out FILE] [--low-ram] \
+                 [--mem-budget-mb N] [--partition-decls K] [--stats] \
                  [--max-steps N] [--timeout-ms N] [--stack-mb N] [--json] [export.ndjson]"
             );
             std::process::exit(0);
@@ -355,6 +515,7 @@ fn main() {
     let json_mode = opts.json;
     let audit_mode = opts.audit;
     let audit_json_mode = opts.audit_json;
+    let stats_mode = opts.stats;
     let threads = opts.threads;
 
     let builder = std::thread::Builder::new().stack_size(hyperlean::sys::worker_stack_size());
@@ -362,8 +523,9 @@ fn main() {
         .spawn(move || run_checker(opts))
         .expect("failed to spawn checker thread");
 
+    let joined = handle.join();
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
-    match handle.join() {
+    match joined {
         Ok(out) => {
             let (verdict_str, exit_code, msg_opt) = match &out.verdict {
                 Ok(()) => ("accept", 0, None),
@@ -381,17 +543,58 @@ fn main() {
                     Some(rep) => format!(",\"audit\":{}", rep.to_json()),
                     None => String::new(),
                 };
+                let extra_part = match out.extra_stats {
+                    ExtraStats::None => String::new(),
+                    ExtraStats::DiskCache(s) => format!(
+                        ",\"disk_cache\":{{\"total_decls\":{},\"checked_decls\":{},\"cache_hits\":{},\"cache_entries_total\":{}}}",
+                        s.total_decls, s.checked_decls, s.cache_hits, s.cache_entries_total
+                    ),
+                    ExtraStats::Slice(s) => format!(
+                        ",\"slice\":{{\"source_decls\":{},\"kept_decls\":{},\"kept_lines\":{},\"source_lines\":{},\"slice_bytes\":{},\"stubbed_proofs\":{}}}",
+                        s.source_decls, s.kept_decls, s.kept_lines, s.source_lines, s.slice_bytes, s.stubbed_proofs
+                    ),
+                    ExtraStats::LowRam(s) => format!(
+                        ",\"low_ram\":{{\"total_decls\":{},\"waves\":{},\"total_checked\":{},\"cache_hits\":{},\"stubbed_proofs\":{},\"peak_slice_bytes\":{}}}",
+                        s.total_decls, s.waves, s.total_checked, s.cache_hits, s.stubbed_proofs, s.peak_slice_bytes
+                    ),
+                };
                 println!(
-                    "{{\"verdict\":{},\"exit_code\":{},\"message\":{},\"decls\":{},\"wall_ms\":{:.3},\"threads\":{}{}}}",
+                    "{{\"verdict\":{},\"exit_code\":{},\"message\":{},\"decls\":{},\"wall_ms\":{:.3},\"threads\":{}{}{}}}",
                     json_escape(verdict_str),
                     exit_code,
                     msg_json,
                     out.decls,
                     wall_ms,
                     threads,
-                    audit_part
+                    audit_part,
+                    extra_part
                 );
             } else {
+                if stats_mode {
+                    match out.extra_stats {
+                        ExtraStats::None => {
+                            eprintln!("stats: decls={} wall_ms={:.1}", out.decls, wall_ms);
+                        }
+                        ExtraStats::DiskCache(s) => {
+                            eprintln!(
+                                "disk_cache: total_decls={} checked={} cache_hits={} cache_entries={} wall_ms={:.1}",
+                                s.total_decls, s.checked_decls, s.cache_hits, s.cache_entries_total, wall_ms
+                            );
+                        }
+                        ExtraStats::Slice(s) => {
+                            eprintln!(
+                                "slice: kept_decls={}/{} kept_lines={}/{} slice_bytes={} wall_ms={:.1}",
+                                s.kept_decls, s.source_decls, s.kept_lines, s.source_lines, s.slice_bytes, wall_ms
+                            );
+                        }
+                        ExtraStats::LowRam(s) => {
+                            eprintln!(
+                                "low_ram: total_decls={} waves={} checked={} cache_hits={} stubbed_proofs={} peak_slice_bytes={} wall_ms={:.1}",
+                                s.total_decls, s.waves, s.total_checked, s.cache_hits, s.stubbed_proofs, s.peak_slice_bytes, wall_ms
+                            );
+                        }
+                    }
+                }
                 if let Some(rep) = &out.audit_report {
                     if audit_json_mode {
                         println!("{}", rep.to_json());

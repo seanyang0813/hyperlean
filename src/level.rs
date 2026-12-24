@@ -560,10 +560,167 @@ impl LevelStore {
         if known != 0 {
             return known == 2;
         }
-        let mut assumptions = Vec::new();
-        let r = self.ueq_with(a, b, &mut assumptions);
+        // Polynomial fast path: flatten top-level `Max` trees into sorted canonical `(base, offset)`
+        // atom lists. If identical, `a == b` in O(N log N) with zero `imax` case splits!
+        let mut la = Vec::new();
+        let mut lb = Vec::new();
+        self.flatten_max_atoms(a, 0, &mut la);
+        self.flatten_max_atoms(b, 0, &mut lb);
+        let r = if la == lb {
+            true
+        } else {
+            self.ule_atoms(&la, &lb) && self.ule_atoms(&lb, &la)
+        };
         self.eq_cache.put(key, h, if r { 2 } else { 1 });
         r
+    }
+
+    /// Flatten `id + offset` across `Succ` and `Max` into a canonical sorted, deduplicated
+    /// list of `(base_id, offset)` atoms (keeping highest offset per `base_id` and dropping
+    /// subsumed `LEVEL_ZERO` constants).
+    fn flatten_max_atoms(&self, id: u32, offset: u32, out: &mut Vec<(u32, u32)>) {
+        let mut stack = vec![(id, offset)];
+        while let Some((cur, off)) = stack.pop() {
+            let n = self.nodes[cur as usize];
+            match n.tag {
+                LevelTag::Succ => stack.push((n.a, off + 1)),
+                LevelTag::Max => {
+                    stack.push((n.b, off));
+                    stack.push((n.a, off));
+                }
+                _ => out.push((cur, off)),
+            }
+        }
+        out.sort_unstable();
+        // Deduplicate by base_id, keeping maximum offset (since sorted ascending, last wins)
+        let mut w = 0usize;
+        for i in 0..out.len() {
+            if w > 0 && out[w - 1].0 == out[i].0 {
+                out[w - 1].1 = out[i].1;
+            } else {
+                out[w] = out[i];
+                w += 1;
+            }
+        }
+        out.truncate(w);
+        // Drop (LEVEL_ZERO, zk) if subsumed by any non-zero, non-IMax atom with offset >= zk
+        if let Some(pos) = out.iter().position(|x| x.0 == LEVEL_ZERO) {
+            let zk = out[pos].1;
+            if out.iter().any(|&(b, k)| {
+                b != LEVEL_ZERO && self.nodes[b as usize].tag != LevelTag::IMax && k >= zk
+            }) {
+                out.remove(pos);
+            }
+        }
+    }
+
+    /// Check `max(la) <= max(lb)` componentwise: `∀ (ai, oa) ∈ la, ai + oa <= max(lb)`.
+    fn ule_atoms(&self, la: &[(u32, u32)], lb: &[(u32, u32)]) -> bool {
+        let mut assumptions = Vec::new();
+        for &(ai, oa) in la {
+            if !self.ule_single_atom(ai, oa, lb, &mut assumptions) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Check `ai + oa <= max(lb)` under `assumptions`, splitting ONLY on `imax` params needed for
+    /// this single atom (never unrelated `imax`es from other components of `la` or `lb`).
+    fn ule_single_atom(
+        &self,
+        ai: u32,
+        oa: u32,
+        lb: &[(u32, u32)],
+        assumptions: &mut Vec<(u32, i32)>,
+    ) -> bool {
+        // O(log K) direct syntactic domination check when no assumptions are active
+        if assumptions.is_empty() {
+            if let Ok(idx) = lb.binary_search_by_key(&ai, |x| x.0) {
+                if oa <= lb[idx].1 {
+                    return true;
+                }
+            }
+            if ai == LEVEL_ZERO && lb.iter().any(|&(bj, ob)| {
+                self.nodes[bj as usize].tag != LevelTag::IMax && oa <= ob
+            }) {
+                return true;
+            }
+        }
+        // Evaluate LHS atom `ai + oa` under current assumptions
+        let lhs = match self.uform(ai, assumptions, oa) {
+            Ok(atoms) => atoms,
+            Err(p) => {
+                assumptions.push((p, -1));
+                let ok0 = self.ule_single_atom(ai, oa, lb, assumptions);
+                assumptions.pop();
+                if !ok0 {
+                    return false;
+                }
+                assumptions.push((p, 1));
+                let ok1 = self.ule_single_atom(ai, oa, lb, assumptions);
+                assumptions.pop();
+                return ok1;
+            }
+        };
+        // Now `lhs` is a flat list of `(param_or_0, coeff)` with NO unresolved `imax`.
+        // `max(lhs) <= max(lb)` iff every `(lp, lk) ∈ lhs` is dominated by `max(lb)` under `assumptions`.
+        for (lp, lk) in lhs {
+            if !self.ule_simple_term(lp, lk, lb, assumptions) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Check `lp + lk <= max(lb)` under `assumptions` (where `lp == 0` means constant `lk`,
+    /// otherwise `Param(lp) + lk`). Only splits `imax` params of `lb` entries that can actually
+    /// contribute to `lp` or `lk`!
+    fn ule_simple_term(
+        &self,
+        lp: u32,
+        lk: u32,
+        lb: &[(u32, u32)],
+        assumptions: &mut Vec<(u32, i32)>,
+    ) -> bool {
+        if lp == 0 && lk == 0 {
+            return true;
+        }
+        let mut split_candidate: Option<u32> = None;
+        for &(bj, ob) in lb {
+            match self.uform(bj, assumptions, ob) {
+                Ok(ratoms) => {
+                    for &(rp, rk) in &ratoms {
+                        if (lp == 0 && rk >= lk) || (rp == lp && rk >= lk) {
+                            return true;
+                        }
+                    }
+                }
+                Err(p) => {
+                    // Only consider splitting on `p` if `bj` could possibly dominate `(lp, lk)`
+                    if split_candidate.is_none()
+                        && (lp == 0 || self.level_mentions_param(bj, lp))
+                    {
+                        split_candidate = Some(p);
+                    }
+                }
+            }
+        }
+        if let Some(p) = split_candidate {
+            assumptions.push((p, -1));
+            let (lp0, lk0) = if p == lp { (0, lk) } else { (lp, lk) };
+            let ok0 = self.ule_simple_term(lp0, lk0, lb, assumptions);
+            assumptions.pop();
+            if !ok0 {
+                return false;
+            }
+            assumptions.push((p, 1));
+            let (lp1, lk1) = if p == lp { (lp, lk + 1) } else { (lp, lk) };
+            let ok1 = self.ule_simple_term(lp1, lk1, lb, assumptions);
+            assumptions.pop();
+            return ok1;
+        }
+        false
     }
 
     /// Complete universe level comparison `a <= b`, i.e. `max(a, b) == b`.
@@ -572,8 +729,11 @@ impl LevelStore {
         if a == LEVEL_ZERO || a == b {
             return true;
         }
-        let m = self.mk_max(a, b);
-        self.ueq(m, b)
+        let mut la = Vec::new();
+        let mut lb = Vec::new();
+        self.flatten_max_atoms(a, 0, &mut la);
+        self.flatten_max_atoms(b, 0, &mut lb);
+        self.ule_atoms(&la, &lb)
     }
 
     /// Complete check for whether level `id` is strictly positive (`>= 1`) under all assignments.
@@ -603,36 +763,6 @@ impl LevelStore {
             }
         }
         true
-    }
-
-    fn ueq_with(&self, a: u32, b: u32, assumptions: &mut Vec<(u32, i32)>) -> bool {
-        if a == b {
-            return true;
-        }
-        let left = self.uform(a, assumptions, 0);
-        let right = match left {
-            Ok(_) => self.uform(b, assumptions, 0),
-            Err(p) => Err(p),
-        };
-        match (left, right) {
-            (Ok(mut l), Ok(mut r)) => {
-                l.sort_unstable_by_key(|x| x.0);
-                r.sort_unstable_by_key(|x| x.0);
-                l == r
-            }
-            (Err(p), _) | (_, Err(p)) => {
-                assumptions.push((p, -1));
-                let eq0 = self.ueq_with(a, b, assumptions);
-                assumptions.pop();
-                if !eq0 {
-                    return false;
-                }
-                assumptions.push((p, 1));
-                let eq1 = self.ueq_with(a, b, assumptions);
-                assumptions.pop();
-                eq1
-            }
-        }
     }
 
     /// Evaluates level `id + offset` under `assumptions` (`p -> -1` means `p = 0`, `p -> 1` means `p >= 1`).
@@ -1037,5 +1167,41 @@ mod tests {
         assert!(!s.ueq(mx_imuv_v, mx_uv));
         assert!(!s.ueq(im_uv, v));
         assert!(!s.ule(u, im_uv));
+    }
+
+    #[test]
+    fn perf_level_max_imax_n50() {
+        let mut s = LevelStore::new();
+        let n = 50usize;
+        let us: Vec<u32> = (0..=n).map(|i| s.mk_param(100 + i as u32)).collect();
+        let vs: Vec<u32> = (0..=n).map(|i| s.mk_param(300 + i as u32)).collect();
+        let mut terms = Vec::with_capacity(n);
+        for i in 0..n {
+            let mu = s.mk_max(us[i], us[i + 1]);
+            let mv = s.mk_max(vs[i], vs[i + 1]);
+            terms.push(s.mk_imax(mu, mv));
+        }
+        let mut fwd = terms[0];
+        for &t in &terms[1..] {
+            fwd = s.mk_max(fwd, t);
+        }
+        let mut rev = terms[n - 1];
+        for &t in terms[..n - 1].iter().rev() {
+            rev = s.mk_max(rev, t);
+        }
+        let t0 = std::time::Instant::now();
+        assert!(s.ueq(fwd, rev), "reversed max of 50 imax terms must be equal");
+        // Perturbed version must be rejected quickly too
+        let extra = s.mk_param(999);
+        let perturbed = s.mk_max(rev, extra);
+        assert!(
+            !s.ueq(fwd, perturbed),
+            "perturbed max of 50 imax terms must not be equal"
+        );
+        assert!(
+            t0.elapsed().as_millis() < 100,
+            "perf_level_max_imax_n50 took {}ms",
+            t0.elapsed().as_millis()
+        );
     }
 }

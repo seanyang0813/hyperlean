@@ -631,7 +631,6 @@ pub struct Kernel {
     pub string_ops: Option<[u32; 6]>, // [String, Char, List.nil, List.cons, Char.ofNat, String.ofList]
     pub byte_array_data_ops: Option<[u32; 5]>, // [UInt8, Array.mk, List.nil, List.cons, UInt8.ofNat]
     pub typeformers: Memo64,                   // (name << 32 | count) -> 1 | 2
-    pub unit_like_cache: Memo64,               // ValId -> 1 (false) | 2 (true)
 
     pub threads: usize,
     pub file_size: usize,
@@ -734,7 +733,6 @@ impl Kernel {
             string_ops: None,
             byte_array_data_ops: None,
             typeformers: Memo64::new(1 << 10),
-            unit_like_cache: Memo64::new(1 << 10),
             threads: threads.max(1),
             file_size: 0,
             decl_count: 0,
@@ -833,7 +831,6 @@ impl Kernel {
             string_ops: None,
             byte_array_data_ops: None,
             typeformers: Memo64::new(1 << 10),
-            unit_like_cache: Memo64::new(1 << 10),
             threads: 1,
             file_size: size_hint,
             decl_count: 0,
@@ -1691,7 +1688,6 @@ impl Kernel {
         }
         self.alpha.clear_results();
         self.derive.clear();
-        self.unit_like_cache.clear();
         self.neg_verdict_epoch = 0;
         self.fail_epoch = 0;
     }
@@ -1722,7 +1718,6 @@ impl Kernel {
         self.string_ops = None;
         self.byte_array_data_ops = None;
         self.typeformers.clear();
-        self.unit_like_cache.clear();
         self.dep_windows.clear();
     }
 
@@ -1730,13 +1725,36 @@ impl Kernel {
     /// Note: `self.is_scratch = true` disables rule derivation (`src/reduce.rs`) without setting
     /// `self.deriving = true` (which intentionally suppresses structure eta, K-reduction, and
     /// open-term Nat unfolding during symbolic rule derivation).
+    /// Also isolates `alpha_on`, verdict/failure epochs, and binder depth/keys so zero `ValId`-keyed
+    /// state can leak between `self.store` and `self.scratch_store`.
     pub fn with_scratch<R>(&mut self, f: impl FnOnce(&mut Self) -> KResult<R>) -> KResult<R> {
         std::mem::swap(&mut self.store, &mut *self.scratch_store);
         std::mem::swap(&mut self.tables, &mut *self.scratch_tables);
         let prev_scratch = self.is_scratch;
+        let prev_alpha_on = self.alpha_on;
+        let prev_decl_epoch = self.decl_epoch;
+        let prev_neg_epoch = self.neg_verdict_epoch;
+        let prev_fail_epoch = self.fail_epoch;
+        let prev_depth = self.depth;
+        let saved_binder_keys = if self.binder_keys.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.binder_keys)
+        };
         self.is_scratch = true;
+        self.alpha_on = false;
+        self.decl_epoch = 1;
+        self.neg_verdict_epoch = 0;
+        self.fail_epoch = 0;
+        self.depth = 0;
         let res = f(self);
         self.is_scratch = prev_scratch;
+        self.alpha_on = prev_alpha_on;
+        self.decl_epoch = prev_decl_epoch;
+        self.neg_verdict_epoch = prev_neg_epoch;
+        self.fail_epoch = prev_fail_epoch;
+        self.depth = prev_depth;
+        self.binder_keys = saved_binder_keys;
         self.tables.recycle();
         self.store.clear();
         std::mem::swap(&mut self.store, &mut *self.scratch_store);
@@ -1745,8 +1763,14 @@ impl Kernel {
     }
 
     pub fn format_stats(&self) -> String {
+        let mut ops: Vec<String> = self
+            .native_nat_ops
+            .iter()
+            .map(|(id, _)| self.names.format_name(id))
+            .collect();
+        ops.sort();
         format!(
-            "stats: decls={} threads={} nodes={} vals={} envs={} args={} bignats={} spines={}/{} evals={}/{} checked={}/{} verdicts={}/{} closures={}/{} alpha_n={} alpha_r={} derived={} fires={} vstack_cap={}",
+            "stats: decls={} threads={} nodes={} vals={} envs={} args={} bignats={} spines={}/{} evals={}/{} checked={}/{} verdicts={}/{} closures={}/{} alpha_n={} alpha_r={} derived={} fires={} vstack_cap={} nat_ops=[{}]",
             self.decl_count,
             self.threads,
             self.nodes.len(),
@@ -1769,6 +1793,7 @@ impl Kernel {
             self.derive.num_derived,
             self.derive.fires,
             self.val_stack.capacity(),
+            ops.join(","),
         )
     }
 }

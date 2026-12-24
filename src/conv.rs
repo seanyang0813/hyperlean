@@ -513,6 +513,13 @@ impl Kernel {
             if past_len > 0 && self.check_past_match(&past[..past_len], a, b)? {
                 return Ok(true);
             }
+            // Fast O(1) arbitrary-precision `Nat.add _ lit` / `Nat.succ` offset cancellation
+            // BEFORE delta-unfolding `Nat.add` into `Nat.rec` (fixes `other/nat-lit-offset`).
+            if self.is_nat_op_app(a) || self.is_nat_op_app(b) {
+                if let Some(eq) = self.def_eq_nat_offset(a, b)? {
+                    return Ok(eq);
+                }
+            }
             let ha = self.delta_height(a);
             let hb = self.delta_height(b);
 
@@ -1033,6 +1040,13 @@ impl Kernel {
         if !cm.non_prop || cm.nparams + cm.nfields != 1 || self.structures.contains(cm.family) {
             return Ok(None);
         }
+        // Arbitrary-precision `Nat.succ` / `Nat.add _ lit` offset peeling in O(1) (fixes `other/nat-lit-offset`
+        // for 2^64, 2^128, and larger literals without peeling one successor at a time).
+        if hr.a == self.nat_succ && self.nat_succ != 0 {
+            if let Some(eq) = self.def_eq_nat_offset(cur_a, cur_b)? {
+                return Ok(Some(eq));
+            }
+        }
         let mut peeled = 0u32;
         loop {
             let ra = self.rec(cur_a);
@@ -1052,13 +1066,131 @@ impl Kernel {
             }
             let na = self.store.app_arg(cur_a, 0);
             let nb = self.store.app_arg(cur_b, 0);
+            if na == nb || self.store.uf_find(na) == self.store.uf_find(nb) {
+                return Ok(Some(true));
+            }
             cur_a = self.force(na)?;
             cur_b = self.force(nb)?;
             if cur_a == cur_b || self.store.uf_find(cur_a) == self.store.uf_find(cur_b) {
                 return Ok(Some(true));
             }
+            if peeled >= 256 && hr.a == self.nat_succ {
+                if let Some(eq) = self.def_eq_nat_offset(cur_a, cur_b)? {
+                    return Ok(Some(eq));
+                }
+            }
         }
         Ok(Some(self.def_eq(cur_a, cur_b)?))
+    }
+
+    /// Decompose a `Nat` value into `(base, offset)` by peeling `Nat.succ` and certified
+    /// `Nat.add base lit` (for arbitrary-precision `Nat`/`BigNat` literals) without forcing
+    /// `Nat.add` one successor at a time.
+    fn decompose_nat_offset(&mut self, mut v: ValId) -> FResult<(ValId, crate::bignat::BigNat)> {
+        use crate::bignat::BigNat;
+        let mut off = BigNat::zero();
+        let mut steps = 0u32;
+        loop {
+            steps += 1;
+            if steps > 1024 {
+                break;
+            }
+            let r = self.rec(v);
+            if r.kind() == ValKind::App && r.d() == 1 {
+                let hr = self.rec(r.a);
+                if hr.kind() == ValKind::Const && hr.a == self.nat_succ {
+                    off = BigNat::add_u64_limbs(&off.limbs, 1);
+                    v = self.store.app_arg(v, 0);
+                    continue;
+                }
+            }
+            if r.kind() == ValKind::App && r.d() == 2 {
+                let hr = self.rec(r.a);
+                if hr.kind() == ValKind::Const
+                    && self.native_nat_ops.get(hr.a) == Some(&crate::env::NatOp::Add)
+                {
+                    let rhs_raw = self.store.app_arg(v, 1);
+                    let rhs = self.whnf(rhs_raw)?;
+                    let rr = self.rec(rhs);
+                    if rr.kind() == ValKind::Nat {
+                        let k = rr.nat_u64();
+                        if k > 0 {
+                            off = BigNat::add_u64_limbs(&off.limbs, k);
+                        }
+                        v = self.store.app_arg(v, 0);
+                        continue;
+                    } else if rr.kind() == ValKind::BigNat {
+                        let limbs = self.store.bignats.limbs(rr.a as usize);
+                        off = BigNat::add_limbs(&off.limbs, limbs);
+                        v = self.store.app_arg(v, 0);
+                        continue;
+                    }
+                }
+            }
+            // If `v` is a Delayed/App thunk whose unforced head is `Nat.succ` or `Nat.add`, force once
+            if r.kind() == ValKind::Delayed {
+                let fv = self.force(v)?;
+                if fv != v {
+                    v = fv;
+                    continue;
+                }
+            }
+            break;
+        }
+        Ok((v, off))
+    }
+
+    fn def_eq_nat_offset(&mut self, a: ValId, b: ValId) -> FResult<Option<bool>> {
+        use crate::bignat::BigNat;
+        let (ba, oa) = self.decompose_nat_offset(a)?;
+        let (bb, ob) = self.decompose_nat_offset(b)?;
+        if oa.is_zero() || ob.is_zero() {
+            return Ok(None);
+        }
+        match BigNat::cmp_limbs(&oa.limbs, &ob.limbs) {
+            std::cmp::Ordering::Equal => Ok(Some(self.def_eq(ba, bb)?)),
+            std::cmp::Ordering::Greater => {
+                if ba == bb || self.store.uf_find(ba) == self.store.uf_find(bb) {
+                    return Ok(Some(false));
+                }
+                let diff = BigNat::sub_sat_limbs(&oa.limbs, &ob.limbs);
+                let rebuilt = self.rebuild_nat_plus(ba, diff)?;
+                Ok(Some(self.def_eq(rebuilt, bb)?))
+            }
+            std::cmp::Ordering::Less => {
+                if ba == bb || self.store.uf_find(ba) == self.store.uf_find(bb) {
+                    return Ok(Some(false));
+                }
+                let diff = BigNat::sub_sat_limbs(&ob.limbs, &oa.limbs);
+                let rebuilt = self.rebuild_nat_plus(bb, diff)?;
+                Ok(Some(self.def_eq(ba, rebuilt)?))
+            }
+        }
+    }
+
+    fn rebuild_nat_plus(&mut self, base: ValId, diff: crate::bignat::BigNat) -> FResult<ValId> {
+        if diff.is_zero() {
+            return Ok(base);
+        }
+        if diff.limbs.len() == 1 && diff.limbs[0] == 1 {
+            let succ = self.mk_const(self.nat_succ, 0);
+            return self.apply1(succ, base);
+        }
+        if let Some(add_id) = self.names.lookup_str(self.nat_ty, b"add") {
+            if self.native_nat_ops.get(add_id) == Some(&crate::env::NatOp::Add) {
+                let lit = self.mk_bignat(diff);
+                let add_c = self.mk_const(add_id, 0);
+                return self.apply_slice(add_c, &[base, lit]);
+            }
+        }
+        // Fallback: small succ chain
+        let succ = self.mk_const(self.nat_succ, 0);
+        let mut cur = base;
+        let k = diff.to_u64().unwrap_or(1).min(64);
+        for _ in 0..k {
+            cur = self.apply1(succ, cur)?;
+        }
+        Ok(cur)
     }
 
     fn def_eq_heads(&mut self, ha: ValId, hb: ValId) -> FResult<bool> {
@@ -1277,7 +1409,7 @@ impl Kernel {
     fn is_unit_like(&mut self, ty: ValId) -> FResult<bool> {
         let key = ty as u64;
         let h = mix_key(key);
-        let cached = self.unit_like_cache.get(key, h);
+        let cached = self.tables.unit_like_cache.get(key, h);
         if cached != 0 {
             return Ok(cached == 2);
         }
@@ -1285,7 +1417,7 @@ impl Kernel {
         self.tick()?;
         let r = self.is_unit_like_core(ty)?;
         if !self.nomemo {
-            self.unit_like_cache.put(key, h, if r { 2 } else { 1 });
+            self.tables.unit_like_cache.put(key, h, if r { 2 } else { 1 });
         }
         Ok(r)
     }

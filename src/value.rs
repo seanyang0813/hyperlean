@@ -476,6 +476,7 @@ pub struct Tables {
     pub inferred: Memo96, // ((node_id << 32 | sub), env) -> ValId
     pub verdicts: Memo64, // (min(a,b) << 32 | max(a,b)) -> 1 (false) or 2 (true)
     pub failures: Memo64, // (min(a,b) << 32 | max(a,b)) -> 1
+    pub unit_like_cache: Memo64, // ValId -> 1 (false) | 2 (true)
 
     // Direct-mapped zero-probing hot windows
     pub agrees: ScopeWindow, // eval open App: (node_id << 32 | sub) -> (last_env << 32 | val)
@@ -510,6 +511,7 @@ impl Tables {
                 inferred: Memo96::new(1 << 11),
                 verdicts: Memo64::new(1 << 11),
                 failures: Memo64::new(1 << 8),
+                unit_like_cache: Memo64::new(1 << 10),
                 agrees: ScopeWindow::new(1 << 12),
                 infer_agrees: ScopeWindow::new(1 << 12),
                 heads: ScopeWindow::new(1 << 11),
@@ -535,6 +537,7 @@ impl Tables {
                 inferred: Memo96::new(32),
                 verdicts: Memo64::new(32),
                 failures: Memo64::new(16),
+                unit_like_cache: Memo64::new(16),
                 agrees: ScopeWindow::new(32),
                 infer_agrees: ScopeWindow::new(32),
                 heads: ScopeWindow::new(32),
@@ -571,6 +574,7 @@ impl Tables {
         self.inferred.clear();
         self.verdicts.clear();
         self.failures.clear();
+        self.unit_like_cache.clear();
         self.agrees.clear();
         self.infer_agrees.clear();
         self.heads.clear();
@@ -595,6 +599,7 @@ impl Tables {
         self.inferred.recycle();
         self.verdicts.recycle();
         self.failures.recycle();
+        self.unit_like_cache.recycle();
         self.agrees.clear();
         self.infer_agrees.clear();
         self.heads.clear();
@@ -632,6 +637,7 @@ impl Tables {
         self.inferred.recycle_capped(small_cap >> 1);
         self.verdicts.recycle_capped(1 << 12);
         self.failures.recycle_capped(1 << 12);
+        self.unit_like_cache.recycle_capped(1 << 12);
         self.agrees.clear();
         self.infer_agrees.clear();
         self.heads.clear();
